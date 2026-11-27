@@ -10,9 +10,10 @@ import { formatCompactDate, formatMoney } from '../utils/format.ts';
 
 interface EmailViewProps {
   snapshot: WarRoomSnapshot;
+  onSaveDailyBrief?: (rolePack: RoleActionPackId, recipientEmail: string) => Promise<void>;
 }
 
-export const EmailView: React.FC<EmailViewProps> = ({ snapshot }) => {
+export const EmailView: React.FC<EmailViewProps> = ({ snapshot, onSaveDailyBrief }) => {
   const [recipientEmail, setRecipientEmail] = useState('sheperdphiri88@gmail.com');
   const [sendSchedule, setSendSchedule] = useState('06:30 Local Time');
   const [selectedPack, setSelectedPack] = useState<RoleActionPackId>('all');
@@ -118,6 +119,7 @@ export const EmailView: React.FC<EmailViewProps> = ({ snapshot }) => {
     await navigator.clipboard.writeText(plainTextEmail);
     setCopiedMode('text');
     setTimeout(() => setCopiedMode(null), 1800);
+    if (onSaveDailyBrief) void onSaveDailyBrief(selectedPack, recipientEmail).catch(() => {});
   };
 
   const handleCopyHtml = async () => {
@@ -126,6 +128,7 @@ export const EmailView: React.FC<EmailViewProps> = ({ snapshot }) => {
     await navigator.clipboard.writeText(el.innerHTML);
     setCopiedMode('html');
     setTimeout(() => setCopiedMode(null), 1800);
+    if (onSaveDailyBrief) void onSaveDailyBrief(selectedPack, recipientEmail).catch(() => {});
   };
 
   return (

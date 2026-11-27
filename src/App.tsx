@@ -13,6 +13,7 @@ import {
   Menu,
   X,
 } from 'lucide-react';
+import { AuthGate } from './components/AuthGate.tsx';
 import { CeoMonthlyImpactView } from './components/CeoMonthlyImpactView.tsx';
 import { DataConnectorsView } from './components/DataConnectorsView.tsx';
 import { EmailView } from './components/EmailView.tsx';
@@ -29,11 +30,25 @@ import {
   ExecutionTask,
   MarketplaceFeedSlotId,
   RejectionReason,
+  RoleActionPackId,
   SmartOwnerRole,
   TaskOverride,
   TaskStatus,
   WarRoomSnapshot,
 } from './engine/types.ts';
+import { useAuth } from './lib/authContext.tsx';
+import {
+  askSupabaseOperationsDirector,
+  clearSlotInSupabase,
+  fetchSupabaseWarRoomSnapshot,
+  generateDailyBriefInSupabase,
+  generatePdfReportInSupabase,
+  submitRecommendationFeedbackToSupabase,
+  updateTaskInSupabase,
+  updateWorkspaceCurrencyInSupabase,
+  uploadSlotToSupabase,
+  validateRecommendationInSupabase,
+} from './lib/supabaseOpsService.ts';
 
 type NavView =
   | 'warroom'
@@ -61,6 +76,16 @@ const NAV_ITEMS: {
 ];
 
 export default function App() {
+  const {
+    supabaseEnabled,
+    loading: authLoading,
+    user,
+    profile,
+    activeWorkspaceId,
+    activeWorkspaceRole,
+    signOut,
+  } = useAuth();
+
   const [activeView, setActiveView] = useState<NavView>('warroom');
   const [selectedChannel, setSelectedChannel] = useState<ChannelId>('takealot');
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
@@ -74,6 +99,21 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
+      if (supabaseEnabled) {
+        if (authLoading || !user || !activeWorkspaceId) {
+          if (!authLoading) setLoadingInitial(false);
+          return;
+        }
+        setLoadingInitial(true);
+        try {
+          const liveSnapshot = await fetchSupabaseWarRoomSnapshot(activeWorkspaceId);
+          if (!cancelled) setSnapshot(liveSnapshot);
+        } finally {
+          if (!cancelled) setLoadingInitial(false);
+        }
+        return;
+      }
+
       try {
         const res = await fetch('/api/ops/state');
         if (res.ok) {
@@ -92,12 +132,35 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [supabaseEnabled, authLoading, user?.id, activeWorkspaceId]);
+
+  if (supabaseEnabled && authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+        <Loader2 className="h-6 w-6 animate-spin text-slate-500" />
+      </div>
+    );
+  }
+
+  if (supabaseEnabled && (!user || !activeWorkspaceId)) {
+    return <AuthGate />;
+  }
 
   const handleUpdateTask = async (
     taskId: string,
     patch: TaskOverride & { resolutionHoursOverride?: number },
   ) => {
+    if (supabaseEnabled && activeWorkspaceId && user) {
+      const next = await updateTaskInSupabase({
+        workspaceId: activeWorkspaceId,
+        userId: user.id,
+        taskCode: taskId,
+        patch,
+      });
+      setSnapshot(next);
+      return;
+    }
+
     const res = await fetch(`/api/ops/tasks/${encodeURIComponent(taskId)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -124,6 +187,17 @@ export default function App() {
       rejectionNote?: string;
     },
   ) => {
+    if (supabaseEnabled && activeWorkspaceId && user) {
+      const next = await submitRecommendationFeedbackToSupabase({
+        workspaceId: activeWorkspaceId,
+        userId: user.id,
+        decisionKey: decisionId,
+        payload,
+      });
+      setSnapshot(next);
+      return;
+    }
+
     const res = await fetch(
       `/api/ops/recommendations/${encodeURIComponent(decisionId)}/feedback`,
       {
@@ -146,6 +220,17 @@ export default function App() {
       issueResolvedConfirmed?: boolean;
     },
   ) => {
+    if (supabaseEnabled && activeWorkspaceId && user) {
+      const next = await validateRecommendationInSupabase({
+        workspaceId: activeWorkspaceId,
+        userId: user.id,
+        decisionKey: decisionId,
+        payload,
+      });
+      setSnapshot(next);
+      return;
+    }
+
     const res = await fetch(
       `/api/ops/recommendations/${encodeURIComponent(decisionId)}/validate`,
       {
@@ -177,6 +262,19 @@ export default function App() {
     fileName?: string,
     sourceOrigin: 'csv_upload' | 'json_upload' | 'api_connector' = 'csv_upload',
   ) => {
+    if (supabaseEnabled && activeWorkspaceId && user) {
+      const next = await uploadSlotToSupabase({
+        workspaceId: activeWorkspaceId,
+        userId: user.id,
+        slotId,
+        format,
+        payload,
+        fileName,
+      });
+      setSnapshot(next);
+      return;
+    }
+
     const res = await fetch('/api/ops/data-centers/upload-slot', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -199,6 +297,12 @@ export default function App() {
     slotId?: MarketplaceFeedSlotId;
     channel?: ChannelId;
   }) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await clearSlotInSupabase(activeWorkspaceId, params);
+      setSnapshot(next);
+      return;
+    }
+
     const res = await fetch('/api/ops/data-centers/clear-slot', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -211,6 +315,13 @@ export default function App() {
   };
 
   const handleResetDemo = async () => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await fetchSupabaseWarRoomSnapshot(activeWorkspaceId);
+      setSnapshot(next);
+      setFocusedTaskId(null);
+      return;
+    }
+
     const res = await fetch('/api/ops/reset', { method: 'POST' });
     if (res.ok) {
       const data = await res.json();
@@ -220,6 +331,12 @@ export default function App() {
   };
 
   const handleCurrencyChange = async (currency: CurrencyCode) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await updateWorkspaceCurrencyInSupabase(activeWorkspaceId, currency);
+      setSnapshot(next);
+      return;
+    }
+
     const res = await fetch('/api/ops/currency', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -288,14 +405,29 @@ export default function App() {
               Ops Score: {snapshot.operationalPerformanceScore}/100 · {snapshot.learningHistory.length} learned
             </div>
           </div>
-          <div className="flex items-center gap-2.5 border-t border-slate-100 pt-3">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-slate-900 text-xs font-bold text-white">
-              SP
+          <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-slate-900 text-xs font-bold text-white">
+                {(profile?.fullName || user?.email || 'SP').slice(0, 2).toUpperCase()}
+              </div>
+              <div className="min-w-0">
+                <div className="truncate text-xs font-semibold text-slate-900">
+                  {activeWorkspaceRole || 'Operations Dept.'}
+                </div>
+                <div className="truncate text-[11px] text-slate-500">
+                  {user?.email || 'sheperdphiri88@gmail.com'}
+                </div>
+              </div>
             </div>
-            <div className="min-w-0">
-              <div className="truncate text-xs font-semibold text-slate-900">Operations Dept.</div>
-              <div className="truncate text-[11px] text-slate-500">sheperdphiri88@gmail.com</div>
-            </div>
+            {supabaseEnabled && user && (
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="text-[11px] font-medium text-slate-500 hover:text-slate-900 shrink-0"
+              >
+                Sign out
+              </button>
+            )}
           </div>
         </div>
       </aside>
@@ -438,7 +570,16 @@ export default function App() {
               />
             )}
 
-            {activeView === 'ceo' && <CeoMonthlyImpactView snapshot={snapshot} />}
+            {activeView === 'ceo' && (
+              <CeoMonthlyImpactView
+                snapshot={snapshot}
+                onAskDirector={
+                  supabaseEnabled && activeWorkspaceId
+                    ? (q) => askSupabaseOperationsDirector(activeWorkspaceId, q)
+                    : undefined
+                }
+              />
+            )}
 
             {activeView === 'upload' && (
               <DataConnectorsView
@@ -454,9 +595,31 @@ export default function App() {
               />
             )}
 
-            {activeView === 'email' && <EmailView snapshot={snapshot} />}
+            {activeView === 'email' && (
+              <EmailView
+                snapshot={snapshot}
+                onSaveDailyBrief={
+                  supabaseEnabled && activeWorkspaceId
+                    ? async (pack: RoleActionPackId, email: string) => {
+                        await generateDailyBriefInSupabase(activeWorkspaceId, pack, email);
+                      }
+                    : undefined
+                }
+              />
+            )}
 
-            {activeView === 'pdf' && <PrintablePdfView snapshot={snapshot} />}
+            {activeView === 'pdf' && (
+              <PrintablePdfView
+                snapshot={snapshot}
+                onArchivePdfReport={
+                  supabaseEnabled && activeWorkspaceId
+                    ? async (pack: RoleActionPackId) => {
+                        await generatePdfReportInSupabase(activeWorkspaceId, pack);
+                      }
+                    : undefined
+                }
+              />
+            )}
           </div>
         </main>
       </div>

@@ -1,0 +1,54 @@
+project_id = "ecompilot-ai"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public", "storage"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 54322
+major_version = 15
+
+[studio]
+enabled = true
+port = 54323
+
+[auth]
+enabled = true
+site_url = "http://localhost:3000"
+additional_redirect_urls = ["https://localhost:3000"]
+jwt_expiry = 3600
+enable_signup = true
+
+[storage]
+enabled = true
+file_size_limit = "50MiB"
+
+[functions.process-shopify-upload]
+verify_jwt = true
+
+[functions.process-takealot-upload]
+verify_jwt = true
+
+[functions.process-amazon-upload]
+verify_jwt = true
+
+[functions.process-makro-upload]
+verify_jwt = true
+
+[functions.process-leroy-upload]
+verify_jwt = true
+
+[functions.generate-war-room]
+verify_jwt = true
+
+[functions.generate-daily-brief]
+verify_jwt = true
+
+[functions.generate-pdf-report]
+verify_jwt = true
+
+[functions.operations-director]
+verify_jwt = true

@@ -364,6 +364,7 @@ export interface TaskOverride {
   notes?: string;
   completedStepNumbers?: number[];
   evidenceFileName?: string;
+  evidenceFile?: File;
   evidenceSummary?: string;
   resolvedAt?: string;
   recoveredRevenueActual?: number;

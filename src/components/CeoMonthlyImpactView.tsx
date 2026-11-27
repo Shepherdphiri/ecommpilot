@@ -5,6 +5,7 @@ import { formatMoney } from '../utils/format.ts';
 
 interface CeoMonthlyImpactViewProps {
   snapshot: WarRoomSnapshot;
+  onAskDirector?: (question: string) => Promise<OperationsDirectorAnswer>;
 }
 
 const DIRECTOR_QUESTIONS = [
@@ -15,7 +16,10 @@ const DIRECTOR_QUESTIONS = [
   'How can I improve marketplace performance?',
 ];
 
-export const CeoMonthlyImpactView: React.FC<CeoMonthlyImpactViewProps> = ({ snapshot }) => {
+export const CeoMonthlyImpactView: React.FC<CeoMonthlyImpactViewProps> = ({
+  snapshot,
+  onAskDirector,
+}) => {
   const { ceoSummary, monthlyImpact, currency } = snapshot;
 
   const [question, setQuestion] = useState(DIRECTOR_QUESTIONS[0]);
@@ -28,6 +32,11 @@ export const CeoMonthlyImpactView: React.FC<CeoMonthlyImpactViewProps> = ({ snap
     setLoading(true);
     setError(null);
     try {
+      if (onAskDirector) {
+        const edgeAnswer = await onAskDirector(q);
+        setAnswer(edgeAnswer);
+        return;
+      }
       const res = await fetch('/api/director/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

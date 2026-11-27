@@ -10,9 +10,10 @@ import { formatCompactDate, formatMoney } from '../utils/format.ts';
 
 interface PrintablePdfViewProps {
   snapshot: WarRoomSnapshot;
+  onArchivePdfReport?: (rolePack: RoleActionPackId) => Promise<void>;
 }
 
-export const PrintablePdfView: React.FC<PrintablePdfViewProps> = ({ snapshot }) => {
+export const PrintablePdfView: React.FC<PrintablePdfViewProps> = ({ snapshot, onArchivePdfReport }) => {
   const [selectedPack, setSelectedPack] = useState<RoleActionPackId>('all');
 
   const {
@@ -56,7 +57,10 @@ export const PrintablePdfView: React.FC<PrintablePdfViewProps> = ({ snapshot }) 
           </div>
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={() => {
+              if (onArchivePdfReport) void onArchivePdfReport(selectedPack).catch(() => {});
+              window.print();
+            }}
             className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-800 whitespace-nowrap"
           >
             <Printer className="h-4 w-4" />

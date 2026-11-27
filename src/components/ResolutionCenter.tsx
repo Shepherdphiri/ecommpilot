@@ -60,6 +60,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
 
   const [notes, setNotes] = useState('');
   const [evidenceFileName, setEvidenceFileName] = useState<string | undefined>(undefined);
+  const [evidenceFile, setEvidenceFile] = useState<File | undefined>(undefined);
   const [recoveredAmount, setRecoveredAmount] = useState<number>(0);
   const [resolutionHours, setResolutionHours] = useState<number>(6);
   const [completedSteps, setCompletedSteps] = useState<number[]>([]);
@@ -74,6 +75,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
     if (!selectedTask) return;
     setNotes(selectedTask.notes || '');
     setEvidenceFileName(selectedTask.evidenceFileName);
+    setEvidenceFile(undefined);
     setRecoveredAmount(selectedTask.recoveredRevenueActual ?? selectedTask.recoverableRevenue);
     setCompletedSteps(
       selectedTask.playbook.steps.filter((s) => s.completed).map((s) => s.stepNumber),
@@ -96,6 +98,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
   const handleEvidencePick = (file: File | undefined) => {
     if (!file) return;
     setEvidenceFileName(file.name);
+    setEvidenceFile(file);
   };
 
   const handleMarkFixed = async () => {
@@ -107,10 +110,12 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
         status: 'Resolved',
         notes: notes || `Executed ${selectedTask.playbook.title}`,
         evidenceFileName,
+        evidenceFile,
         completedStepNumbers: selectedTask.playbook.steps.map((s) => s.stepNumber),
         recoveredRevenueActual: recoveredAmount,
         resolutionHoursOverride: resolutionHours,
       });
+      setEvidenceFile(undefined);
       setStatusMessage(
         `Task ${selectedTask.taskId} marked fixed. ${formatMoney(recoveredAmount, currency)} logged to Historical Learning Engine.`,
       );
@@ -126,8 +131,10 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
       await onSaveProgress(selectedTask.taskId, {
         notes,
         evidenceFileName,
+        evidenceFile,
         completedStepNumbers: completedSteps,
       });
+      setEvidenceFile(undefined);
       setStatusMessage('Progress notes and evidence saved.');
     } finally {
       setSaving(false);
