@@ -1,16 +1,28 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
+  Building2,
+  Check,
   CheckSquare,
+  ChevronDown,
   FileText,
+  Globe,
+  Hammer,
   Layers,
   Loader2,
+  LogOut,
   Mail,
+  Menu,
+  PackageCheck,
+  Plus,
   Printer,
+  Settings,
   ShieldAlert,
   ShieldCheck,
+  ShoppingBag,
+  Store,
+  Truck,
   Upload,
-  Menu,
   X,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate.tsx';
@@ -18,9 +30,14 @@ import { CeoMonthlyImpactView } from './components/CeoMonthlyImpactView.tsx';
 import { DataConnectorsView } from './components/DataConnectorsView.tsx';
 import { EmailView } from './components/EmailView.tsx';
 import { MarketplaceCommandCenter } from './components/MarketplaceCommandCenter.tsx';
+import {
+  GettingStartedChecklist,
+  MarketplaceSelectionModal,
+} from './components/OnboardingFlow.tsx';
 import { OperationsWarRoom } from './components/OperationsWarRoom.tsx';
 import { PrintablePdfView } from './components/PrintablePdfView.tsx';
 import { ResolutionCenter } from './components/ResolutionCenter.tsx';
+import { SettingsTabId, SettingsView } from './components/SettingsView.tsx';
 import { TaskEngineView } from './components/TaskEngineView.tsx';
 import { DEFAULT_MERCHANT_RECORDS } from './engine/connectors.ts';
 import { buildWarRoomSnapshot } from './engine/diagnostics.ts';
@@ -29,23 +46,36 @@ import {
   CurrencyCode,
   ExecutionTask,
   MarketplaceFeedSlotId,
+  NotificationPreferences,
+  OnboardingState,
   RejectionReason,
   RoleActionPackId,
+  SaaSWorkspaceState,
   SmartOwnerRole,
   TaskOverride,
   TaskStatus,
+  TeamRole,
   WarRoomSnapshot,
 } from './engine/types.ts';
 import { useAuth } from './lib/authContext.tsx';
 import {
   askSupabaseOperationsDirector,
+  cancelInviteInSupabase,
+  changeMemberRoleInSupabase,
   clearSlotInSupabase,
+  fetchSaasStateFromSupabase,
   fetchSupabaseWarRoomSnapshot,
   generateDailyBriefInSupabase,
   generatePdfReportInSupabase,
+  inviteMemberInSupabase,
+  removeMemberInSupabase,
+  resendInviteInSupabase,
   submitRecommendationFeedbackToSupabase,
+  toggleMemberSuspensionInSupabase,
+  updateProfileNotificationsInSupabase,
   updateTaskInSupabase,
   updateWorkspaceCurrencyInSupabase,
+  updateWorkspaceSettingsInSupabase,
   uploadSlotToSupabase,
   validateRecommendationInSupabase,
 } from './lib/supabaseOpsService.ts';
@@ -58,7 +88,8 @@ type NavView =
   | 'ceo'
   | 'upload'
   | 'email'
-  | 'pdf';
+  | 'pdf'
+  | 'settings';
 
 const NAV_ITEMS: {
   id: NavView;
@@ -73,7 +104,86 @@ const NAV_ITEMS: {
   { id: 'upload', label: 'Marketplace Data Centers', icon: Upload },
   { id: 'email', label: 'Email View', icon: Mail },
   { id: 'pdf', label: 'Printable PDF View', icon: FileText },
+  { id: 'settings', label: 'Settings', icon: Settings },
 ];
+
+const QUICK_MARKETPLACES: {
+  id: ChannelId | 'all';
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'shopify', label: 'Shopify', icon: ShoppingBag },
+  { id: 'takealot', label: 'Takealot', icon: PackageCheck },
+  { id: 'amazon_sp', label: 'Amazon Seller', icon: Store },
+  { id: 'amazon_vendor', label: 'Amazon Vendor', icon: Truck },
+  { id: 'makro', label: 'Makro', icon: Building2 },
+  { id: 'leroy_merlin', label: 'Leroy Merlin', icon: Hammer },
+  { id: 'all', label: 'All Channels', icon: Globe },
+];
+
+function createFallbackSaasState(snapshot: WarRoomSnapshot): SaaSWorkspaceState {
+  const hasUploads = snapshot.dataCenters.some((dc) => dc.uploadedCount > 0);
+  return {
+    workspace: {
+      id: 'ws-default',
+      name: snapshot.merchantName,
+      currency: snapshot.currency,
+      createdAt: snapshot.generatedAt,
+      ownerName: 'Shepherd Zisper Phiri',
+      ownerEmail: 'sheperdphiri88@gmail.com',
+      role: 'Owner',
+      hasUploads,
+    },
+    workspaces: [
+      {
+        id: 'ws-default',
+        name: snapshot.merchantName,
+        currency: snapshot.currency,
+        createdAt: snapshot.generatedAt,
+        ownerName: 'Shepherd Zisper Phiri',
+        ownerEmail: 'sheperdphiri88@gmail.com',
+        role: 'Owner',
+        hasUploads,
+      },
+    ],
+    currentUser: {
+      id: 'usr-owner-1',
+      name: 'Shepherd Zisper Phiri',
+      email: 'sheperdphiri88@gmail.com',
+      role: 'Owner',
+      notificationPreferences: {
+        dailyBrief: true,
+        criticalAlerts: true,
+        stockoutAlerts: true,
+        weeklyDigest: true,
+        briefTime: '06:30',
+      },
+    },
+    teamMembers: [
+      {
+        id: 'mem-owner-1',
+        userId: 'usr-owner-1',
+        name: 'Shepherd Zisper Phiri',
+        email: 'sheperdphiri88@gmail.com',
+        role: 'Owner',
+        status: 'active',
+        lastActiveAt: snapshot.generatedAt,
+        createdAt: snapshot.generatedAt,
+      },
+    ],
+    pendingInvites: [],
+    auditLogs: [],
+    onboarding: {
+      workspaceCreated: true,
+      selectedMarketplace: 'takealot',
+      firstExportUploaded: hasUploads,
+      analysisGenerated: snapshot.records.length > 0,
+      tasksReviewed: snapshot.completedTasksCount > 0,
+      checklistDismissed: true,
+      showMarketplaceSetupModal: false,
+    },
+  };
+}
 
 export default function App() {
   const {
@@ -81,58 +191,129 @@ export default function App() {
     loading: authLoading,
     user,
     profile,
+    memberships,
     activeWorkspaceId,
     activeWorkspaceRole,
+    setActiveWorkspaceId,
+    createWorkspace,
+    refreshMemberships,
     signOut,
   } = useAuth();
 
   const [activeView, setActiveView] = useState<NavView>('warroom');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('team');
   const [selectedChannel, setSelectedChannel] = useState<ChannelId>('takealot');
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  // Workspace switcher & Create Workspace modal state
+  const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
+  const [createWsModalOpen, setCreateWsModalOpen] = useState(false);
+  const [newWorkspaceName, setNewWorkspaceName] = useState('');
+  const [newWorkspaceCurrency, setNewWorkspaceCurrency] = useState<CurrencyCode>('ZAR');
+  const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+  const [createWsError, setCreateWsError] = useState<string | null>(null);
+
+  // Local onboarding overlay overrides for Supabase mode
+  const [supabaseOnboardingMap, setSupabaseOnboardingMap] = useState<
+    Record<string, OnboardingState>
+  >({});
+
   const [snapshot, setSnapshot] = useState<WarRoomSnapshot>(() =>
     buildWarRoomSnapshot(DEFAULT_MERCHANT_RECORDS),
   );
+  const [saasState, setSaasState] = useState<SaaSWorkspaceState>(() =>
+    createFallbackSaasState(buildWarRoomSnapshot(DEFAULT_MERCHANT_RECORDS)),
+  );
   const [loadingInitial, setLoadingInitial] = useState(true);
 
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      if (supabaseEnabled) {
-        if (authLoading || !user || !activeWorkspaceId) {
-          if (!authLoading) setLoadingInitial(false);
-          return;
-        }
-        setLoadingInitial(true);
-        try {
-          const liveSnapshot = await fetchSupabaseWarRoomSnapshot(activeWorkspaceId);
-          if (!cancelled) setSnapshot(liveSnapshot);
-        } finally {
-          if (!cancelled) setLoadingInitial(false);
-        }
+  const loadWorkspaceBundle = useCallback(async () => {
+    if (supabaseEnabled) {
+      if (authLoading || !user || !activeWorkspaceId) {
+        if (!authLoading) setLoadingInitial(false);
         return;
       }
-
+      setLoadingInitial(true);
       try {
-        const res = await fetch('/api/ops/state');
-        if (res.ok) {
-          const data = await res.json();
-          if (!cancelled && data.snapshot) {
-            setSnapshot(data.snapshot as WarRoomSnapshot);
-          }
+        const [liveSnapshot, edgeSaas] = await Promise.all([
+          fetchSupabaseWarRoomSnapshot(activeWorkspaceId),
+          fetchSaasStateFromSupabase(activeWorkspaceId).catch(() => null),
+        ]);
+        setSnapshot(liveSnapshot);
+
+        const hasUploads = liveSnapshot.dataCenters.some((dc) => dc.uploadedCount > 0);
+        const existingOnboarding = supabaseOnboardingMap[activeWorkspaceId] ?? {
+          workspaceCreated: true,
+          selectedMarketplace: null,
+          firstExportUploaded: hasUploads,
+          analysisGenerated: liveSnapshot.records.length > 0,
+          tasksReviewed: liveSnapshot.completedTasksCount > 0,
+          checklistDismissed: hasUploads && liveSnapshot.records.length > 0,
+          showMarketplaceSetupModal: !hasUploads && liveSnapshot.records.length === 0,
+        };
+
+        if (edgeSaas) {
+          setSaasState({
+            workspace: edgeSaas.workspace,
+            workspaces: memberships.map((m) => ({
+              id: m.workspaceId,
+              name: m.workspaceId === edgeSaas.workspace.id ? edgeSaas.workspace.name : m.workspaceName,
+              currency:
+                m.workspaceId === edgeSaas.workspace.id
+                  ? edgeSaas.workspace.currency
+                  : m.defaultCurrency,
+              createdAt: m.createdAt || edgeSaas.workspace.createdAt,
+              ownerName: edgeSaas.workspace.ownerName,
+              ownerEmail: edgeSaas.workspace.ownerEmail,
+              role: m.role,
+              hasUploads: m.workspaceId === edgeSaas.workspace.id ? hasUploads : undefined,
+            })),
+            currentUser: edgeSaas.currentUser,
+            teamMembers: edgeSaas.teamMembers,
+            pendingInvites: edgeSaas.pendingInvites,
+            auditLogs: edgeSaas.auditLogs,
+            onboarding: {
+              ...existingOnboarding,
+              firstExportUploaded: existingOnboarding.firstExportUploaded || hasUploads,
+              analysisGenerated: existingOnboarding.analysisGenerated || liveSnapshot.records.length > 0,
+            },
+          });
+        } else {
+          setSaasState(createFallbackSaasState(liveSnapshot));
         }
-      } catch {
-        // Fallback already initialized with deterministic engine
       } finally {
-        if (!cancelled) setLoadingInitial(false);
+        setLoadingInitial(false);
       }
-    };
-    load();
-    return () => {
-      cancelled = true;
-    };
-  }, [supabaseEnabled, authLoading, user?.id, activeWorkspaceId]);
+      return;
+    }
+
+    try {
+      const [opsRes, saasRes] = await Promise.all([
+        fetch('/api/ops/state'),
+        fetch('/api/saas/state'),
+      ]);
+      if (opsRes.ok) {
+        const opsData = await opsRes.json();
+        if (opsData.snapshot) {
+          setSnapshot(opsData.snapshot as WarRoomSnapshot);
+        }
+      }
+      if (saasRes.ok) {
+        const saasData = await saasRes.json();
+        if (saasData.saasState) {
+          setSaasState(saasData.saasState as SaaSWorkspaceState);
+        }
+      }
+    } catch {
+      // Fallback already initialized deterministically
+    } finally {
+      setLoadingInitial(false);
+    }
+  }, [supabaseEnabled, authLoading, user?.id, activeWorkspaceId, memberships, supabaseOnboardingMap]);
+
+  useEffect(() => {
+    void loadWorkspaceBundle();
+  }, [loadWorkspaceBundle]);
 
   if (supabaseEnabled && authLoading) {
     return (
@@ -145,6 +326,8 @@ export default function App() {
   if (supabaseEnabled && (!user || !activeWorkspaceId)) {
     return <AuthGate />;
   }
+
+  // ==================== OPERATIONS HANDLERS ====================
 
   const handleUpdateTask = async (
     taskId: string,
@@ -169,6 +352,10 @@ export default function App() {
     if (res.ok) {
       const data = await res.json();
       setSnapshot(data.snapshot as WarRoomSnapshot);
+      setSaasState((prev) => ({
+        ...prev,
+        onboarding: { ...prev.onboarding, tasksReviewed: true },
+      }));
     }
   };
 
@@ -255,6 +442,16 @@ export default function App() {
     setActiveView('channels');
   };
 
+  const handleQuickMarketplaceClick = (target: ChannelId | 'all') => {
+    setMobileNavOpen(false);
+    if (target === 'all') {
+      setActiveView('warroom');
+      return;
+    }
+    setSelectedChannel(target);
+    setActiveView('channels');
+  };
+
   const handleUploadSlot = async (
     slotId: MarketplaceFeedSlotId,
     format: 'csv' | 'json',
@@ -272,6 +469,15 @@ export default function App() {
         fileName,
       });
       setSnapshot(next);
+      setSupabaseOnboardingMap((prev) => ({
+        ...prev,
+        [activeWorkspaceId]: {
+          ...(prev[activeWorkspaceId] ?? saasState.onboarding),
+          firstExportUploaded: true,
+          analysisGenerated: true,
+          showMarketplaceSetupModal: false,
+        },
+      }));
       return;
     }
 
@@ -291,6 +497,7 @@ export default function App() {
       throw new Error(data.error || 'Marketplace upload failed.');
     }
     setSnapshot(data.snapshot as WarRoomSnapshot);
+    if (data.saasState) setSaasState(data.saasState as SaaSWorkspaceState);
   };
 
   const handleClearSlot = async (params: {
@@ -326,6 +533,7 @@ export default function App() {
     if (res.ok) {
       const data = await res.json();
       setSnapshot(data.snapshot as WarRoomSnapshot);
+      if (data.saasState) setSaasState(data.saasState as SaaSWorkspaceState);
       setFocusedTaskId(null);
     }
   };
@@ -334,6 +542,7 @@ export default function App() {
     if (supabaseEnabled && activeWorkspaceId) {
       const next = await updateWorkspaceCurrencyInSupabase(activeWorkspaceId, currency);
       setSnapshot(next);
+      await loadWorkspaceBundle();
       return;
     }
 
@@ -345,6 +554,282 @@ export default function App() {
     if (res.ok) {
       const data = await res.json();
       setSnapshot(data.snapshot as WarRoomSnapshot);
+      if (data.saasState) setSaasState(data.saasState as SaaSWorkspaceState);
+    }
+  };
+
+  // ==================== SAAS WORKSPACE, TEAM & ONBOARDING HANDLERS ====================
+
+  const applyEdgeSaasPayload = (payload: {
+    workspace: SaaSWorkspaceState['workspace'];
+    currentUser: SaaSWorkspaceState['currentUser'];
+    teamMembers: SaaSWorkspaceState['teamMembers'];
+    pendingInvites: SaaSWorkspaceState['pendingInvites'];
+    auditLogs: SaaSWorkspaceState['auditLogs'];
+  }) => {
+    setSaasState((prev) => ({
+      ...prev,
+      workspace: payload.workspace,
+      workspaces: prev.workspaces.map((w) =>
+        w.id === payload.workspace.id ? { ...w, ...payload.workspace } : w,
+      ),
+      currentUser: payload.currentUser,
+      teamMembers: payload.teamMembers,
+      pendingInvites: payload.pendingInvites,
+      auditLogs: payload.auditLogs,
+    }));
+  };
+
+  const handleCreateWorkspaceAction = async (name: string, currency: CurrencyCode) => {
+    if (supabaseEnabled) {
+      const wsId = await createWorkspace(name, currency);
+      setSupabaseOnboardingMap((prev) => ({
+        ...prev,
+        [wsId]: {
+          workspaceCreated: true,
+          selectedMarketplace: null,
+          firstExportUploaded: false,
+          analysisGenerated: false,
+          tasksReviewed: false,
+          checklistDismissed: false,
+          showMarketplaceSetupModal: true,
+        },
+      }));
+      setFocusedTaskId(null);
+      setActiveView('warroom');
+      return;
+    }
+
+    const res = await fetch('/api/saas/workspaces', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, currency }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to create workspace.');
+    }
+    setSaasState(data.saasState as SaaSWorkspaceState);
+    setSnapshot(data.snapshot as WarRoomSnapshot);
+    setFocusedTaskId(null);
+    setActiveView('warroom');
+  };
+
+  const handleSwitchWorkspaceAction = async (workspaceId: string) => {
+    setWsDropdownOpen(false);
+    setMobileNavOpen(false);
+    setFocusedTaskId(null);
+    if (supabaseEnabled) {
+      setActiveWorkspaceId(workspaceId);
+      return;
+    }
+
+    const res = await fetch('/api/saas/workspaces/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceId }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to switch workspace.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+    setSnapshot(data.snapshot as WarRoomSnapshot);
+  };
+
+  const handleUpdateWorkspaceAction = async (patch: { name?: string; currency?: CurrencyCode }) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await updateWorkspaceSettingsInSupabase(activeWorkspaceId, patch);
+      applyEdgeSaasPayload(next);
+      await refreshMemberships();
+      const liveSnapshot = await fetchSupabaseWarRoomSnapshot(activeWorkspaceId);
+      setSnapshot(liveSnapshot);
+      return;
+    }
+
+    const res = await fetch('/api/saas/workspaces/current', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update workspace.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+    setSnapshot(data.snapshot as WarRoomSnapshot);
+  };
+
+  const handleInviteMemberAction = async (email: string, role: TeamRole) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await inviteMemberInSupabase(activeWorkspaceId, email, role);
+      applyEdgeSaasPayload(next);
+      return;
+    }
+
+    const res = await fetch('/api/saas/team/invite', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, role }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to invite team member.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+  };
+
+  const handleResendInviteAction = async (inviteId: string) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await resendInviteInSupabase(activeWorkspaceId, inviteId);
+      applyEdgeSaasPayload(next);
+      return;
+    }
+
+    const res = await fetch(`/api/saas/team/invites/${encodeURIComponent(inviteId)}/resend`, {
+      method: 'POST',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to resend invitation.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+  };
+
+  const handleCancelInviteAction = async (inviteId: string) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await cancelInviteInSupabase(activeWorkspaceId, inviteId);
+      applyEdgeSaasPayload(next);
+      return;
+    }
+
+    const res = await fetch(`/api/saas/team/invites/${encodeURIComponent(inviteId)}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to cancel invitation.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+  };
+
+  const handleChangeMemberRoleAction = async (memberId: string, role: TeamRole) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await changeMemberRoleInSupabase(activeWorkspaceId, memberId, role);
+      applyEdgeSaasPayload(next);
+      return;
+    }
+
+    const res = await fetch(`/api/saas/team/members/${encodeURIComponent(memberId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to change role.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+  };
+
+  const handleToggleMemberSuspendAction = async (memberId: string, suspend: boolean) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await toggleMemberSuspensionInSupabase(activeWorkspaceId, memberId, suspend);
+      applyEdgeSaasPayload(next);
+      return;
+    }
+
+    const res = await fetch(`/api/saas/team/members/${encodeURIComponent(memberId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: suspend ? 'suspended' : 'active' }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update member access.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+  };
+
+  const handleRemoveMemberAction = async (memberId: string) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await removeMemberInSupabase(activeWorkspaceId, memberId);
+      applyEdgeSaasPayload(next);
+      return;
+    }
+
+    const res = await fetch(`/api/saas/team/members/${encodeURIComponent(memberId)}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to remove team member.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+  };
+
+  const handleUpdateProfileAction = async (patch: {
+    name?: string;
+    notificationPreferences?: NotificationPreferences;
+  }) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await updateProfileNotificationsInSupabase(activeWorkspaceId, {
+        fullName: patch.name,
+        notificationPreferences: patch.notificationPreferences,
+      });
+      applyEdgeSaasPayload(next);
+      await refreshMemberships();
+      return;
+    }
+
+    const res = await fetch('/api/saas/profile', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update profile.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+  };
+
+  const updateOnboarding = async (patch: Partial<OnboardingState>) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      setSupabaseOnboardingMap((prev) => ({
+        ...prev,
+        [activeWorkspaceId]: {
+          ...(prev[activeWorkspaceId] ?? saasState.onboarding),
+          ...patch,
+        },
+      }));
+      setSaasState((prev) => ({
+        ...prev,
+        onboarding: { ...prev.onboarding, ...patch },
+      }));
+      return;
+    }
+
+    setSaasState((prev) => ({
+      ...prev,
+      onboarding: { ...prev.onboarding, ...patch },
+    }));
+    await fetch('/api/saas/onboarding', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  };
+
+  const handleSelectOnboardingMarketplace = (ch: ChannelId) => {
+    setSelectedChannel(ch);
+    setActiveView('upload');
+    void updateOnboarding({
+      selectedMarketplace: ch,
+      showMarketplaceSetupModal: false,
+    });
+  };
+
+  const handleInlineCreateWorkspaceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newWorkspaceName.trim();
+    if (clean.length < 2) {
+      setCreateWsError('Workspace name must be at least 2 characters.');
+      return;
+    }
+    setCreateWsError(null);
+    setCreatingWorkspace(true);
+    try {
+      await handleCreateWorkspaceAction(clean, newWorkspaceCurrency);
+      setNewWorkspaceName('');
+      setCreateWsModalOpen(false);
+      setWsDropdownOpen(false);
+    } catch (err) {
+      setCreateWsError(err instanceof Error ? err.message : 'Workspace creation failed.');
+    } finally {
+      setCreatingWorkspace(false);
     }
   };
 
@@ -353,21 +838,106 @@ export default function App() {
     (t) => t.status !== 'Resolved' && t.status !== 'Cancelled',
   ).length;
 
-  return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex">
-      {/* Desktop Sidebar */}
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex print:hidden">
-        <div className="flex h-16 items-center border-b border-slate-200 px-6">
+  const displayName =
+    profile?.fullName || saasState.currentUser.name || 'Shepherd Zisper Phiri';
+  const displayEmail = user?.email || saasState.currentUser.email || 'sheperdphiri88@gmail.com';
+  const displayRole = activeWorkspaceRole || saasState.currentUser.role || 'Owner';
+  const displayWorkspaceName = saasState.workspace.name || snapshot.merchantName;
+
+  const renderSidebarContent = (isMobile = false) => (
+    <>
+      {/* Top Brand + Fixed Workspace Switcher */}
+      <div className="shrink-0 border-b border-slate-200 px-4 py-3.5 space-y-3">
+        <div className="flex items-center justify-between">
           <button
             type="button"
-            onClick={() => setActiveView('warroom')}
+            onClick={() => {
+              setActiveView('warroom');
+              if (isMobile) setMobileNavOpen(false);
+            }}
             className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap"
           >
             EcomPilot AI
           </button>
+          {isMobile ? (
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(false)}
+              className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100"
+              aria-label="Close navigation"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          ) : (
+            <span className="text-[11px] font-semibold text-slate-400 tabular-nums">v1.0</span>
+          )}
         </div>
 
-        <nav className="flex-1 space-y-1 px-3 py-5" aria-label="Operations Execution Navigation">
+        {/* Workspace Switcher */}
+        <div className="relative">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Current Workspace
+          </div>
+          <button
+            type="button"
+            onClick={() => setWsDropdownOpen((o) => !o)}
+            className="mt-1 flex w-full items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs font-semibold text-slate-900 transition-colors hover:border-slate-300 hover:bg-slate-100"
+          >
+            <span className="truncate">{displayWorkspaceName}</span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 shrink-0 text-slate-500 transition-transform ${
+                wsDropdownOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {wsDropdownOpen && (
+            <div className="absolute left-0 right-0 top-full z-30 mt-1 rounded-lg border border-slate-200 bg-white py-1.5 shadow-lg">
+              <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Switch Workspace
+              </div>
+              <div className="max-h-48 overflow-y-auto">
+                {saasState.workspaces.map((ws) => {
+                  const selected = ws.id === saasState.workspace.id;
+                  return (
+                    <button
+                      key={ws.id}
+                      type="button"
+                      onClick={() => void handleSwitchWorkspaceAction(ws.id)}
+                      className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors ${
+                        selected
+                          ? 'bg-blue-50 font-semibold text-blue-800'
+                          : 'text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="truncate">{ws.name}</span>
+                      {selected && <Check className="h-3.5 w-3.5 shrink-0 text-blue-700" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="mt-1 border-t border-slate-100 pt-1 px-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWsDropdownOpen(false);
+                    setCreateWsError(null);
+                    setCreateWsModalOpen(true);
+                  }}
+                  className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Create Workspace</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Navigation + Always-Visible Marketplace Quick Access */}
+      <div className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+        <nav className="space-y-0.5" aria-label="Operations Execution Navigation">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeView === item.id;
@@ -375,16 +945,24 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveView(item.id)}
-                className={`flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                onClick={() => {
+                  if (item.id === 'settings') {
+                    setSettingsInitialTab('team');
+                  }
+                  setActiveView(item.id);
+                  if (isMobile) setMobileNavOpen(false);
+                }}
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-[13px] font-medium transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-blue-50 text-blue-800'
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <span className="flex items-center gap-3">
-                  <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-blue-700' : 'text-slate-400'}`} />
-                  <span>{item.label}</span>
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${active ? 'text-blue-700' : 'text-slate-400'}`}
+                  />
+                  <span className="truncate">{item.label}</span>
                 </span>
                 {item.id === 'tasks' && activeTaskCount > 0 && (
                   <span className="text-xs font-bold tabular-nums text-red-700">
@@ -396,80 +974,116 @@ export default function App() {
           })}
         </nav>
 
-        <div className="border-t border-slate-200 p-4 space-y-3">
-          <div>
-            <div className="text-xs font-semibold text-slate-900 truncate">
-              {snapshot.merchantName}
+        {/* Fixed Marketplace Quick Access Panel */}
+        <div className="border-t border-slate-200 pt-4">
+          <div className="px-3 pb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Marketplaces
+          </div>
+          <div className="space-y-0.5" role="navigation" aria-label="Marketplace Quick Access">
+            {QUICK_MARKETPLACES.map((mp) => {
+              const Icon = mp.icon;
+              const isSelected =
+                mp.id === 'all'
+                  ? activeView === 'warroom'
+                  : (activeView === 'channels' || activeView === 'upload') &&
+                    selectedChannel === mp.id;
+              return (
+                <button
+                  key={mp.id}
+                  type="button"
+                  onClick={() => handleQuickMarketplaceClick(mp.id)}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors whitespace-nowrap ${
+                    isSelected
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      isSelected ? 'text-white' : 'text-slate-400'
+                    }`}
+                  />
+                  <span className="truncate">{mp.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Pinned Bottom User Panel + Developer Credit Footer */}
+      <div className="sticky bottom-0 shrink-0 border-t border-slate-200 bg-white px-3.5 py-3 space-y-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-slate-900 text-xs font-bold text-white">
+              {displayName.slice(0, 2).toUpperCase()}
             </div>
-            <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
-              Ops Score: {snapshot.operationalPerformanceScore}/100 · {snapshot.learningHistory.length} learned
+            <div className="min-w-0">
+              <div className="truncate text-xs font-semibold text-slate-900">{displayName}</div>
+              <div className="truncate text-[11px] text-slate-500">{displayEmail}</div>
+              <div className="truncate text-[10px] font-medium text-slate-500">
+                {displayRole} · {displayWorkspaceName}
+              </div>
             </div>
           </div>
-          <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-slate-900 text-xs font-bold text-white">
-                {(profile?.fullName || user?.email || 'SP').slice(0, 2).toUpperCase()}
-              </div>
-              <div className="min-w-0">
-                <div className="truncate text-xs font-semibold text-slate-900">
-                  {activeWorkspaceRole || 'Operations Dept.'}
-                </div>
-                <div className="truncate text-[11px] text-slate-500">
-                  {user?.email || 'sheperdphiri88@gmail.com'}
-                </div>
-              </div>
-            </div>
+          <div className="flex flex-col items-end gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsInitialTab('profile');
+                setActiveView('settings');
+                if (isMobile) setMobileNavOpen(false);
+              }}
+              className="text-[11px] font-medium text-slate-500 hover:text-slate-900"
+              title="Account Settings"
+            >
+              Profile
+            </button>
             {supabaseEnabled && user && (
               <button
                 type="button"
                 onClick={() => void signOut()}
-                className="text-[11px] font-medium text-slate-500 hover:text-slate-900 shrink-0"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-red-600 hover:text-red-800"
               >
-                Sign out
+                <LogOut className="h-3 w-3" />
+                Sign Out
               </button>
             )}
           </div>
         </div>
+
+        {/* Subtle Developer Credit Footer */}
+        <div className="border-t border-slate-100 pt-2 text-[10px] leading-tight text-slate-400">
+          <div>Developed by Shepherd Zisper Phiri</div>
+          <div className="mt-0.5 flex items-center justify-between">
+            <span>EcomPilot AI · Version 1.0</span>
+            <span>&copy; 2026</span>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+
+  const showGettingStarted =
+    !saasState.onboarding.checklistDismissed &&
+    (activeView === 'warroom' || activeView === 'upload' || activeView === 'channels');
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex">
+      {/* Fixed Full-Height Desktop Sidebar */}
+      <aside className="hidden sticky top-0 h-screen w-64 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex print:hidden">
+        {renderSidebarContent(false)}
       </aside>
 
       {/* Mobile Navigation Drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-40 flex lg:hidden print:hidden">
-          <div className="fixed inset-0 bg-slate-900/40" onClick={() => setMobileNavOpen(false)} />
-          <div className="relative z-10 flex w-64 flex-col border-r border-slate-200 bg-white">
-            <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5">
-              <span className="text-lg font-bold text-slate-900">EcomPilot AI</span>
-              <button
-                type="button"
-                onClick={() => setMobileNavOpen(false)}
-                className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100"
-                aria-label="Close navigation"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <nav className="flex-1 space-y-1 px-3 py-4">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const active = activeView === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveView(item.id);
-                      setMobileNavOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${
-                      active ? 'bg-blue-50 text-blue-800' : 'text-slate-600 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Icon className="h-4 w-4 shrink-0" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
+          <div
+            className="fixed inset-0 bg-slate-900/40"
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <div className="relative z-10 flex h-full w-72 flex-col border-r border-slate-200 bg-white">
+            {renderSidebarContent(true)}
           </div>
         </div>
       )}
@@ -488,15 +1102,28 @@ export default function App() {
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0">
               <span className="text-slate-500 truncate hidden sm:inline">
-                {snapshot.merchantName}
+                {displayWorkspaceName}
               </span>
-              <span className="text-slate-300 hidden sm:inline" aria-hidden="true">/</span>
+              <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
+                /
+              </span>
               <span className="font-semibold text-slate-900 truncate">{activeNavLabel}</span>
               {loadingInitial && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />}
             </div>
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsInitialTab('team');
+                setActiveView('settings');
+              }}
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              Team &amp; Settings
+            </button>
             <button
               type="button"
               onClick={() => setActiveView('upload')}
@@ -524,6 +1151,24 @@ export default function App() {
 
         <main className="flex-1 p-6 lg:p-8 print:p-0">
           <div className="mx-auto max-w-[1280px] print:max-w-none">
+            {showGettingStarted && (
+              <GettingStartedChecklist
+                workspaceName={displayWorkspaceName}
+                onboarding={saasState.onboarding}
+                snapshot={snapshot}
+                onChooseMarketplace={() =>
+                  void updateOnboarding({ showMarketplaceSetupModal: true })
+                }
+                onGoToDataCenter={(ch) => {
+                  setSelectedChannel(ch);
+                  setActiveView('upload');
+                }}
+                onGoToWarRoom={() => setActiveView('warroom')}
+                onGoToTasks={() => setActiveView('tasks')}
+                onDismiss={() => void updateOnboarding({ checklistDismissed: true })}
+              />
+            )}
+
             {activeView === 'warroom' && (
               <OperationsWarRoom
                 snapshot={snapshot}
@@ -620,9 +1265,121 @@ export default function App() {
                 }
               />
             )}
+
+            {activeView === 'settings' && (
+              <SettingsView
+                saasState={saasState}
+                snapshot={snapshot}
+                supabaseEnabled={supabaseEnabled}
+                initialTab={settingsInitialTab}
+                onUpdateWorkspace={handleUpdateWorkspaceAction}
+                onCreateWorkspace={handleCreateWorkspaceAction}
+                onSwitchWorkspace={handleSwitchWorkspaceAction}
+                onInviteMember={handleInviteMemberAction}
+                onResendInvite={handleResendInviteAction}
+                onCancelInvite={handleCancelInviteAction}
+                onChangeMemberRole={handleChangeMemberRoleAction}
+                onToggleMemberSuspend={handleToggleMemberSuspendAction}
+                onRemoveMember={handleRemoveMemberAction}
+                onUpdateProfile={handleUpdateProfileAction}
+                onSignOut={signOut}
+              />
+            )}
           </div>
         </main>
       </div>
+
+      {/* Create Workspace Modal (triggered from Sidebar Switcher) */}
+      {createWsModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 print:hidden">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Create New Workspace</h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  Launch a dedicated operations workspace for a brand or store group.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreateWsModalOpen(false)}
+                className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {createWsError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                {createWsError}
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleInlineCreateWorkspaceSubmit(e)} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700" htmlFor="modal-ws-name">
+                  Workspace Name
+                </label>
+                <input
+                  id="modal-ws-name"
+                  type="text"
+                  placeholder="e.g., Horizon Home Retail"
+                  value={newWorkspaceName}
+                  onChange={(e) => setNewWorkspaceName(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  required
+                  minLength={2}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700" htmlFor="modal-ws-currency">
+                  Reporting Currency
+                </label>
+                <select
+                  id="modal-ws-currency"
+                  value={newWorkspaceCurrency}
+                  onChange={(e) => setNewWorkspaceCurrency(e.target.value as CurrencyCode)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
+                >
+                  <option value="ZAR">ZAR (South African Rand - R)</option>
+                  <option value="USD">USD (US Dollar - $)</option>
+                  <option value="EUR">EUR (Euro - €)</option>
+                  <option value="GBP">GBP (British Pound - £)</option>
+                </select>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCreateWsModalOpen(false)}
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingWorkspace || newWorkspaceName.trim().length < 2}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {creatingWorkspace ? 'Creating...' : 'Create & Onboard'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* First-Time User Marketplace Selection Onboarding Modal */}
+      {saasState.onboarding.showMarketplaceSetupModal && (
+        <MarketplaceSelectionModal
+          workspaceName={displayWorkspaceName}
+          onSelectMarketplace={handleSelectOnboardingMarketplace}
+          onSkip={() => void updateOnboarding({ showMarketplaceSetupModal: false })}
+        />
+      )}
     </div>
   );
 }

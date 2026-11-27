@@ -17,6 +17,8 @@ export interface WorkspaceMembership {
   defaultCurrency: CurrencyCode;
   role: WorkspaceAppRole;
   status: string;
+  createdAt?: string;
+  ownerUserId?: string;
 }
 
 export interface UserProfileSummary {
@@ -70,6 +72,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const loadUserWorkspaceData = useCallback(async (userId: string) => {
     const sb = getSupabaseClient();
+    try {
+      await sb.rpc('accept_pending_workspace_invites');
+    } catch {
+      // Safe no-op if migration not yet applied
+    }
+
     const [profRes, memRes] = await Promise.all([
       sb
         .from('users_profiles')
@@ -78,7 +86,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         .maybeSingle(),
       sb
         .from('workspace_members')
-        .select('workspace_id, role, status, workspaces!inner(id, name, default_currency)')
+        .select('workspace_id, role, status, workspaces!inner(id, name, default_currency, created_at, owner_user_id)')
         .eq('user_id', userId)
         .eq('status', 'active'),
     ]);
@@ -100,6 +108,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         defaultCurrency: (ws?.default_currency as CurrencyCode) ?? 'ZAR',
         role: row.role as WorkspaceAppRole,
         status: String(row.status),
+        createdAt: ws?.created_at ? String(ws.created_at) : undefined,
+        ownerUserId: ws?.owner_user_id ? String(ws.owner_user_id) : undefined,
       };
     });
     setMemberships(mapped);

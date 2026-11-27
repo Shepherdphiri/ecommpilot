@@ -2,11 +2,18 @@ import {
   ChannelId,
   CurrencyCode,
   MarketplaceFeedSlotId,
+  NotificationPreferences,
   OperationsDirectorAnswer,
+  PendingInviteRecord,
   RejectionReason,
   RoleActionPackId,
+  SaaSWorkspaceState,
   TaskOverride,
+  TeamMemberRecord,
+  TeamRole,
   WarRoomSnapshot,
+  WorkspaceAuditRecord,
+  WorkspaceSummary,
 } from '../engine/types.ts';
 import {
   CHANNEL_PROCESSOR_FUNCTIONS,
@@ -371,3 +378,92 @@ export async function generatePdfReportInSupabase(
     createdAt: string;
   }>('generate-pdf-report', { workspaceId, rolePack, reportType: 'executive_pdf' });
 }
+
+interface EdgeSaasPayload {
+  ok: boolean;
+  workspace: WorkspaceSummary;
+  currentUser: SaaSWorkspaceState['currentUser'];
+  teamMembers: TeamMemberRecord[];
+  pendingInvites: PendingInviteRecord[];
+  auditLogs: WorkspaceAuditRecord[];
+}
+
+async function invokeTeamAction(
+  workspaceId: string,
+  action: string,
+  extra: Record<string, unknown> = {},
+): Promise<EdgeSaasPayload> {
+  return invokeEdgeFunction<EdgeSaasPayload>('manage-team-workspace', {
+    workspaceId,
+    action,
+    ...extra,
+  });
+}
+
+export function fetchSaasStateFromSupabase(workspaceId: string): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'get_saas_state');
+}
+
+export function updateWorkspaceSettingsInSupabase(
+  workspaceId: string,
+  patch: { name?: string; currency?: CurrencyCode },
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'update_workspace', patch);
+}
+
+export function inviteMemberInSupabase(
+  workspaceId: string,
+  email: string,
+  role: TeamRole,
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'invite_member', { email, role });
+}
+
+export function resendInviteInSupabase(
+  workspaceId: string,
+  inviteId: string,
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'resend_invite', { inviteId });
+}
+
+export function cancelInviteInSupabase(
+  workspaceId: string,
+  inviteId: string,
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'cancel_invite', { inviteId });
+}
+
+export function changeMemberRoleInSupabase(
+  workspaceId: string,
+  memberId: string,
+  role: TeamRole,
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'change_member_role', { memberId, role });
+}
+
+export function toggleMemberSuspensionInSupabase(
+  workspaceId: string,
+  memberId: string,
+  suspend: boolean,
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(
+    workspaceId,
+    suspend ? 'suspend_member' : 'reactivate_member',
+    { memberId },
+  );
+}
+
+export function removeMemberInSupabase(
+  workspaceId: string,
+  memberId: string,
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'remove_member', { memberId });
+}
+
+export function updateProfileNotificationsInSupabase(
+  workspaceId: string,
+  patch: { fullName?: string; notificationPreferences?: NotificationPreferences },
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'update_profile_notifications', patch);
+}
+

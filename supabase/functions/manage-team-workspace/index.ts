@@ -1,0 +1,564 @@
+import { handleCors, jsonResponse } from '../_shared/cors.ts';
+import { requireWorkspaceAuth, ResponseError, WorkspaceRole } from '../_shared/supabase.ts';
+
+const VALID_ROLES: WorkspaceRole[] = [
+  'Owner',
+  'Admin',
+  'Inventory Manager',
+  'Content Manager',
+  'Marketplace Manager',
+  'Executive',
+];
+
+const VALID_CURRENCIES = ['ZAR', 'USD', 'EUR', 'GBP'] as const;
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+Deno.serve(async (req) => {
+  const cors = handleCors(req);
+  if (cors) return cors;
+
+  try {
+    const body = await req.json();
+    const workspaceId = String(body.workspaceId ?? '');
+    const action = String(body.action ?? 'get_saas_state');
+
+    const ctx = await requireWorkspaceAuth(req, workspaceId);
+    const isAdminOrOwner = ctx.role === 'Owner' || ctx.role === 'Admin';
+
+    // Update last_active_at heartbeat safely
+    await ctx.adminClient
+      .from('workspace_members')
+      .update({ last_active_at: new Date().toISOString() })
+      .eq('workspace_id', workspaceId)
+      .eq('user_id', ctx.userId);
+
+    if (action === 'heartbeat') {
+      return jsonResponse({ ok: true });
+    }
+
+    if (action === 'update_profile_notifications') {
+      const fullName =
+        typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 120) : undefined;
+      const prefs = body.notificationPreferences as Record<string, unknown> | undefined;
+
+      const patch: Record<string, unknown> = {};
+      if (fullName !== undefined && fullName.length > 0) {
+        patch.full_name = fullName;
+      }
+      if (prefs && typeof prefs === 'object') {
+        patch.notification_preferences = {
+          dailyBrief: Boolean(prefs.dailyBrief ?? true),
+          criticalAlerts: Boolean(prefs.criticalAlerts ?? true),
+          stockoutAlerts: Boolean(prefs.stockoutAlerts ?? true),
+          weeklyDigest: Boolean(prefs.weeklyDigest ?? true),
+          briefTime: typeof prefs.briefTime === 'string' ? prefs.briefTime.slice(0, 10) : '06:30',
+        };
+      }
+
+      if (Object.keys(patch).length > 0) {
+        const { error: profErr } = await ctx.adminClient
+          .from('users_profiles')
+          .update(patch)
+          .eq('id', ctx.userId);
+        if (profErr) throw profErr;
+      }
+
+      return await buildSaasStateResponse(ctx);
+    }
+
+    // Mutating workspace or team actions require Owner or Admin
+    if (action !== 'get_saas_state') {
+      if (!isAdminOrOwner) {
+        throw new ResponseError(
+          `Forbidden: role "${ctx.role}" cannot modify team or workspace settings.`,
+          403,
+        );
+      }
+    }
+
+    if (action === 'update_workspace') {
+      const nextName = typeof body.name === 'string' ? body.name.trim() : undefined;
+      const nextCurrency =
+        typeof body.currency === 'string' ? body.currency.toUpperCase().trim() : undefined;
+
+      const updateFields: Record<string, unknown> = {};
+      if (nextName !== undefined) {
+        if (nextName.length < 2) {
+          throw new ResponseError('Workspace name must be at least 2 characters.', 400);
+        }
+        updateFields.name = nextName;
+      }
+      if (nextCurrency !== undefined) {
+        if (!VALID_CURRENCIES.includes(nextCurrency as (typeof VALID_CURRENCIES)[number])) {
+          throw new ResponseError('Invalid workspace currency.', 400);
+        }
+        updateFields.default_currency = nextCurrency;
+      }
+
+      if (Object.keys(updateFields).length > 0) {
+        const { error: wsErr } = await ctx.adminClient
+          .from('workspaces')
+          .update(updateFields)
+          .eq('id', workspaceId);
+        if (wsErr) throw wsErr;
+
+        await ctx.adminClient.from('workspace_audit_logs').insert({
+          workspace_id: workspaceId,
+          actor_user_id: ctx.userId,
+          actor_email: ctx.email,
+          action_type: 'workspace_updated',
+          target_email: null,
+          details: `Updated workspace settings (${Object.keys(updateFields).join(', ')})`,
+        });
+      }
+
+      return await buildSaasStateResponse(ctx);
+    }
+
+    if (action === 'invite_member') {
+      const rawEmail = String(body.email ?? '').trim().toLowerCase();
+      const role = String(body.role ?? '') as WorkspaceRole;
+
+      if (!isValidEmail(rawEmail)) {
+        throw new ResponseError('Please provide a valid email address.', 400);
+      }
+      if (!VALID_ROLES.includes(role)) {
+        throw new ResponseError('Invalid workspace role selected.', 400);
+      }
+      if (role === 'Owner' && ctx.role !== 'Owner') {
+        throw new ResponseError('Only a Workspace Owner can invite another Owner.', 403);
+      }
+
+      // Check if an existing user already belongs to this workspace
+      const { data: existingProfile } = await ctx.adminClient
+        .from('users_profiles')
+        .select('id, email')
+        .ilike('email', rawEmail)
+        .maybeSingle();
+
+      if (existingProfile?.id) {
+        const { data: existingMember } = await ctx.adminClient
+          .from('workspace_members')
+          .select('id, status')
+          .eq('workspace_id', workspaceId)
+          .eq('user_id', existingProfile.id)
+          .maybeSingle();
+
+        if (existingMember) {
+          if (existingMember.status === 'active') {
+            throw new ResponseError(`${rawEmail} is already an active member of this workspace.`, 409);
+          }
+          // Reactivate suspended/invited existing profile directly
+          await ctx.adminClient
+            .from('workspace_members')
+            .update({ role, status: 'active', last_active_at: new Date().toISOString() })
+            .eq('id', existingMember.id);
+
+          await ctx.adminClient.from('workspace_audit_logs').insert({
+            workspace_id: workspaceId,
+            actor_user_id: ctx.userId,
+            actor_email: ctx.email,
+            action_type: 'user_invited',
+            target_email: rawEmail,
+            details: `Added existing user ${rawEmail} as ${role}`,
+          });
+          return await buildSaasStateResponse(ctx);
+        }
+      }
+
+      // Cancel any stale pending invite for this email so partial unique index stays clean
+      await ctx.adminClient
+        .from('workspace_invites')
+        .update({ status: 'cancelled' })
+        .eq('workspace_id', workspaceId)
+        .ilike('email', rawEmail)
+        .eq('status', 'pending');
+
+      const { error: invErr } = await ctx.adminClient.from('workspace_invites').insert({
+        workspace_id: workspaceId,
+        email: rawEmail,
+        role,
+        invited_by: ctx.userId,
+        invited_by_email: ctx.email,
+        status: 'pending',
+      });
+      if (invErr) throw invErr;
+
+      // Best-effort Supabase Auth invite email when user does not yet have an account
+      if (!existingProfile?.id) {
+        try {
+          await ctx.adminClient.auth.admin.inviteUserByEmail(rawEmail);
+        } catch {
+          // Pending invite record persists so user auto-joins upon signup even without SMTP
+        }
+      }
+
+      await ctx.adminClient.from('workspace_audit_logs').insert({
+        workspace_id: workspaceId,
+        actor_user_id: ctx.userId,
+        actor_email: ctx.email,
+        action_type: 'user_invited',
+        target_email: rawEmail,
+        details: `Invited ${rawEmail} with role ${role}`,
+      });
+
+      return await buildSaasStateResponse(ctx);
+    }
+
+    if (action === 'resend_invite') {
+      const inviteId = String(body.inviteId ?? '');
+      const { data: invite, error: findErr } = await ctx.adminClient
+        .from('workspace_invites')
+        .select('id, email, role, status')
+        .eq('id', inviteId)
+        .eq('workspace_id', workspaceId)
+        .single();
+
+      if (findErr || !invite || invite.status !== 'pending') {
+        throw new ResponseError('Pending invitation not found.', 404);
+      }
+
+      await ctx.adminClient
+        .from('workspace_invites')
+        .update({
+          last_sent_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 14 * 86400000).toISOString(),
+        })
+        .eq('id', inviteId);
+
+      try {
+        await ctx.adminClient.auth.admin.inviteUserByEmail(invite.email);
+      } catch {
+        // Ignore SMTP rate limits cleanly
+      }
+
+      await ctx.adminClient.from('workspace_audit_logs').insert({
+        workspace_id: workspaceId,
+        actor_user_id: ctx.userId,
+        actor_email: ctx.email,
+        action_type: 'invite_resent',
+        target_email: invite.email,
+        details: `Resent ${invite.role} invitation to ${invite.email}`,
+      });
+
+      return await buildSaasStateResponse(ctx);
+    }
+
+    if (action === 'cancel_invite') {
+      const inviteId = String(body.inviteId ?? '');
+      const { data: invite, error: findErr } = await ctx.adminClient
+        .from('workspace_invites')
+        .select('id, email, status')
+        .eq('id', inviteId)
+        .eq('workspace_id', workspaceId)
+        .single();
+
+      if (findErr || !invite) {
+        throw new ResponseError('Invitation not found.', 404);
+      }
+
+      await ctx.adminClient
+        .from('workspace_invites')
+        .update({ status: 'cancelled' })
+        .eq('id', inviteId);
+
+      await ctx.adminClient.from('workspace_audit_logs').insert({
+        workspace_id: workspaceId,
+        actor_user_id: ctx.userId,
+        actor_email: ctx.email,
+        action_type: 'invite_cancelled',
+        target_email: invite.email,
+        details: `Cancelled pending invitation for ${invite.email}`,
+      });
+
+      return await buildSaasStateResponse(ctx);
+    }
+
+    if (action === 'change_member_role') {
+      const memberId = String(body.memberId ?? '');
+      const nextRole = String(body.role ?? '') as WorkspaceRole;
+
+      if (!VALID_ROLES.includes(nextRole)) {
+        throw new ResponseError('Invalid role specified.', 400);
+      }
+
+      const { data: target, error: targetErr } = await ctx.adminClient
+        .from('workspace_members')
+        .select('id, user_id, role, status')
+        .eq('id', memberId)
+        .eq('workspace_id', workspaceId)
+        .single();
+
+      if (targetErr || !target) {
+        throw new ResponseError('Team member not found.', 404);
+      }
+
+      if ((target.role === 'Owner' || nextRole === 'Owner') && ctx.role !== 'Owner') {
+        throw new ResponseError('Only a Workspace Owner can modify Owner assignments.', 403);
+      }
+
+      if (target.role === 'Owner' && nextRole !== 'Owner') {
+        const { count } = await ctx.adminClient
+          .from('workspace_members')
+          .select('id', { count: 'exact', head: true })
+          .eq('workspace_id', workspaceId)
+          .eq('role', 'Owner')
+          .eq('status', 'active');
+        if ((count ?? 0) <= 1) {
+          throw new ResponseError('Workspace must retain at least one active Owner.', 400);
+        }
+      }
+
+      await ctx.adminClient
+        .from('workspace_members')
+        .update({ role: nextRole })
+        .eq('id', memberId);
+
+      const { data: targetProfile } = await ctx.adminClient
+        .from('users_profiles')
+        .select('email')
+        .eq('id', target.user_id)
+        .maybeSingle();
+
+      const targetEmail = targetProfile?.email ?? target.user_id;
+
+      await ctx.adminClient.from('workspace_audit_logs').insert({
+        workspace_id: workspaceId,
+        actor_user_id: ctx.userId,
+        actor_email: ctx.email,
+        action_type: 'role_changed',
+        target_email: targetEmail,
+        details: `Changed ${targetEmail} role from ${target.role} to ${nextRole}`,
+      });
+
+      return await buildSaasStateResponse(ctx);
+    }
+
+    if (action === 'suspend_member' || action === 'reactivate_member') {
+      const memberId = String(body.memberId ?? '');
+      const { data: target, error: targetErr } = await ctx.adminClient
+        .from('workspace_members')
+        .select('id, user_id, role')
+        .eq('id', memberId)
+        .eq('workspace_id', workspaceId)
+        .single();
+
+      if (targetErr || !target) {
+        throw new ResponseError('Team member not found.', 404);
+      }
+      if (target.user_id === ctx.userId) {
+        throw new ResponseError('You cannot suspend your own account.', 400);
+      }
+      if (target.role === 'Owner') {
+        throw new ResponseError('Workspace Owner access cannot be suspended.', 400);
+      }
+
+      const nextStatus = action === 'suspend_member' ? 'suspended' : 'active';
+      await ctx.adminClient
+        .from('workspace_members')
+        .update({ status: nextStatus })
+        .eq('id', memberId);
+
+      const { data: targetProfile } = await ctx.adminClient
+        .from('users_profiles')
+        .select('email')
+        .eq('id', target.user_id)
+        .maybeSingle();
+
+      const targetEmail = targetProfile?.email ?? target.user_id;
+
+      await ctx.adminClient.from('workspace_audit_logs').insert({
+        workspace_id: workspaceId,
+        actor_user_id: ctx.userId,
+        actor_email: ctx.email,
+        action_type: action === 'suspend_member' ? 'access_suspended' : 'access_reactivated',
+        target_email: targetEmail,
+        details:
+          action === 'suspend_member'
+            ? `Suspended workspace access for ${targetEmail}`
+            : `Reactivated workspace access for ${targetEmail}`,
+      });
+
+      return await buildSaasStateResponse(ctx);
+    }
+
+    if (action === 'remove_member') {
+      const memberId = String(body.memberId ?? '');
+      const { data: target, error: targetErr } = await ctx.adminClient
+        .from('workspace_members')
+        .select('id, user_id, role')
+        .eq('id', memberId)
+        .eq('workspace_id', workspaceId)
+        .single();
+
+      if (targetErr || !target) {
+        throw new ResponseError('Team member not found.', 404);
+      }
+      if (target.user_id === ctx.userId) {
+        throw new ResponseError('You cannot remove your own membership from here.', 400);
+      }
+      if (target.role === 'Owner') {
+        throw new ResponseError('The Workspace Owner cannot be removed.', 400);
+      }
+
+      const { data: targetProfile } = await ctx.adminClient
+        .from('users_profiles')
+        .select('email')
+        .eq('id', target.user_id)
+        .maybeSingle();
+
+      const targetEmail = targetProfile?.email ?? target.user_id;
+
+      await ctx.adminClient
+        .from('workspace_members')
+        .delete()
+        .eq('id', memberId);
+
+      await ctx.adminClient.from('workspace_audit_logs').insert({
+        workspace_id: workspaceId,
+        actor_user_id: ctx.userId,
+        actor_email: ctx.email,
+        action_type: 'access_removed',
+        target_email: targetEmail,
+        details: `Removed ${targetEmail} (${target.role}) from workspace`,
+      });
+
+      return await buildSaasStateResponse(ctx);
+    }
+
+    return await buildSaasStateResponse(ctx);
+  } catch (err) {
+    const status = err instanceof ResponseError ? err.status : 500;
+    return jsonResponse({ error: err instanceof Error ? err.message : 'Team operation failed.' }, status);
+  }
+});
+
+async function buildSaasStateResponse(ctx: {
+  userId: string;
+  email: string;
+  workspaceId: string;
+  role: WorkspaceRole;
+  adminClient: ReturnType<typeof import('https://esm.sh/@supabase/supabase-js@2.49.1').createClient>;
+}) {
+  const [wsRes, membersRes, invitesRes, logsRes, profileRes, uploadsRes] = await Promise.all([
+    ctx.adminClient
+      .from('workspaces')
+      .select('id, name, default_currency, owner_user_id, created_at')
+      .eq('id', ctx.workspaceId)
+      .single(),
+    ctx.adminClient
+      .from('workspace_members')
+      .select('id, user_id, role, status, last_active_at, created_at')
+      .eq('workspace_id', ctx.workspaceId)
+      .order('created_at', { ascending: true }),
+    ctx.adminClient
+      .from('workspace_invites')
+      .select('id, email, role, status, invited_by_email, last_sent_at, created_at')
+      .eq('workspace_id', ctx.workspaceId)
+      .eq('status', 'pending')
+      .order('created_at', { ascending: false }),
+    ctx.adminClient
+      .from('workspace_audit_logs')
+      .select('id, actor_email, action_type, target_email, details, created_at')
+      .eq('workspace_id', ctx.workspaceId)
+      .order('created_at', { ascending: false })
+      .limit(50),
+    ctx.adminClient
+      .from('users_profiles')
+      .select('id, email, full_name, notification_preferences')
+      .eq('id', ctx.userId)
+      .maybeSingle(),
+    ctx.adminClient
+      .from('marketplace_uploads')
+      .select('id', { count: 'exact', head: true })
+      .eq('workspace_id', ctx.workspaceId),
+  ]);
+
+  if (wsRes.error) throw wsRes.error;
+
+  const memberUserIds = Array.from(
+    new Set([
+      wsRes.data.owner_user_id,
+      ...((membersRes.data ?? []).map((m) => String(m.user_id))),
+    ]),
+  );
+
+  const { data: profilesData } = await ctx.adminClient
+    .from('users_profiles')
+    .select('id, email, full_name')
+    .in('id', memberUserIds);
+
+  const profileMap = new Map<string, { email: string; full_name: string | null }>();
+  for (const p of profilesData ?? []) {
+    profileMap.set(String(p.id), { email: String(p.email), full_name: p.full_name as string | null });
+  }
+
+  const ownerProf = profileMap.get(String(wsRes.data.owner_user_id));
+
+  const teamMembers = (membersRes.data ?? []).map((m) => {
+    const prof = profileMap.get(String(m.user_id));
+    return {
+      id: String(m.id),
+      userId: String(m.user_id),
+      name: prof?.full_name || prof?.email?.split('@')[0] || 'Team Member',
+      email: prof?.email || 'member@workspace',
+      role: m.role,
+      status: m.status,
+      lastActiveAt: m.last_active_at || m.created_at,
+      createdAt: m.created_at,
+    };
+  });
+
+  const pendingInvites = (invitesRes.data ?? []).map((inv) => ({
+    id: String(inv.id),
+    email: String(inv.email),
+    role: inv.role,
+    status: inv.status,
+    invitedByEmail: inv.invited_by_email || undefined,
+    invitedAt: inv.last_sent_at || inv.created_at,
+  }));
+
+  const auditLogs = (logsRes.data ?? []).map((log) => ({
+    id: String(log.id),
+    actorEmail: String(log.actor_email),
+    actionType: log.action_type,
+    targetEmail: log.target_email || undefined,
+    details: String(log.details),
+    createdAt: log.created_at,
+  }));
+
+  const notificationPreferences = profileRes.data?.notification_preferences ?? {
+    dailyBrief: true,
+    criticalAlerts: true,
+    stockoutAlerts: true,
+    weeklyDigest: true,
+    briefTime: '06:30',
+  };
+
+  return jsonResponse({
+    ok: true,
+    workspace: {
+      id: String(wsRes.data.id),
+      name: String(wsRes.data.name),
+      currency: wsRes.data.default_currency,
+      createdAt: wsRes.data.created_at,
+      ownerName: ownerProf?.full_name || ownerProf?.email || 'Owner',
+      ownerEmail: ownerProf?.email || '',
+      role: ctx.role,
+      hasUploads: (uploadsRes.count ?? 0) > 0,
+    },
+    currentUser: {
+      id: ctx.userId,
+      name: profileRes.data?.full_name || ctx.email.split('@')[0] || 'Merchant Operator',
+      email: profileRes.data?.email || ctx.email,
+      role: ctx.role,
+      notificationPreferences,
+    },
+    teamMembers,
+    pendingInvites,
+    auditLogs,
+  });
+}

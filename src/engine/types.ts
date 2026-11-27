@@ -552,3 +552,100 @@ export interface OperationsDirectorAnswer {
   }[];
   generatedAt: string;
 }
+
+export type TeamRole =
+  | 'Owner'
+  | 'Admin'
+  | 'Inventory Manager'
+  | 'Content Manager'
+  | 'Marketplace Manager'
+  | 'Executive';
+
+export type TeamMemberStatus = 'active' | 'invited' | 'suspended';
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  currency: CurrencyCode;
+  createdAt: string;
+  ownerName: string;
+  ownerEmail: string;
+  role: TeamRole;
+  hasUploads?: boolean;
+}
+
+export interface TeamMemberRecord {
+  id: string;
+  userId: string;
+  name: string;
+  email: string;
+  role: TeamRole;
+  status: TeamMemberStatus;
+  lastActiveAt: string;
+  createdAt: string;
+}
+
+export interface PendingInviteRecord {
+  id: string;
+  email: string;
+  role: TeamRole;
+  status: 'pending' | 'accepted' | 'cancelled' | 'expired';
+  invitedByEmail?: string;
+  invitedAt: string;
+}
+
+export type WorkspaceAuditAction =
+  | 'user_invited'
+  | 'invite_resent'
+  | 'invite_cancelled'
+  | 'invite_accepted'
+  | 'role_changed'
+  | 'access_suspended'
+  | 'access_reactivated'
+  | 'access_removed'
+  | 'workspace_created'
+  | 'workspace_updated';
+
+export interface WorkspaceAuditRecord {
+  id: string;
+  actorEmail: string;
+  actionType: WorkspaceAuditAction;
+  targetEmail?: string;
+  details: string;
+  createdAt: string;
+}
+
+export interface NotificationPreferences {
+  dailyBrief: boolean;
+  criticalAlerts: boolean;
+  stockoutAlerts: boolean;
+  weeklyDigest: boolean;
+  briefTime: string;
+}
+
+export interface OnboardingState {
+  workspaceCreated: boolean;
+  selectedMarketplace: ChannelId | null;
+  firstExportUploaded: boolean;
+  analysisGenerated: boolean;
+  tasksReviewed: boolean;
+  checklistDismissed: boolean;
+  showMarketplaceSetupModal: boolean;
+}
+
+export interface SaaSWorkspaceState {
+  workspace: WorkspaceSummary;
+  workspaces: WorkspaceSummary[];
+  currentUser: {
+    id: string;
+    name: string;
+    email: string;
+    role: TeamRole;
+    notificationPreferences: NotificationPreferences;
+  };
+  teamMembers: TeamMemberRecord[];
+  pendingInvites: PendingInviteRecord[];
+  auditLogs: WorkspaceAuditRecord[];
+  onboarding: OnboardingState;
+}
+
