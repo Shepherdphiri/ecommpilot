@@ -166,9 +166,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       p_currency: currency,
     });
     if (error) throw error;
-    const workspaceId = String(data);
-    if (session?.user) {
-      await loadUserWorkspaceData(session.user.id);
+    const workspaceId =
+      typeof data === 'string'
+        ? data
+        : String((data as { id?: string } | null)?.id ?? '');
+    if (!workspaceId) {
+      throw new Error('Workspace provisioning did not return a valid workspace ID.');
+    }
+    const currentUser = session?.user ?? (await sb.auth.getUser()).data.user;
+    if (currentUser) {
+      await loadUserWorkspaceData(currentUser.id);
     }
     setActiveWorkspaceId(workspaceId);
     return workspaceId;
