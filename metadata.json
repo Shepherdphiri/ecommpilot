@@ -1,0 +1,8 @@
+{
+  "name": "EcomPilot AI",
+  "description": "Executive merchant intelligence platform that diagnoses stockouts, pricing leaks, listing defects, and marketplace revenue risk across omnichannel stores.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

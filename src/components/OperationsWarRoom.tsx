@@ -1,0 +1,792 @@
+import React, { useState } from 'react';
+import {
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  ClipboardList,
+  RotateCcw,
+  ShieldCheck,
+  ThumbsDown,
+  ThumbsUp,
+} from 'lucide-react';
+import { MARKETPLACE_COMMAND_CENTERS } from '../engine/connectors.ts';
+import {
+  ChannelId,
+  ExecutionDecision,
+  ExecutionTask,
+  RejectionReason,
+  WarRoomSnapshot,
+} from '../engine/types.ts';
+import { REJECTION_REASON_LABELS } from '../engine/validationAndBenchmarks.ts';
+import { formatCompactDate, formatMoney } from '../utils/format.ts';
+
+interface OperationsWarRoomProps {
+  snapshot: WarRoomSnapshot;
+  onOpenResolution: (task: ExecutionTask) => void;
+  onOpenChannelCenter: (channel: ChannelId) => void;
+  onNavigate: (view: 'warroom' | 'channels' | 'tasks' | 'resolution' | 'ceo' | 'upload' | 'email' | 'pdf') => void;
+  onRecommendationFeedback: (
+    decisionId: string,
+    payload: {
+      outcome: 'accepted' | 'rejected' | 'implemented' | 'restore';
+      rejectionReason?: RejectionReason;
+      rejectionNote?: string;
+    },
+  ) => Promise<void>;
+}
+
+const REJECTION_OPTIONS = Object.entries(REJECTION_REASON_LABELS) as [RejectionReason, string][];
+
+export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
+  snapshot,
+  onOpenResolution,
+  onOpenChannelCenter,
+  onNavigate,
+  onRecommendationFeedback,
+}) => {
+  const {
+    currency,
+    revenueAtRisk,
+    netMarginRisk14d,
+    revenueRecoverable,
+    workingCapitalTrapped,
+    storageFeeExposure,
+    returnCostExposure,
+    criticalIssuesCount,
+    highIssuesCount,
+    tasksDueTodayCount,
+    overdueTasksCount,
+    completedTasksCount,
+    revenueRecoveredThisMonth,
+    operationalPerformanceScore,
+    mostImportantAction,
+    decisions,
+    rejectedDecisions,
+    tasks,
+    marketplaceStats,
+    recommendationAccuracy,
+    recommendationLedger,
+  } = snapshot;
+
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  const [rejectionReason, setRejectionReason] = useState<RejectionReason>('margin_too_thin');
+  const [rejectionNote, setRejectionNote] = useState('');
+  const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const [showRejected, setShowRejected] = useState(false);
+
+  const findTaskForDecision = (dec: ExecutionDecision): ExecutionTask | undefined =>
+    tasks.find((t) => t.decisionId === dec.id);
+
+  const topTask = mostImportantAction?.taskId
+    ? tasks.find((t) => t.taskId === mostImportantAction.taskId)
+    : tasks.find((t) => t.status !== 'Resolved' && t.status !== 'Cancelled');
+
+  const submitFeedback = async (
+    decisionId: string,
+    payload: {
+      outcome: 'accepted' | 'rejected' | 'implemented' | 'restore';
+      rejectionReason?: RejectionReason;
+      rejectionNote?: string;
+    },
+  ) => {
+    setSubmittingId(decisionId);
+    try {
+      await onRecommendationFeedback(decisionId, payload);
+      if (payload.outcome === 'rejected') {
+        setRejectingId(null);
+        setRejectionNote('');
+      }
+    } finally {
+      setSubmittingId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-8">
+      {/* 1. OPERATIONS WAR ROOM MASTHEAD & PRIMARY EXECUTION METRICS */}
+      <section className="rounded-xl border border-slate-200 bg-white">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 px-6 py-5">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+              <span className="font-semibold text-slate-800">{snapshot.merchantName}</span>
+              <span aria-hidden="true">·</span>
+              <span>{snapshot.sourceLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span>Updated {formatCompactDate(snapshot.generatedAt)}</span>
+            </div>
+            <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+              OPERATIONS WAR ROOM
+            </h1>
+            <p className="mt-1 text-xs text-slate-600">
+              Problem → Root Cause → Decision → Task → Resolution → Outcome → Revenue Recovered
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('ceo')}
+              className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              Ask Operations Director
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('tasks')}
+              className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              Open Task Engine ({tasksDueTodayCount} Due)
+            </button>
+          </div>
+        </div>
+
+        {/* 7 War Room Executive KPIs */}
+        <div className="grid grid-cols-2 divide-y divide-slate-200 sm:grid-cols-4 lg:grid-cols-7 lg:divide-x lg:divide-y-0">
+          <div className="p-4">
+            <div className="text-xs font-medium text-slate-500">Revenue At Risk</div>
+            <div className="mt-1.5 text-xl font-bold tabular-nums text-red-700">
+              {formatMoney(revenueAtRisk, currency)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500">Active exposure</div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs font-medium text-slate-500">Revenue Recoverable</div>
+            <div className="mt-1.5 text-xl font-bold tabular-nums text-blue-800">
+              {formatMoney(revenueRecoverable, currency)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500">Weighted by confidence</div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs font-medium text-slate-500">Critical Issues</div>
+            <div className="mt-1.5 text-xl font-bold tabular-nums text-slate-900">
+              {criticalIssuesCount}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500">{highIssuesCount} high priority</div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs font-medium text-slate-500">Tasks Due Today</div>
+            <div className="mt-1.5 text-xl font-bold tabular-nums text-slate-900">
+              {tasksDueTodayCount}
+            </div>
+            <div className="mt-0.5 text-[11px] font-medium text-red-700">
+              {overdueTasksCount} overdue
+            </div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs font-medium text-slate-500">Completed Tasks</div>
+            <div className="mt-1.5 text-xl font-bold tabular-nums text-emerald-700">
+              {completedTasksCount}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500">
+              {snapshot.monthlyImpact.resolutionRatePct}% resolution rate
+            </div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs font-medium text-slate-500">Recovered This Month</div>
+            <div className="mt-1.5 text-xl font-bold tabular-nums text-emerald-700">
+              {formatMoney(revenueRecoveredThisMonth, currency)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500">Verified in ledger</div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs font-medium text-slate-500">Ops Performance Score</div>
+            <div className="mt-1.5 text-xl font-bold tabular-nums text-slate-900">
+              {operationalPerformanceScore}/100
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500">
+              {snapshot.monthlyImpact.avgResolutionTimeHours}h avg fix time
+            </div>
+          </div>
+        </div>
+
+        {/* Separated Financial Risk Breakdown (Never Combined) */}
+        <div className="grid grid-cols-2 divide-y divide-slate-200 border-t border-slate-200 bg-slate-50 sm:grid-cols-5 sm:divide-x sm:divide-y-0 tabular-nums">
+          <div className="px-4 py-3">
+            <div className="text-[11px] text-slate-500">14-Day Net Margin Risk</div>
+            <div className="mt-0.5 text-sm font-bold text-red-700">
+              {formatMoney(netMarginRisk14d, currency)}
+            </div>
+          </div>
+          <div className="px-4 py-3">
+            <div className="text-[11px] text-slate-500">Recoverable Margin (14d)</div>
+            <div className="mt-0.5 text-sm font-bold text-blue-800">
+              {formatMoney(revenueRecoverable, currency)}
+            </div>
+          </div>
+          <div className="px-4 py-3">
+            <div className="text-[11px] text-slate-500">Working Capital Trapped</div>
+            <div className="mt-0.5 text-sm font-bold text-amber-700">
+              {formatMoney(workingCapitalTrapped, currency)}
+            </div>
+          </div>
+          <div className="px-4 py-3">
+            <div className="text-[11px] text-slate-500">Storage Fee Exposure (/mo)</div>
+            <div className="mt-0.5 text-sm font-bold text-slate-900">
+              {formatMoney(storageFeeExposure, currency)}
+            </div>
+          </div>
+          <div className="px-4 py-3">
+            <div className="text-[11px] text-slate-500">Return Cost Exposure (14d)</div>
+            <div className="mt-0.5 text-sm font-bold text-red-700">
+              {formatMoney(returnCostExposure, currency)}
+            </div>
+          </div>
+        </div>
+
+        {/* Recommendation Validation Funnel Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 bg-white px-6 py-3 text-xs tabular-nums">
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="font-semibold text-slate-800">Recommendation Accuracy Loop:</span>
+            <span className="text-slate-600">
+              Presented <span className="font-bold text-slate-900">{recommendationAccuracy.totalPresented}</span>
+            </span>
+            <span className="text-slate-600">
+              Accepted <span className="font-bold text-blue-800">{recommendationAccuracy.acceptedCount}</span>
+            </span>
+            <span className="text-slate-600">
+              Rejected <span className="font-bold text-red-700">{recommendationAccuracy.rejectedCount}</span>
+            </span>
+            <span className="text-slate-600">
+              Implemented <span className="font-bold text-amber-700">{recommendationAccuracy.implementedCount}</span>
+            </span>
+            <span className="text-slate-600">
+              Verified <span className="font-bold text-emerald-700">{recommendationAccuracy.verifiedCount}</span>
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="text-slate-600">
+              Acceptance Rate:{' '}
+              <span className="font-bold text-slate-900">
+                {recommendationAccuracy.acceptedCount + recommendationAccuracy.rejectedCount > 0
+                  ? `${recommendationAccuracy.acceptanceRatePct}%`
+                  : 'Awaiting Feedback'}
+              </span>
+            </span>
+            <span className="text-slate-600">
+              Recovery Accuracy:{' '}
+              <span className="font-bold text-emerald-700">
+                {recommendationAccuracy.verifiedCount > 0
+                  ? `${recommendationAccuracy.revenueValidationAccuracyPct}%`
+                  : 'Pending Verification'}
+              </span>
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* 2. MOST IMPORTANT ACTION TODAY */}
+      {mostImportantAction && (
+        <section className="rounded-xl border border-slate-900 bg-white p-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="max-w-3xl">
+              <div className="text-xs font-bold uppercase tracking-wider text-red-700">
+                Most Important Action Today
+              </div>
+              <h2 className="mt-1 text-2xl font-bold text-slate-900">
+                {mostImportantAction.headline}
+              </h2>
+              <p className="mt-1.5 text-sm text-slate-600">{mostImportantAction.detail}</p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-6 shrink-0">
+              <div>
+                <div className="text-xs text-slate-500">Expected Recovery</div>
+                <div className="mt-0.5 text-2xl font-bold tabular-nums text-emerald-700">
+                  {formatMoney(mostImportantAction.expectedRecovery, currency)}
+                </div>
+              </div>
+
+              {topTask && (
+                <button
+                  type="button"
+                  onClick={() => onOpenResolution(topTask)}
+                  className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-800 whitespace-nowrap"
+                >
+                  Execute &amp; Resolve Now
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 3. MARKETPLACE COMMAND CENTERS OVERVIEW */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-bold uppercase tracking-wide text-slate-700">
+            Marketplace Command Centers
+          </h2>
+          <button
+            type="button"
+            onClick={() => onNavigate('channels')}
+            className="text-xs font-medium text-blue-700 hover:text-blue-800"
+          >
+            View All Channel Centers
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {marketplaceStats.map((ms) => {
+            const dc = snapshot.dataCenters.find((d) => d.channel === ms.channel);
+            const readiness = dc?.readinessScore ?? 100;
+            const blockedCount = dc?.blockedAnalysesCount ?? 0;
+            return (
+              <button
+                key={ms.channel}
+                type="button"
+                onClick={() => onOpenChannelCenter(ms.channel)}
+                className="group flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 text-left transition-colors hover:border-blue-700"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-base font-bold text-slate-900 group-hover:text-blue-800">
+                      {ms.name}
+                    </span>
+                    <span
+                      className={`text-xs font-bold tabular-nums ${
+                        ms.criticalIssues > 0 ? 'text-red-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {ms.openIssues} active
+                    </span>
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">{ms.topFocus}</div>
+                  <div className="mt-2 flex items-center justify-between text-[11px] tabular-nums">
+                    <span className="text-slate-500">
+                      Data Readiness:{' '}
+                      <span
+                        className={`font-bold ${
+                          readiness === 100 ? 'text-emerald-700' : 'text-amber-700'
+                        }`}
+                      >
+                        {readiness}%
+                      </span>
+                    </span>
+                    {blockedCount > 0 && (
+                      <span className="font-semibold text-red-700">
+                        {blockedCount} analysis blocked
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3 text-xs tabular-nums">
+                  <div>
+                    <span className="text-slate-500">Risk: </span>
+                    <span className="font-bold text-red-700">
+                      {formatMoney(ms.revenueAtRisk, currency)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Recoverable: </span>
+                    <span className="font-bold text-blue-800">
+                      {formatMoney(ms.recoverableRevenue, currency)}
+                    </span>
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 4. EXECUTION QUEUE (Problem -> Root Cause -> Decision -> Task -> Outcome) */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              Active Execution Queue ({decisions.length} Prioritized Actions)
+            </h2>
+            <p className="text-xs text-slate-500">
+              Ranked by recoverable revenue and confidence score calibrated by the Historical Learning Engine.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('resolution')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-700" />
+            Open Resolution Center
+          </button>
+        </div>
+
+        {decisions.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
+            <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-600" />
+            <h3 className="mt-3 text-base font-semibold text-slate-900">
+              All operational issues resolved
+            </h3>
+            <p className="mt-1 text-xs text-slate-500">
+              Upload fresh marketplace exports or review the Historical Learning Engine in the Resolution Center.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {decisions.map((dec) => {
+              const linkedTask = findTaskForDecision(dec);
+              return (
+                <article
+                  key={dec.id}
+                  className="rounded-xl border border-slate-200 bg-white p-6"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span
+                          className={`font-bold uppercase tracking-wide ${
+                            dec.severity === 'critical'
+                              ? 'text-red-700'
+                              : dec.severity === 'high'
+                                ? 'text-amber-700'
+                                : 'text-slate-700'
+                          }`}
+                        >
+                          {dec.severity}
+                        </span>
+                        <span className="text-slate-300" aria-hidden="true">·</span>
+                        <span className="font-semibold text-slate-800">
+                          #{dec.priorityRank} Priority
+                        </span>
+                        <span className="text-slate-300" aria-hidden="true">·</span>
+                        <span className="font-medium text-slate-700">
+                          {MARKETPLACE_COMMAND_CENTERS[dec.channel].name}
+                        </span>
+                        <span className="text-slate-300" aria-hidden="true">·</span>
+                        <span className="tabular-nums text-slate-500">{dec.sku}</span>
+                      </div>
+
+                      <h3 className="mt-1.5 text-lg font-bold text-slate-900">
+                        {dec.issue} — {dec.productTitle}
+                      </h3>
+                    </div>
+
+                    {/* Revenue Recovery Engine Strip */}
+                    <div className="flex flex-wrap items-center gap-6 shrink-0">
+                      <div className="text-right">
+                        <div className="text-[11px] text-slate-500">14d Revenue At Risk</div>
+                        <div className="text-base font-bold tabular-nums text-slate-900">
+                          {formatMoney(dec.estimatedRevenueAtRisk, currency)}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[11px] text-slate-500">14d Margin Risk</div>
+                        <div className="text-base font-bold tabular-nums text-red-700">
+                          {formatMoney(dec.estimatedNetMarginRisk14d, currency)}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[11px] text-slate-500">Recoverable Margin</div>
+                        <div className="text-lg font-bold tabular-nums text-blue-800">
+                          {formatMoney(dec.estimatedRecoverableMargin, currency)}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[11px] text-slate-500">Confidence</div>
+                        <div className="text-lg font-bold tabular-nums text-slate-900">
+                          {dec.confidenceScore}%
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Root Cause Engine Metrics */}
+                  <div className="grid grid-cols-2 gap-4 border-b border-slate-100 py-3.5 sm:grid-cols-5">
+                    {dec.rootCauseMetrics.map((m) => (
+                      <div key={m.label}>
+                        <div className="text-[11px] text-slate-500">{m.label}</div>
+                        <div
+                          className={`mt-0.5 text-sm font-bold tabular-nums ${
+                            m.tone === 'critical'
+                              ? 'text-red-700'
+                              : m.tone === 'warning'
+                                ? 'text-amber-700'
+                                : 'text-slate-900'
+                          }`}
+                        >
+                          {m.value}
+                        </div>
+                      </div>
+                    ))}
+                    <div>
+                      <div className="text-[11px] text-slate-500">Smart Owner</div>
+                      <div className="mt-0.5 text-sm font-semibold text-slate-900">
+                        {dec.whoShouldDoIt}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500">Due Date</div>
+                      <div className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900">
+                        {dec.whenItShouldBeDone < snapshot.todayDate
+                          ? `Overdue (${dec.whenItShouldBeDone})`
+                          : dec.whenItShouldBeDone === snapshot.todayDate
+                            ? 'Due Today'
+                            : dec.whenItShouldBeDone}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Why It Happened -> What Must Be Done -> Expected Result */}
+                  <div className="grid grid-cols-1 gap-4 pt-4 md:grid-cols-3">
+                    <div>
+                      <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                        Root Cause
+                      </div>
+                      <p className="mt-1 text-sm text-slate-700">{dec.whyItHappened}</p>
+                      {dec.learningNote && (
+                        <p className="mt-1.5 text-xs text-blue-800">{dec.learningNote}</p>
+                      )}
+                    </div>
+
+                    <div>
+                      <div className="text-[11px] font-bold uppercase tracking-wide text-blue-800">
+                        Execution Decision &amp; Playbook
+                      </div>
+                      <p className="mt-1 text-sm font-semibold text-slate-900">
+                        {dec.whatMustBeDone}
+                      </p>
+                      <div className="mt-1.5 text-xs text-slate-500">
+                        {dec.playbook.steps.length}-step playbook ({dec.playbook.estimatedTimeLabel})
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-800">
+                        Expected Outcome
+                      </div>
+                      <p className="mt-1 text-sm text-emerald-900">{dec.expectedResult}</p>
+                    </div>
+                  </div>
+
+                  {/* Trust Engine Audit Trail */}
+                  <div className="mt-4 grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs md:grid-cols-2">
+                    <div className="space-y-1">
+                      <div>
+                        <span className="font-bold text-slate-800">Data Used: </span>
+                        <span className="text-slate-600">{dec.trustAudit.dataUsed}</span>
+                      </div>
+                      <div>
+                        <span className="font-bold text-slate-800">Rule Triggered: </span>
+                        <span className="text-slate-700">{dec.trustAudit.ruleTriggered}</span>
+                      </div>
+                      <div>
+                        <span className="font-bold text-slate-800">Calculation: </span>
+                        <span className="text-slate-700">{dec.trustAudit.calculation}</span>
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <div>
+                        <span className="font-bold text-red-800">If You Do Nothing: </span>
+                        <span className="text-slate-700">{dec.trustAudit.ifDoNothing}</span>
+                      </div>
+                      <div>
+                        <span className="font-bold text-emerald-800">If You Act: </span>
+                        <span className="text-slate-700">{dec.trustAudit.ifAct}</span>
+                      </div>
+                      <div>
+                        <span className="font-bold text-slate-800">Confidence Basis: </span>
+                        <span className="text-slate-600">{dec.trustAudit.confidence}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Action Footer & Merchant Validation Loop */}
+                  <div className="mt-5 space-y-3 border-t border-slate-100 pt-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                        <span className="font-medium text-slate-700">
+                          Task: {linkedTask?.taskId} · Status: {linkedTask?.status ?? 'Open'}
+                        </span>
+                        <span className="text-slate-300" aria-hidden="true">·</span>
+                        <span
+                          className={`font-semibold capitalize ${
+                            dec.lifecycleStatus === 'verified'
+                              ? 'text-emerald-700'
+                              : dec.lifecycleStatus === 'implemented'
+                                ? 'text-amber-700'
+                                : dec.lifecycleStatus === 'accepted'
+                                  ? 'text-blue-800'
+                                  : 'text-slate-600'
+                          }`}
+                        >
+                          Recommendation: {dec.lifecycleStatus ?? 'presented'}
+                        </span>
+                        {dec.calibrationAdjustmentPct !== undefined && dec.calibrationAdjustmentPct !== 0 && (
+                          <>
+                            <span className="text-slate-300" aria-hidden="true">·</span>
+                            <span className="font-medium text-blue-800">
+                              Learned weight {dec.calibrationAdjustmentPct > 0 ? `+${dec.calibrationAdjustmentPct}%` : `${dec.calibrationAdjustmentPct}%`}
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {dec.lifecycleStatus !== 'accepted' && dec.lifecycleStatus !== 'implemented' && dec.lifecycleStatus !== 'verified' && (
+                          <button
+                            type="button"
+                            disabled={submittingId === dec.id}
+                            onClick={() => submitFeedback(dec.id, { outcome: 'accepted' })}
+                            className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-60 whitespace-nowrap"
+                          >
+                            <ThumbsUp className="h-3.5 w-3.5" />
+                            Accept
+                          </button>
+                        )}
+                        {dec.lifecycleStatus !== 'implemented' && dec.lifecycleStatus !== 'verified' && (
+                          <button
+                            type="button"
+                            disabled={submittingId === dec.id}
+                            onClick={() => submitFeedback(dec.id, { outcome: 'implemented' })}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                            Mark Implemented
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={submittingId === dec.id}
+                          onClick={() =>
+                            setRejectingId(rejectingId === dec.id ? null : dec.id)
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:border-red-200 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                        >
+                          <ThumbsDown className="h-3.5 w-3.5" />
+                          Reject
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('tasks')}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                        >
+                          <ClipboardList className="h-3.5 w-3.5" />
+                          Manage Task
+                        </button>
+                        {linkedTask && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenResolution(linkedTask)}
+                            className="rounded-lg bg-blue-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
+                          >
+                            Execute Playbook &amp; Resolve
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {rejectingId === dec.id && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-red-50/70 p-3 text-xs">
+                        <span className="font-semibold text-red-900">Rejection Reason:</span>
+                        <select
+                          aria-label="Rejection Reason"
+                          value={rejectionReason}
+                          onChange={(e) => setRejectionReason(e.target.value as RejectionReason)}
+                          className="rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
+                        >
+                          {REJECTION_OPTIONS.map(([val, label]) => (
+                            <option key={val} value={val}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={rejectionNote}
+                          onChange={(e) => setRejectionNote(e.target.value)}
+                          placeholder="Optional note to train prioritization..."
+                          className="min-w-[200px] flex-1 rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={submittingId === dec.id}
+                          onClick={() =>
+                            submitFeedback(dec.id, {
+                              outcome: 'rejected',
+                              rejectionReason,
+                              rejectionNote,
+                            })
+                          }
+                          className="rounded-md bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+                        >
+                          Confirm Reject
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRejectingId(null)}
+                          className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        {rejectedDecisions.length > 0 && (
+          <div className="rounded-xl border border-slate-200 bg-white">
+            <button
+              type="button"
+              onClick={() => setShowRejected(!showRejected)}
+              className="flex w-full items-center justify-between px-5 py-3 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <span>
+                Rejected Recommendations ({rejectedDecisions.length}) — Logged in Merchant Feedback Loop
+              </span>
+              <span className="text-blue-700">{showRejected ? 'Hide' : 'Review & Restore'}</span>
+            </button>
+            {showRejected && (
+              <div className="divide-y divide-slate-200 border-t border-slate-200">
+                {rejectedDecisions.map((rej) => {
+                  const ledger = recommendationLedger.find((l) => l.decisionId === rej.id);
+                  return (
+                    <div
+                      key={rej.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs"
+                    >
+                      <div>
+                        <span className="font-bold text-slate-900">
+                          {rej.issue} — {rej.productTitle}
+                        </span>
+                        <span className="ml-2 text-slate-500">
+                          ({MARKETPLACE_COMMAND_CENTERS[rej.channel].shortName} · {rej.sku})
+                        </span>
+                        <div className="mt-0.5 text-red-700">
+                          Reason:{' '}
+                          {ledger?.rejectionReason
+                            ? REJECTION_REASON_LABELS[ledger.rejectionReason]
+                            : 'Rejected'}
+                          {ledger?.rejectionNote ? ` — "${ledger.rejectionNote}"` : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={submittingId === rej.id}
+                        onClick={() => submitFeedback(rej.id, { outcome: 'restore' })}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Restore to Queue
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
