@@ -567,6 +567,17 @@ export function mergeSlotPayloadIntoRecords(
     map.set(`${rec.channel}::${rec.sku}`, rec);
   }
 
+  const orderLineAgg = new Map<
+    string,
+    {
+      unitsFromLines: number;
+      hasLineQty: boolean;
+      hasExplicitVelocity: boolean;
+      minDateMs: number | null;
+      maxDateMs: number | null;
+    }
+  >();
+
   incoming.forEach((inc, idx) => {
     const raw = rawRows[idx] || {};
     const key = `${def.channel}::${inc.sku}`;
@@ -607,21 +618,52 @@ export function mergeSlotPayloadIntoRecords(
 
     if (owned.has('orders')) {
       merged.hasOrdersData = true;
-      if (
-        hasNonEmptyKey(
-          raw,
-          'daily_velocity',
-          'velocity',
-          'avg_daily_sales',
-          'units_per_day',
-          'units_sold_30d',
-          'sales_30d',
-          'monthly_units',
-          'orders_30d',
-        )
-      ) {
+      const hasExplicitVel = hasNonEmptyKey(
+        raw,
+        'daily_velocity',
+        'velocity',
+        'avg_daily_sales',
+        'units_per_day',
+        'units_sold_30d',
+        'sales_30d',
+        'monthly_units',
+        'orders_30d',
+      );
+      if (hasExplicitVel) {
         merged.dailyVelocity = inc.dailyVelocity;
         merged.unitsSold30d = inc.unitsSold30d;
+      }
+      if (hasNonEmptyKey(raw, 'order_id', 'external_order_id', 'order_qty', 'quantity', 'units')) {
+        const normRaw: Record<string, unknown> = {};
+        for (const [rk, rv] of Object.entries(raw)) {
+          normRaw[rk.trim().toLowerCase().replace(/[\s-]+/g, '_')] = rv;
+        }
+        const qtyVal = normRaw.order_qty ?? normRaw.quantity ?? normRaw.units;
+        const parsedQty = qtyVal !== undefined && qtyVal !== null && String(qtyVal).trim() !== ''
+          ? Math.max(0, Math.round(Number(String(qtyVal).replace(/[^0-9.-]/g, '')) || 0))
+          : undefined;
+        const agg = orderLineAgg.get(key) ?? {
+          unitsFromLines: 0,
+          hasLineQty: false,
+          hasExplicitVelocity: false,
+          minDateMs: null,
+          maxDateMs: null,
+        };
+        if (hasExplicitVel) agg.hasExplicitVelocity = true;
+        if (parsedQty !== undefined) {
+          agg.unitsFromLines += parsedQty;
+          agg.hasLineQty = true;
+        }
+        const dateVal = normRaw.sale_date ?? normRaw.order_date ?? normRaw.ordered_at ?? normRaw.date;
+        if (dateVal) {
+          const parsedD = new Date(String(dateVal));
+          if (!Number.isNaN(parsedD.getTime())) {
+            const ms = Date.UTC(parsedD.getUTCFullYear(), parsedD.getUTCMonth(), parsedD.getUTCDate());
+            agg.minDateMs = agg.minDateMs === null ? ms : Math.min(agg.minDateMs, ms);
+            agg.maxDateMs = agg.maxDateMs === null ? ms : Math.max(agg.maxDateMs, ms);
+          }
+        }
+        orderLineAgg.set(key, agg);
       }
       if (hasNonEmptyKey(raw, 'velocity_change_14d_pct', 'velocity_change')) merged.velocityChange14dPct = inc.velocityChange14dPct;
       if (hasNonEmptyKey(raw, 'return_rate_pct', 'returns_pct', 'return_rate')) merged.returnRatePct = inc.returnRatePct;
@@ -673,6 +715,21 @@ export function mergeSlotPayloadIntoRecords(
 
     map.set(key, merged);
   });
+
+  for (const [key, agg] of orderLineAgg.entries()) {
+    if (!agg.hasExplicitVelocity && agg.hasLineQty) {
+      const rec = map.get(key);
+      if (rec) {
+        const spanDays =
+          agg.minDateMs !== null && agg.maxDateMs !== null
+            ? Math.max(1, Math.round((agg.maxDateMs - agg.minDateMs) / 86400000) + 1)
+            : 30;
+        const computedVel = Number((agg.unitsFromLines / spanDays).toFixed(2));
+        rec.dailyVelocity = computedVel;
+        rec.unitsSold30d = spanDays <= 30 ? agg.unitsFromLines : Math.round(computedVel * 30);
+      }
+    }
+  }
 
   return Array.from(map.values());
 }
@@ -743,6 +800,9 @@ export function clearSlotFieldsFromRecords(
       next.msrp = 0;
       next.buyBoxPrice = null;
       next.buyBoxOwned = true;
+    }
+    if (!remainingGroups.has('inventory') && !remainingGroups.has('pricing')) {
+      next.unitCost = 0;
     }
 
     return next;

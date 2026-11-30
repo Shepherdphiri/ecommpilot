@@ -136,6 +136,7 @@ export interface UnitEconomicsBreakdown {
   safeMinimumPrice: number;
   isLossMaking: boolean;
   belowMinMargin: boolean;
+  hasValidCost?: boolean;
 }
 
 export interface DecisionTrustAudit {
@@ -261,6 +262,9 @@ export interface LearningRecord {
   notes: string;
   evidenceFileName?: string;
   resolvedAt: string;
+  status?: 'verified' | 'superseded';
+  supersededAt?: string;
+  supersededReason?: string;
 }
 
 export type RecommendationLifecycleStatus =
@@ -543,6 +547,12 @@ export interface WarRoomSnapshot {
   ceoSummary: CeoSummaryMetrics;
   monthlyImpact: MonthlyImpactMetrics;
   records: UnifiedSkuRecord[];
+  pagination?: {
+    page: number;
+    pageSize: number;
+    totalDecisions: number;
+    totalTasks: number;
+  };
 }
 
 export interface OperationsDirectorAnswer {
@@ -557,6 +567,9 @@ export interface OperationsDirectorAnswer {
     expectedRecovery: string;
   }[];
   generatedAt: string;
+  sourceMode?: 'ai' | 'deterministic';
+  degradedMode?: boolean;
+  degradedReason?: string;
 }
 
 export type TeamRole =
@@ -624,6 +637,8 @@ export type WorkspaceAuditAction =
   | 'access_removed'
   | 'workspace_created'
   | 'workspace_updated'
+  | 'ownership_transferred'
+  | 'slot_cleared'
   | 'upload_processed';
 
 export interface WorkspaceAuditRecord {

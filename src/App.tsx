@@ -75,6 +75,7 @@ import {
   saveOnboardingInSupabase,
   submitRecommendationFeedbackToSupabase,
   toggleMemberSuspensionInSupabase,
+  transferWorkspaceOwnershipInSupabase,
   updateProfileNotificationsInSupabase,
   updateTaskInSupabase,
   updateWorkspaceCurrencyInSupabase,
@@ -865,6 +866,7 @@ export default function App() {
       throw new Error((data as { error?: string }).error || 'Failed to clear uploaded slot.');
     }
     setSnapshot(data.snapshot as WarRoomSnapshot);
+    if (data.saasState) setSaasState(data.saasState as SaaSWorkspaceState);
   };
 
   const handleResetDemo = async () => {
@@ -1093,6 +1095,26 @@ export default function App() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to remove team member.');
+    setSaasState(data.saasState as SaaSWorkspaceState);
+  };
+
+  const handleTransferOwnershipAction = async (newOwnerMemberId: string) => {
+    if (supabaseEnabled && activeWorkspaceId) {
+      const next = await transferWorkspaceOwnershipInSupabase(activeWorkspaceId, newOwnerMemberId);
+      applyEdgeSaasPayload(next);
+      await refreshMemberships();
+      const liveSnapshot = await fetchSupabaseWarRoomSnapshot(activeWorkspaceId);
+      setSnapshot(liveSnapshot);
+      return;
+    }
+
+    const res = await apiFetch('/api/saas/workspaces/transfer-ownership', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ newOwnerMemberId }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to transfer workspace ownership.');
     setSaasState(data.saasState as SaaSWorkspaceState);
   };
 
@@ -1760,6 +1782,7 @@ export default function App() {
                 onChangeMemberRole={handleChangeMemberRoleAction}
                 onToggleMemberSuspend={handleToggleMemberSuspendAction}
                 onRemoveMember={handleRemoveMemberAction}
+                onTransferOwnership={handleTransferOwnershipAction}
                 onUpdateProfile={handleUpdateProfileAction}
                 onSignOut={handleSignOut}
               />

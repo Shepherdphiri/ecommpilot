@@ -253,7 +253,7 @@ function calibrateFromRealLearning(
   learningHistory: LearningRecord[],
 ): { confidence: number; recoveryRatio: number; confidenceReason: string; learningNote?: string } {
   const exactMatches = learningHistory.filter(
-    (l) => l.marketplace === channel && l.category === category,
+    (l) => l.status !== 'superseded' && l.marketplace === channel && l.category === category,
   );
 
   if (exactMatches.length === 0) {
@@ -347,6 +347,7 @@ function detectExecutionDecisionsForRecord(
     r.hasOrdersData !== false &&
     r.sellingPrice > 0 &&
     r.dailyVelocity > 0 &&
+    econ.hasValidCost &&
     (econ.isLossMaking || econ.belowMinMargin)
   ) {
     const active14dLoss = econ.isLossMaking
@@ -573,7 +574,8 @@ function detectExecutionDecisionsForRecord(
   ) {
     const buyBoxEcon = calculateUnitEconomics(r, r.buyBoxPrice);
     const alt = suggestBestAlternativeChannel(r.channel, r);
-    const unsafeToMatch = buyBoxEcon.isLossMaking || buyBoxEcon.belowMinMargin;
+    const missingCost = !buyBoxEcon.hasValidCost;
+    const unsafeToMatch = missingCost || buyBoxEcon.isLossMaking || buyBoxEcon.belowMinMargin;
     const cal = calibrateFromRealLearning(
       r.channel,
       'buy_box',
@@ -594,12 +596,20 @@ function detectExecutionDecisionsForRecord(
         severity: 'high',
         priorityRank: 0,
         priorityScore: recMargin,
-        issue: 'Buy Box Loss (Price Match Blocked by Safety Floor)',
-        whyItHappened: `Competitor Buy Box at ${curSym}${r.buyBoxPrice} yields ${curSym}${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% margin), below Break-Even ${curSym}${econ.breakEvenPrice} / Safe Min ${curSym}${econ.safeMinimumPrice}.`,
-        whatMustBeDone: `DO NOT match ${curSym}${r.buyBoxPrice}. Keep Safe Min ${curSym}${econ.safeMinimumPrice}, launch a 2-unit bundle, pause ads, or reallocate stock to ${alt.channelName} (${alt.feeSavingsPct}% lower fee).`,
+        issue: missingCost
+          ? 'Buy Box Ownership Loss (Missing Cost Data)'
+          : 'Buy Box Loss (Price Match Blocked by Safety Floor)',
+        whyItHappened: missingCost
+          ? `Buy Box price is ${curSym}${r.buyBoxPrice} vs your ${curSym}${r.sellingPrice}, but unit_cost (COGS) is missing/zero. Automated repricing is blocked until verified cost data is uploaded.`
+          : `Competitor Buy Box at ${curSym}${r.buyBoxPrice} yields ${curSym}${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% margin), below Break-Even ${curSym}${econ.breakEvenPrice} / Safe Min ${curSym}${econ.safeMinimumPrice}.`,
+        whatMustBeDone: missingCost
+          ? `Upload verified unit_cost (COGS) in your Inventory/Pricing export before repricing, or bundle/pause ads in the interim.`
+          : `DO NOT match ${curSym}${r.buyBoxPrice}. Keep Safe Min ${curSym}${econ.safeMinimumPrice}, launch a 2-unit bundle, pause ads, or reallocate stock to ${alt.channelName} (${alt.feeSavingsPct}% lower fee).`,
         whoShouldDoIt: assignSmartOwner('buy_box'),
         whenItShouldBeDone: getDateStr(0),
-        expectedResult: `Prevents margin-destroying discount and recovers ${curSym}${recMargin.toLocaleString()} via bundles/channel mix.`,
+        expectedResult: missingCost
+          ? `Prevents blind below-cost repricing until unit_cost is supplied.`
+          : `Prevents margin-destroying discount and recovers ${curSym}${recMargin.toLocaleString()} via bundles/channel mix.`,
         estimatedRevenueAtRisk: revRisk14d,
         estimatedNetMarginRisk14d: marginRisk14d,
         estimatedRecoverableRevenue: recMargin,
@@ -612,25 +622,33 @@ function detectExecutionDecisionsForRecord(
         unitEconomics: buyBoxEcon,
         safetyBlockedPriceCut: true,
         trustAudit: {
-          dataUsed: `Current ${curSym}${r.sellingPrice}, Buy Box ${curSym}${r.buyBoxPrice}, Cost ${curSym}${r.unitCost}, Fee ${r.marketplaceFeePct}%, Fulfillment ${curSym}${r.fulfillmentCost}, VAT ${r.vatRatePct}%`,
-          ruleTriggered: `Commercial Safety Gate blocked price cut: Buy Box ${curSym}${r.buyBoxPrice} < Safe Minimum Price ${curSym}${econ.safeMinimumPrice}`,
-          calculation: `Matching ${curSym}${r.buyBoxPrice} leaves ${curSym}${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% < ${r.minMarginPct}% floor). Protected 14d margin = ${curSym}${recMargin.toLocaleString()}`,
+          dataUsed: missingCost
+            ? `Current ${curSym}${r.sellingPrice}, Buy Box ${curSym}${r.buyBoxPrice}, Cost: Missing Cost Data, Fee ${r.marketplaceFeePct}%, Fulfillment ${curSym}${r.fulfillmentCost}`
+            : `Current ${curSym}${r.sellingPrice}, Buy Box ${curSym}${r.buyBoxPrice}, Cost ${curSym}${r.unitCost}, Fee ${r.marketplaceFeePct}%, Fulfillment ${curSym}${r.fulfillmentCost}, VAT ${r.vatRatePct}%`,
+          ruleTriggered: missingCost
+            ? `Commercial Safety Gate blocked price cut: Missing Cost Data (unit_cost <= 0)`
+            : `Commercial Safety Gate blocked price cut: Buy Box ${curSym}${r.buyBoxPrice} < Safe Minimum Price ${curSym}${econ.safeMinimumPrice}`,
+          calculation: missingCost
+            ? `Safe Min Price: Missing Cost Data — price reduction blocked until COGS is supplied.`
+            : `Matching ${curSym}${r.buyBoxPrice} leaves ${curSym}${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% < ${r.minMarginPct}% floor). Protected 14d margin = ${curSym}${recMargin.toLocaleString()}`,
           confidence: cal.confidenceReason,
           ifDoNothing: `Buy Box stays lost (${curSym}${marginRisk14d.toLocaleString()} 14d margin exposure), OR blind repricing destroys margin.`,
-          ifAct: `Bundling + Safe Min ${curSym}${econ.safeMinimumPrice} + ${alt.channelName} allocation recovers ${curSym}${recMargin.toLocaleString()} profitably.`,
+          ifAct: missingCost
+            ? `Supplying unit_cost enables safe margin-floor repricing or bundling.`
+            : `Bundling + Safe Min ${curSym}${econ.safeMinimumPrice} + ${alt.channelName} allocation recovers ${curSym}${recMargin.toLocaleString()} profitably.`,
         },
         playbook: buildPlaybook('pricing', r.channel, r, {
-          safeMinPrice: econ.safeMinimumPrice,
+          safeMinPrice: missingCost ? r.sellingPrice : econ.safeMinimumPrice,
           altChannelName: alt.channelName,
           currency,
         }),
         rootCauseMetrics: [
-          { label: 'Buy Box Price', value: `${curSym}${r.buyBoxPrice} (Unsafe)`, tone: 'critical' },
-          { label: 'Safe Min Price', value: `${curSym}${econ.safeMinimumPrice}`, tone: 'warning' },
-          { label: 'Profit @ BB', value: `${curSym}${buyBoxEcon.netUnitProfit}/unit`, tone: 'critical' },
+          { label: 'Buy Box Price', value: `${curSym}${r.buyBoxPrice} (Blocked)`, tone: 'critical' },
+          { label: 'Safe Min Price', value: missingCost ? 'Missing Cost Data' : `${curSym}${econ.safeMinimumPrice}`, tone: 'warning' },
+          { label: 'Profit @ BB', value: missingCost ? 'Missing Cost Data' : `${curSym}${buyBoxEcon.netUnitProfit}/unit`, tone: 'critical' },
         ],
         actionType: 'bundle_or_pause_ads',
-        suggestedTargetPrice: econ.safeMinimumPrice,
+        suggestedTargetPrice: missingCost ? undefined : econ.safeMinimumPrice,
         detectedAt: nowIso,
       });
     } else {
@@ -703,6 +721,7 @@ function detectExecutionDecisionsForRecord(
       learningHistory,
     );
     const recMargin = Math.round(Math.max(marginRisk14d, positiveUnitMargin * 14) * cal.recoveryRatio);
+    const shpCapitalTrapped = econ.hasValidCost ? Math.round(availableInventory * r.unitCost) : 0;
 
     decisions.push({
       id: `DEC-${r.sku}-SHP-GROWTH`,
@@ -723,7 +742,7 @@ function detectExecutionDecisionsForRecord(
       estimatedNetMarginRisk14d: marginRisk14d,
       estimatedRecoverableRevenue: recMargin,
       estimatedRecoverableMargin: recMargin,
-      workingCapitalTrapped: Math.round(availableInventory * r.unitCost),
+      workingCapitalTrapped: shpCapitalTrapped,
       storageFeeExposure: 0,
       returnCostExposure: 0,
       confidenceScore: cal.confidence,
@@ -732,7 +751,7 @@ function detectExecutionDecisionsForRecord(
       trustAudit: {
         dataUsed: `Status: draft, Collection: ${r.collection || 'Unassigned'}, Available Stock: ${availableInventory}, Images: ${r.imageCount}`,
         ruleTriggered: `Shopify Status == "draft" AND Available Inventory (${availableInventory}) > 10`,
-        calculation: `14d margin potential = ${curSym}${marginRisk14d.toLocaleString()} | Capital idle = ${curSym}${Math.round(availableInventory * r.unitCost).toLocaleString()}`,
+        calculation: `14d margin potential = ${curSym}${marginRisk14d.toLocaleString()} | Capital idle = ${econ.hasValidCost ? `${curSym}${shpCapitalTrapped.toLocaleString()}` : 'Missing Cost Data'}`,
         confidence: cal.confidenceReason,
         ifDoNothing: `${availableInventory} units remain invisible to storefront shoppers.`,
         ifAct: `Publishing unlocks ${curSym}${recMargin.toLocaleString()} in 14-day net margin.`,
@@ -741,7 +760,7 @@ function detectExecutionDecisionsForRecord(
       rootCauseMetrics: [
         { label: 'Status', value: 'Draft / Unlisted', tone: 'warning' },
         { label: 'Available Stock', value: `${availableInventory} units`, tone: 'neutral' },
-        { label: 'Capital Trapped', value: `${curSym}${Math.round(availableInventory * r.unitCost).toLocaleString()}`, tone: 'warning' },
+        { label: 'Capital Trapped', value: econ.hasValidCost ? `${curSym}${shpCapitalTrapped.toLocaleString()}` : 'Missing Cost Data', tone: 'warning' },
       ],
       actionType: 'enrich_listing',
       detectedAt: nowIso,
@@ -759,7 +778,7 @@ function detectExecutionDecisionsForRecord(
   ) {
     const target90dUnits = Math.ceil(r.dailyVelocity * 90);
     const excessUnits = Math.max(0, availableInventory - target90dUnits);
-    const capitalTrapped = Math.round(excessUnits * r.unitCost);
+    const capitalTrapped = econ.hasValidCost ? Math.round(excessUnits * r.unitCost) : 0;
     const storageExposure = Math.round(excessUnits * 18); // aged DC storage exposure
     const cal = calibrateFromRealLearning(
       r.channel,
@@ -770,6 +789,7 @@ function detectExecutionDecisionsForRecord(
       learningHistory,
     );
     const recMargin = Math.round(Math.max(0, excessUnits * positiveUnitMargin * 0.25));
+    const capitalLabel = econ.hasValidCost ? `${curSym}${capitalTrapped.toLocaleString()}` : 'Missing Cost Data';
 
     decisions.push({
       id: `DEC-${r.sku}-AGED-STORAGE`,
@@ -781,11 +801,13 @@ function detectExecutionDecisionsForRecord(
       priorityRank: 0,
       priorityScore: Math.max(recMargin, Math.round(storageExposure * 0.8)),
       issue: 'Aged Inventory & Storage Fee Exposure (>150d Cover)',
-      whyItHappened: `${availableInventory} available units at ${r.dailyVelocity}/day equal ${daysCover} days cover (>${150}d limit), trapping ${curSym}${capitalTrapped.toLocaleString()} in excess stock.`,
-      whatMustBeDone: `Create 2-unit bundle above Break-Even ${curSym}${econ.breakEvenPrice} to clear ${excessUnits} excess units and prevent ${curSym}${storageExposure.toLocaleString()}/mo storage fees.`,
+      whyItHappened: `${availableInventory} available units at ${r.dailyVelocity}/day equal ${daysCover} days cover (>${150}d limit)${econ.hasValidCost ? `, trapping ${capitalLabel} in excess stock` : ' (unit cost missing)'}.`,
+      whatMustBeDone: econ.hasValidCost
+        ? `Create 2-unit bundle above Break-Even ${curSym}${econ.breakEvenPrice} to clear ${excessUnits} excess units and prevent ${curSym}${storageExposure.toLocaleString()}/mo storage fees.`
+        : `Upload verified unit_cost (COGS) and plan bundle/removal to clear ${excessUnits} excess units and prevent ${curSym}${storageExposure.toLocaleString()}/mo storage fees.`,
       whoShouldDoIt: assignSmartOwner('aged_storage'),
       whenItShouldBeDone: getDateStr(2),
-      expectedResult: `Halts ${curSym}${storageExposure.toLocaleString()}/mo storage fees and releases ${curSym}${capitalTrapped.toLocaleString()} trapped working capital.`,
+      expectedResult: `Halts ${curSym}${storageExposure.toLocaleString()}/mo storage fees${econ.hasValidCost ? ` and releases ${capitalLabel} trapped working capital` : ''}.`,
       estimatedRevenueAtRisk: 0,
       estimatedNetMarginRisk14d: 0,
       estimatedRecoverableRevenue: recMargin,
@@ -797,17 +819,19 @@ function detectExecutionDecisionsForRecord(
       learningNote: cal.learningNote,
       unitEconomics: econ,
       trustAudit: {
-        dataUsed: `Available ${availableInventory} units, Velocity ${r.dailyVelocity}/day (${daysCover}d cover), Unit Cost ${curSym}${r.unitCost}`,
+        dataUsed: `Available ${availableInventory} units, Velocity ${r.dailyVelocity}/day (${daysCover}d cover), Unit Cost ${econ.hasValidCost ? `${curSym}${r.unitCost}` : 'Missing Cost Data'}`,
         ruleTriggered: `Days Cover (${daysCover}d) > 150 Days Storage Threshold`,
-        calculation: `Excess above 90d (${excessUnits} units) × ${curSym}${r.unitCost} = ${curSym}${capitalTrapped.toLocaleString()} Trapped Capital | Storage Penalty = ${curSym}${storageExposure.toLocaleString()}/mo`,
+        calculation: `Excess above 90d (${excessUnits} units) × ${econ.hasValidCost ? `${curSym}${r.unitCost}` : 'Missing Cost Data'} = ${capitalLabel} Trapped Capital | Storage Penalty = ${curSym}${storageExposure.toLocaleString()}/mo`,
         confidence: cal.confidenceReason,
-        ifDoNothing: `Ongoing ${curSym}${storageExposure.toLocaleString()}/mo aged storage fees and ${curSym}${capitalTrapped.toLocaleString()} locked cash.`,
-        ifAct: `Margin-safe bundling releases ${curSym}${capitalTrapped.toLocaleString()} working capital.`,
+        ifDoNothing: `Ongoing ${curSym}${storageExposure.toLocaleString()}/mo aged storage fees${econ.hasValidCost ? ` and ${capitalLabel} locked cash` : ''}.`,
+        ifAct: econ.hasValidCost
+          ? `Margin-safe bundling releases ${capitalLabel} working capital.`
+          : `Supplying unit_cost enables safe clearance sizing for ${excessUnits} aged units.`,
       },
       playbook: buildPlaybook('aged_storage', r.channel, r, { currency }),
       rootCauseMetrics: [
         { label: 'Days Cover', value: `${daysCover} Days`, tone: 'warning' },
-        { label: 'Capital Trapped', value: `${curSym}${capitalTrapped.toLocaleString()}`, tone: 'warning' },
+        { label: 'Capital Trapped', value: capitalLabel, tone: 'warning' },
         { label: 'Storage Exposure', value: `${curSym}${storageExposure.toLocaleString()}/mo`, tone: 'critical' },
       ],
       actionType: 'liquidate_dead_stock',
@@ -1508,12 +1532,13 @@ export function buildWarRoomSnapshot(
   const tasksDueTodayCount = activeTasks.filter((t) => t.dueDate <= todayDate).length;
   const overdueTasksCount = activeTasks.filter((t) => t.dueDate < todayDate).length;
 
-  // Trust Engine: Only count genuine verified resolutions scoped to the current calendar month
+  // Trust Engine: Only count genuine active (non-superseded) verified resolutions scoped to the current calendar month
+  const activeLearningHistory = learningHistory.filter((l) => l.status !== 'superseded');
   const currentMonthPrefix = nowIso.slice(0, 7);
-  const monthlyLearningHistory = learningHistory.filter(
+  const monthlyLearningHistory = activeLearningHistory.filter(
     (l) => !l.resolvedAt || l.resolvedAt.slice(0, 7) === currentMonthPrefix,
   );
-  const completedTasksCount = learningHistory.length;
+  const completedTasksCount = activeLearningHistory.length;
   const revenueRecoveredThisMonth = monthlyLearningHistory.reduce(
     (s, l) => s + l.recoveredRevenue,
     0,
@@ -1545,7 +1570,7 @@ export function buildWarRoomSnapshot(
     else activeDecsByChannel.set(dec.channel, [dec]);
   }
   const resolvedByChannel = new Map<ChannelId, LearningRecord[]>();
-  for (const rec of learningHistory) {
+  for (const rec of activeLearningHistory) {
     const arr = resolvedByChannel.get(rec.marketplace);
     if (arr) arr.push(rec);
     else resolvedByChannel.set(rec.marketplace, [rec]);
@@ -1572,7 +1597,7 @@ export function buildWarRoomSnapshot(
     };
   });
 
-  // Team Performance (purely from live tasks & real resolved history)
+  // Team Performance (purely from live tasks & real active resolved history)
   const teams: SmartOwnerRole[] = [
     'Inventory Manager',
     'Marketplace Manager',
@@ -1581,7 +1606,7 @@ export function buildWarRoomSnapshot(
   ];
   const topTeamPerformance: TeamPerformanceStats[] = teams.map((team) => {
     const openForTeam = activeTasks.filter((t) => t.assignedTo === team);
-    const resolvedForTeam = learningHistory.filter((l) => l.assignedTeam === team);
+    const resolvedForTeam = activeLearningHistory.filter((l) => l.assignedTeam === team);
     const avgHrs =
       resolvedForTeam.length > 0
         ? resolvedForTeam.reduce((s, l) => s + l.timeToResolveHours, 0) / resolvedForTeam.length
@@ -1616,17 +1641,17 @@ export function buildWarRoomSnapshot(
     .map(([label, v]) => ({ label, count: v.count, revenueAtRisk: v.revenueAtRisk }))
     .sort((a, b) => b.revenueAtRisk - a.revenueAtRisk);
 
-  const totalDetectedMonthly = activeDecisions.length + learningHistory.length;
+  const totalDetectedMonthly = activeDecisions.length + activeLearningHistory.length;
   const resolutionRatePct =
     totalDetectedMonthly > 0
-      ? Number(((learningHistory.length / totalDetectedMonthly) * 100).toFixed(1))
+      ? Number(((activeLearningHistory.length / totalDetectedMonthly) * 100).toFixed(1))
       : 100;
   const avgResolutionTimeHours =
-    learningHistory.length > 0
+    activeLearningHistory.length > 0
       ? Number(
           (
-            learningHistory.reduce((s, l) => s + l.timeToResolveHours, 0) /
-            learningHistory.length
+            activeLearningHistory.reduce((s, l) => s + l.timeToResolveHours, 0) /
+            activeLearningHistory.length
           ).toFixed(1),
         )
       : 0;
@@ -1637,7 +1662,7 @@ export function buildWarRoomSnapshot(
   );
 
   const ceoSummary: CeoSummaryMetrics = {
-    revenueProtected: learningHistory.reduce((s, l) => s + l.revenueAtRisk, 0),
+    revenueProtected: activeLearningHistory.reduce((s, l) => s + l.revenueAtRisk, 0),
     revenueRecoveredThisMonth,
     mostProblematicMarketplace:
       mostProblematic && mostProblematic.openIssues > 0
@@ -1649,7 +1674,7 @@ export function buildWarRoomSnapshot(
 
   const monthlyImpact: MonthlyImpactMetrics = {
     issuesDetected: totalDetectedMonthly,
-    issuesResolved: learningHistory.length,
+    issuesResolved: activeLearningHistory.length,
     resolutionRatePct,
     avgResolutionTimeHours,
     revenueAtRisk: netMarginRisk14d,
@@ -1661,7 +1686,7 @@ export function buildWarRoomSnapshot(
   const recommendationAccuracy = buildRecommendationAccuracySummary(
     syncedLedgerMap,
     records,
-    learningHistory,
+    activeLearningHistory,
     avgResolutionTimeHours,
   );
 
@@ -1727,6 +1752,7 @@ export function applyExecutionFixToRecords(
       case 'buy_box':
       case 'pricing': {
         const econ = calculateUnitEconomics(r);
+        if (!econ.hasValidCost) return r;
         const safeTarget =
           r.buyBoxPrice !== null && r.buyBoxPrice >= econ.safeMinimumPrice
             ? r.buyBoxPrice

@@ -14,7 +14,8 @@ export function calculateUnitEconomics(
   overridePrice?: number,
 ): UnitEconomicsBreakdown {
   const evaluatedPrice = Math.max(0.01, overridePrice ?? r.sellingPrice);
-  const costPrice = Math.max(0, r.unitCost);
+  const hasValidCost = Number.isFinite(r.unitCost) && r.unitCost > 0;
+  const costPrice = hasValidCost ? r.unitCost : 0;
   const marketplaceFeePct = Math.max(0, r.marketplaceFeePct);
   const fulfillmentCost = Math.max(0, r.fulfillmentCost);
   const shippingCost = Math.max(0, r.shippingCost ?? 0);
@@ -27,19 +28,21 @@ export function calculateUnitEconomics(
   const vatAmount = Number((evaluatedPrice * vatFraction).toFixed(2));
 
   const fixedPerUnit = costPrice + fulfillmentCost + shippingCost + adCost;
-  const netUnitProfit = Number(
-    (evaluatedPrice - fixedPerUnit - commission - vatAmount).toFixed(2),
-  );
-  const netMarginPct = Number(((netUnitProfit / evaluatedPrice) * 100).toFixed(1));
+  const netUnitProfit = hasValidCost
+    ? Number((evaluatedPrice - fixedPerUnit - commission - vatAmount).toFixed(2))
+    : 0;
+  const netMarginPct = hasValidCost
+    ? Number(((netUnitProfit / evaluatedPrice) * 100).toFixed(1))
+    : 0;
 
   const retentionAfterFeeAndVat = Math.max(0.05, 1 - marketplaceFeePct / 100 - vatFraction);
-  const breakEvenPrice = Math.ceil(fixedPerUnit / retentionAfterFeeAndVat);
+  const breakEvenPrice = hasValidCost ? Math.ceil(fixedPerUnit / retentionAfterFeeAndVat) : 0;
 
   const retentionWithMinMargin = Math.max(
     0.05,
     1 - marketplaceFeePct / 100 - vatFraction - minMarginPct / 100,
   );
-  const safeMinimumPrice = Math.ceil(fixedPerUnit / retentionWithMinMargin);
+  const safeMinimumPrice = hasValidCost ? Math.ceil(fixedPerUnit / retentionWithMinMargin) : 0;
 
   return {
     evaluatedPrice: Number(evaluatedPrice.toFixed(2)),
@@ -55,8 +58,9 @@ export function calculateUnitEconomics(
     netMarginPct,
     breakEvenPrice,
     safeMinimumPrice,
-    isLossMaking: netUnitProfit <= 0,
-    belowMinMargin: netMarginPct < minMarginPct,
+    isLossMaking: hasValidCost && netUnitProfit <= 0,
+    belowMinMargin: hasValidCost && netMarginPct < minMarginPct,
+    hasValidCost,
   };
 }
 
@@ -151,11 +155,12 @@ export function applyCommercialSafetyLayer(
       }
     }
 
-    // Safety Guard 3: Never recommend a selling price below break-even or safe minimum price
+    // Safety Guard 3: Never recommend a selling price below break-even or safe minimum price, or without valid cost data
     if (
       dec.actionType === 'reprice_buybox' &&
-      dec.suggestedTargetPrice !== undefined &&
-      dec.suggestedTargetPrice < dec.unitEconomics.safeMinimumPrice
+      (!dec.unitEconomics.hasValidCost ||
+        (dec.suggestedTargetPrice !== undefined &&
+          dec.suggestedTargetPrice < dec.unitEconomics.safeMinimumPrice))
     ) {
       continue;
     }

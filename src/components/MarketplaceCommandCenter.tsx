@@ -1,11 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
+import { List, RowComponentProps, useDynamicRowHeight } from 'react-window';
 import {
   CHANNEL_LIST,
   MARKETPLACE_COMMAND_CENTERS,
 } from '../engine/connectors.ts';
 import {
   ChannelId,
+  CurrencyCode,
+  ExecutionDecision,
   ExecutionTask,
   WarRoomSnapshot,
 } from '../engine/types.ts';
@@ -18,6 +21,164 @@ interface MarketplaceCommandCenterProps {
   onOpenResolution: (task: ExecutionTask) => void;
   onNavigateUpload: () => void;
 }
+
+const VIRTUALIZE_THRESHOLD = 40;
+
+interface ChannelDecisionCardProps {
+  dec: ExecutionDecision;
+  task?: ExecutionTask;
+  currency: CurrencyCode;
+  onOpenResolution: (task: ExecutionTask) => void;
+}
+
+const ChannelDecisionCard: React.FC<ChannelDecisionCardProps> = ({
+  dec,
+  task,
+  currency,
+  onOpenResolution,
+}) => (
+  <article className="rounded-xl border border-slate-200 bg-white p-6">
+    <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+      <div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span
+            className={`font-bold uppercase ${
+              dec.severity === 'critical' ? 'text-red-700' : 'text-amber-700'
+            }`}
+          >
+            {dec.severity}
+          </span>
+          <span className="text-slate-300" aria-hidden="true">·</span>
+          <span className="tabular-nums text-slate-600">{dec.sku}</span>
+          <span className="text-slate-300" aria-hidden="true">·</span>
+          <span className="font-medium text-slate-700">Owner: {dec.whoShouldDoIt}</span>
+          {dec.unitEconomics?.hasValidCost === false && (
+            <>
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                Missing Cost Data
+              </span>
+            </>
+          )}
+        </div>
+        <h2 className="mt-1 text-lg font-bold text-slate-900">
+          {dec.issue} — {dec.productTitle}
+        </h2>
+      </div>
+
+      <div className="flex items-center gap-6 tabular-nums">
+        <div className="text-right">
+          <div className="text-[11px] text-slate-500">14d Margin Risk</div>
+          <div className="text-lg font-bold text-red-700">
+            {formatMoney(dec.estimatedNetMarginRisk14d, currency)}
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-[11px] text-slate-500">Recoverable Margin</div>
+          <div className="text-lg font-bold text-blue-800">
+            {formatMoney(dec.estimatedRecoverableMargin, currency)}
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-[11px] text-slate-500">Confidence</div>
+          <div className="text-lg font-bold text-slate-900">{dec.confidenceScore}%</div>
+        </div>
+      </div>
+    </div>
+
+    <div className="mt-4 grid grid-cols-1 gap-6 lg:grid-cols-12">
+      <div className="lg:col-span-6 space-y-3">
+        <div>
+          <div className="text-xs font-bold uppercase tracking-wide text-slate-500">
+            Root Cause
+          </div>
+          <p className="mt-1 text-sm text-slate-800">{dec.whyItHappened}</p>
+        </div>
+        <div>
+          <div className="text-xs font-bold uppercase tracking-wide text-blue-800">
+            Decision &amp; Required Action
+          </div>
+          <p className="mt-1 text-sm font-semibold text-slate-900">
+            {dec.whatMustBeDone}
+          </p>
+        </div>
+        <div>
+          <div className="text-xs font-bold uppercase tracking-wide text-emerald-800">
+            Expected Outcome
+          </div>
+          <p className="mt-1 text-sm text-emerald-900">{dec.expectedResult}</p>
+        </div>
+        <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-[11px] space-y-1 text-slate-700">
+          <div><span className="font-bold text-slate-900">Data Used:</span> {dec.trustAudit.dataUsed}</div>
+          <div><span className="font-bold text-slate-900">Rule:</span> {dec.trustAudit.ruleTriggered}</div>
+          <div><span className="font-bold text-slate-900">Math:</span> {dec.trustAudit.calculation}</div>
+        </div>
+      </div>
+
+      {/* Operational Playbook Preview */}
+      <div className="lg:col-span-6 rounded-lg border border-slate-200 bg-slate-50 p-4">
+        <div className="flex items-center justify-between">
+          <div className="text-xs font-bold text-slate-900">{dec.playbook.title}</div>
+          <span className="text-[11px] text-slate-500">
+            Est. {dec.playbook.estimatedTimeLabel}
+          </span>
+        </div>
+        <ol className="mt-2.5 space-y-1.5 text-xs text-slate-700">
+          {dec.playbook.steps.map((s) => (
+            <li key={s.stepNumber}>
+              <span className="font-semibold text-slate-900">Step {s.stepNumber}:</span>{' '}
+              {s.instruction}
+            </li>
+          ))}
+        </ol>
+        <div className="mt-3 border-t border-slate-200 pt-2.5 flex items-center justify-between gap-3">
+          <span className="text-[11px] font-medium text-emerald-800">
+            Expected: {dec.playbook.expectedOutcome}
+          </span>
+          {task && (
+            <button
+              type="button"
+              onClick={() => onOpenResolution(task)}
+              className="rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
+            >
+              Execute in Resolution Center
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  </article>
+);
+
+interface VirtualChannelDecisionRowData {
+  decisions: ExecutionDecision[];
+  tasksByDecisionId: Map<string, ExecutionTask>;
+  currency: CurrencyCode;
+  onOpenResolution: (task: ExecutionTask) => void;
+}
+
+const VirtualChannelDecisionRow = ({
+  ariaAttributes,
+  index,
+  style,
+  decisions,
+  tasksByDecisionId,
+  currency,
+  onOpenResolution,
+}: RowComponentProps<VirtualChannelDecisionRowData>) => {
+  const dec = decisions[index];
+  if (!dec) return null;
+  return (
+    <div {...ariaAttributes} style={style} className="pb-4">
+      <ChannelDecisionCard
+        dec={dec}
+        task={tasksByDecisionId.get(dec.id)}
+        currency={currency}
+        onOpenResolution={onOpenResolution}
+      />
+    </div>
+  );
+};
 
 export const MarketplaceCommandCenter: React.FC<MarketplaceCommandCenterProps> = ({
   snapshot,
@@ -33,12 +194,20 @@ export const MarketplaceCommandCenter: React.FC<MarketplaceCommandCenterProps> =
     () => snapshot.decisions.filter((d) => d.channel === selectedChannel),
     [snapshot.decisions, selectedChannel],
   );
-  const channelTasks = useMemo(
-    () => snapshot.tasks.filter((t) => t.platform === selectedChannel),
-    [snapshot.tasks, selectedChannel],
-  );
+  const channelTasksByDecisionId = useMemo(() => {
+    const map = new Map<string, ExecutionTask>();
+    for (const t of snapshot.tasks) {
+      if (t.platform === selectedChannel) {
+        map.set(t.decisionId, t);
+      }
+    }
+    return map;
+  }, [snapshot.tasks, selectedChannel]);
   const channelLearned = useMemo(
-    () => snapshot.learningHistory.filter((l) => l.marketplace === selectedChannel),
+    () =>
+      snapshot.learningHistory.filter(
+        (l) => l.marketplace === selectedChannel && l.status !== 'superseded',
+      ),
     [snapshot.learningHistory, selectedChannel],
   );
 
@@ -85,6 +254,21 @@ export const MarketplaceCommandCenter: React.FC<MarketplaceCommandCenterProps> =
       return true;
     });
   }, [channelDecisions, selectedFocus]);
+
+  const dynamicRowHeight = useDynamicRowHeight({
+    defaultRowHeight: 380,
+    key: `${selectedChannel}-${selectedFocus}-${filteredDecisions.length}`,
+  });
+
+  const virtualRowProps = useMemo<VirtualChannelDecisionRowData>(
+    () => ({
+      decisions: filteredDecisions,
+      tasksByDecisionId: channelTasksByDecisionId,
+      currency: snapshot.currency,
+      onOpenResolution,
+    }),
+    [filteredDecisions, channelTasksByDecisionId, snapshot.currency, onOpenResolution],
+  );
 
   return (
     <div className="space-y-6">
@@ -277,116 +461,27 @@ export const MarketplaceCommandCenter: React.FC<MarketplaceCommandCenterProps> =
             )}
           </div>
         );
-      })() : (
+      })() : filteredDecisions.length > VIRTUALIZE_THRESHOLD ? (
+        <List
+          rowComponent={VirtualChannelDecisionRow}
+          rowCount={filteredDecisions.length}
+          rowHeight={dynamicRowHeight}
+          rowProps={virtualRowProps}
+          defaultHeight={720}
+          overscanCount={4}
+          style={{ height: 720 }}
+        />
+      ) : (
         <div className="space-y-4">
-          {filteredDecisions.map((dec) => {
-            const task = channelTasks.find((t) => t.decisionId === dec.id);
-            return (
-              <article key={dec.id} className="rounded-xl border border-slate-200 bg-white p-6">
-                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
-                  <div>
-                    <div className="flex items-center gap-2 text-xs">
-                      <span
-                        className={`font-bold uppercase ${
-                          dec.severity === 'critical' ? 'text-red-700' : 'text-amber-700'
-                        }`}
-                      >
-                        {dec.severity}
-                      </span>
-                      <span className="text-slate-300" aria-hidden="true">·</span>
-                      <span className="tabular-nums text-slate-600">{dec.sku}</span>
-                      <span className="text-slate-300" aria-hidden="true">·</span>
-                      <span className="font-medium text-slate-700">Owner: {dec.whoShouldDoIt}</span>
-                    </div>
-                    <h2 className="mt-1 text-lg font-bold text-slate-900">
-                      {dec.issue} — {dec.productTitle}
-                    </h2>
-                  </div>
-
-                  <div className="flex items-center gap-6 tabular-nums">
-                    <div className="text-right">
-                      <div className="text-[11px] text-slate-500">14d Margin Risk</div>
-                      <div className="text-lg font-bold text-red-700">
-                        {formatMoney(dec.estimatedNetMarginRisk14d, snapshot.currency)}
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-[11px] text-slate-500">Recoverable Margin</div>
-                      <div className="text-lg font-bold text-blue-800">
-                        {formatMoney(dec.estimatedRecoverableMargin, snapshot.currency)}
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-[11px] text-slate-500">Confidence</div>
-                      <div className="text-lg font-bold text-slate-900">{dec.confidenceScore}%</div>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mt-4 grid grid-cols-1 gap-6 lg:grid-cols-12">
-                  <div className="lg:col-span-6 space-y-3">
-                    <div>
-                      <div className="text-xs font-bold uppercase tracking-wide text-slate-500">
-                        Root Cause
-                      </div>
-                      <p className="mt-1 text-sm text-slate-800">{dec.whyItHappened}</p>
-                    </div>
-                    <div>
-                      <div className="text-xs font-bold uppercase tracking-wide text-blue-800">
-                        Decision &amp; Required Action
-                      </div>
-                      <p className="mt-1 text-sm font-semibold text-slate-900">
-                        {dec.whatMustBeDone}
-                      </p>
-                    </div>
-                    <div>
-                      <div className="text-xs font-bold uppercase tracking-wide text-emerald-800">
-                        Expected Outcome
-                      </div>
-                      <p className="mt-1 text-sm text-emerald-900">{dec.expectedResult}</p>
-                    </div>
-                    <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-[11px] space-y-1 text-slate-700">
-                      <div><span className="font-bold text-slate-900">Data Used:</span> {dec.trustAudit.dataUsed}</div>
-                      <div><span className="font-bold text-slate-900">Rule:</span> {dec.trustAudit.ruleTriggered}</div>
-                      <div><span className="font-bold text-slate-900">Math:</span> {dec.trustAudit.calculation}</div>
-                    </div>
-                  </div>
-
-                  {/* Operational Playbook Preview */}
-                  <div className="lg:col-span-6 rounded-lg border border-slate-200 bg-slate-50 p-4">
-                    <div className="flex items-center justify-between">
-                      <div className="text-xs font-bold text-slate-900">{dec.playbook.title}</div>
-                      <span className="text-[11px] text-slate-500">
-                        Est. {dec.playbook.estimatedTimeLabel}
-                      </span>
-                    </div>
-                    <ol className="mt-2.5 space-y-1.5 text-xs text-slate-700">
-                      {dec.playbook.steps.map((s) => (
-                        <li key={s.stepNumber}>
-                          <span className="font-semibold text-slate-900">Step {s.stepNumber}:</span>{' '}
-                          {s.instruction}
-                        </li>
-                      ))}
-                    </ol>
-                    <div className="mt-3 border-t border-slate-200 pt-2.5 flex items-center justify-between gap-3">
-                      <span className="text-[11px] font-medium text-emerald-800">
-                        Expected: {dec.playbook.expectedOutcome}
-                      </span>
-                      {task && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenResolution(task)}
-                          className="rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
-                        >
-                          Execute in Resolution Center
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
+          {filteredDecisions.map((dec) => (
+            <ChannelDecisionCard
+              key={dec.id}
+              dec={dec}
+              task={channelTasksByDecisionId.get(dec.id)}
+              currency={snapshot.currency}
+              onOpenResolution={onOpenResolution}
+            />
+          ))}
         </div>
       )}
     </div>

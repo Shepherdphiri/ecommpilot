@@ -47,6 +47,7 @@ interface SettingsViewProps {
   onChangeMemberRole: (memberId: string, role: TeamRole) => Promise<void>;
   onToggleMemberSuspend: (memberId: string, suspend: boolean) => Promise<void>;
   onRemoveMember: (memberId: string) => Promise<void>;
+  onTransferOwnership?: (newOwnerMemberId: string) => Promise<void>;
   onUpdateProfile: (patch: {
     name?: string;
     notificationPreferences?: NotificationPreferences;
@@ -75,6 +76,8 @@ const AUDIT_LABELS: Record<string, string> = {
   access_removed: 'Access Removed',
   workspace_created: 'Workspace Created',
   workspace_updated: 'Workspace Updated',
+  ownership_transferred: 'Ownership Transferred',
+  slot_cleared: 'Feed Slot Cleared',
   upload_processed: 'Upload Processed',
 };
 
@@ -106,6 +109,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onChangeMemberRole,
   onToggleMemberSuspend,
   onRemoveMember,
+  onTransferOwnership,
   onUpdateProfile,
   onSignOut,
 }) => {
@@ -118,6 +122,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [wsCurrency, setWsCurrency] = useState<CurrencyCode>(saasState.workspace.currency);
   const [newWsName, setNewWsName] = useState('');
   const [newWsCurrency, setNewWsCurrency] = useState<CurrencyCode>('ZAR');
+  const [transferTargetId, setTransferTargetId] = useState('');
 
   // Invite form state
   const [inviteEmail, setInviteEmail] = useState('');
@@ -461,6 +466,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </form>
             </div>
+
+            {saasState.currentUser.role === 'Owner' && onTransferOwnership && (() => {
+              const candidates = saasState.teamMembers.filter(
+                (m) =>
+                  m.status === 'active' &&
+                  m.role !== 'Owner' &&
+                  m.email.toLowerCase() !== saasState.currentUser.email.toLowerCase(),
+              );
+              return (
+                <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-3">
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900">Transfer Ownership</h2>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Explicitly transfer Workspace Owner control to another active team member. Your role will become Admin.
+                    </p>
+                  </div>
+                  {candidates.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      Invite and activate at least one other team member before transferring ownership.
+                    </p>
+                  ) : (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!transferTargetId) return;
+                        void runAction(
+                          'transfer-ownership',
+                          async () => {
+                            await onTransferOwnership(transferTargetId);
+                            setTransferTargetId('');
+                          },
+                          'Workspace ownership transferred successfully.',
+                        );
+                      }}
+                      className="space-y-3"
+                    >
+                      <select
+                        aria-label="Select new workspace owner"
+                        value={transferTargetId}
+                        onChange={(e) => setTransferTargetId(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                        required
+                      >
+                        <option value="">Select active member...</option>
+                        {candidates.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.email} · {m.role})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={!transferTargetId || busyKey === 'transfer-ownership'}
+                        className="w-full rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
+                      >
+                        {busyKey === 'transfer-ownership' ? 'Transferring...' : 'Transfer Ownership'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              );
+            })()}
           </section>
         </div>
       )}

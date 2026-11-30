@@ -245,11 +245,11 @@ export function normalizePayloadToUnifiedRecords(
       const minMarginRaw = pick('min_margin_pct', 'margin_floor_pct');
 
       const hasPricingData =
-        sellingPriceRaw !== undefined ||
-        unitCostRaw !== undefined ||
+        (sellingPriceRaw !== undefined && toNum(sellingPriceRaw, 0) > 0) ||
+        (unitCostRaw !== undefined && toNum(unitCostRaw, 0) > 0) ||
         buyBoxRaw !== undefined ||
         buyBoxOwnedRaw !== undefined ||
-        msrpRaw !== undefined;
+        (msrpRaw !== undefined && toNum(msrpRaw, 0) > 0);
 
       const sellingPrice =
         sellingPriceRaw !== undefined ? Math.max(0, toNum(sellingPriceRaw, 0)) : 0;

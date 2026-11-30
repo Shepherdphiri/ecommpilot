@@ -359,9 +359,20 @@ export const CeoMonthlyImpactView: React.FC<CeoMonthlyImpactViewProps> = ({
 
         {answer && !loading && (
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-6 space-y-4">
+            {answer.degradedMode && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                <span className="font-semibold">Deterministic Mode:</span>{' '}
+                {answer.degradedReason || 'AI synthesis is currently unavailable; showing deterministic live workspace telemetry.'}
+              </div>
+            )}
             <div>
-              <div className="text-xs font-semibold uppercase tracking-wide text-blue-800">
-                Operations Directive
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold uppercase tracking-wide text-blue-800">
+                  Operations Directive
+                </div>
+                <span className="text-[11px] font-medium text-slate-500">
+                  {answer.sourceMode === 'deterministic' ? 'Deterministic Telemetry' : 'AI Executive Brief'}
+                </span>
               </div>
               <h3 className="mt-1 text-lg font-bold text-slate-900">{answer.headlineDecision}</h3>
               <p className="mt-1.5 text-sm leading-relaxed text-slate-700">{answer.directAnswer}</p>

@@ -91,9 +91,26 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
   const safePage = Math.min(page, totalPages);
   const paginatedTasks = filtered.slice((safePage - 1) * TASKS_PER_PAGE, safePage * TASKS_PER_PAGE);
 
-  const activeTasks = tasks.filter((t) => t.status !== 'Resolved' && t.status !== 'Cancelled');
-  const overdueCount = activeTasks.filter((t) => t.dueDate < todayDate).length;
-  const dueTodayCount = activeTasks.filter((t) => t.dueDate <= todayDate).length;
+  const { activeTasks, overdueCount, dueTodayCount, activeImpactTotal } = useMemo(() => {
+    const active: ExecutionTask[] = [];
+    let overdue = 0;
+    let dueToday = 0;
+    let impact = 0;
+    for (const t of tasks) {
+      if (t.status !== 'Resolved' && t.status !== 'Cancelled') {
+        active.push(t);
+        if (t.dueDate < todayDate) overdue += 1;
+        if (t.dueDate <= todayDate) dueToday += 1;
+        impact += t.recoverableRevenue;
+      }
+    }
+    return {
+      activeTasks: active,
+      overdueCount: overdue,
+      dueTodayCount: dueToday,
+      activeImpactTotal: impact,
+    };
+  }, [tasks, todayDate]);
 
   return (
     <div className="space-y-6">
@@ -117,10 +134,7 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
           <div>
             <div className="text-xs text-slate-500">Active Revenue Impact</div>
             <div className="text-xl font-bold text-blue-800">
-              {formatMoney(
-                activeTasks.reduce((s, t) => s + t.recoverableRevenue, 0),
-                currency,
-              )}
+              {formatMoney(activeImpactTotal, currency)}
             </div>
           </div>
         </div>

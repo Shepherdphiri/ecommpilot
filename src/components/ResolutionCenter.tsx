@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, CheckCircle2, FileUp, ShieldCheck } from 'lucide-react';
+import { List, RowComponentProps } from 'react-window';
 import { MARKETPLACE_COMMAND_CENTERS } from '../engine/connectors.ts';
 import {
   CurrencyCode,
@@ -44,6 +45,57 @@ interface ResolutionCenterProps {
 
 const MAX_EVIDENCE_BYTES = 50 * 1024 * 1024;
 const TABLE_PAGE_SIZE = 50;
+const VIRTUALIZE_QUEUE_THRESHOLD = 40;
+
+interface QueueRowData {
+  tasks: ExecutionTask[];
+  selectedTaskId: string | null;
+  currency: CurrencyCode;
+  onSelectTask: (taskId: string) => void;
+}
+
+const VirtualQueueRow = ({
+  ariaAttributes,
+  index,
+  style,
+  tasks,
+  selectedTaskId,
+  currency,
+  onSelectTask,
+}: RowComponentProps<QueueRowData>) => {
+  const t = tasks[index];
+  if (!t) return null;
+  const isSelected = selectedTaskId === t.taskId;
+  return (
+    <div {...ariaAttributes} style={style} className="border-b border-slate-200">
+      <button
+        type="button"
+        onClick={() => onSelectTask(t.taskId)}
+        className={`h-full w-full px-5 py-3 text-left transition-colors ${
+          isSelected ? 'bg-blue-50' : 'hover:bg-slate-50'
+        }`}
+      >
+        <div className="flex items-center justify-between text-xs">
+          <span
+            className={`font-bold uppercase ${
+              t.priority === 'critical' ? 'text-red-700' : 'text-amber-700'
+            }`}
+          >
+            {t.priority}
+          </span>
+          <span className="font-bold tabular-nums text-blue-800">
+            {formatMoney(t.recoverableRevenue, currency)} rec.
+          </span>
+        </div>
+        <div className="mt-1 truncate text-sm font-bold text-slate-900">{t.productTitle}</div>
+        <div className="mt-0.5 truncate text-xs text-slate-600">{t.issue}</div>
+        <div className="mt-1 truncate text-[11px] text-slate-500">
+          {MARKETPLACE_COMMAND_CENTERS[t.platform].shortName} · {t.assignedTo}
+        </div>
+      </button>
+    </div>
+  );
+};
 
 export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
   tasks,
@@ -59,7 +111,15 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
   onValidateRecommendation,
   canWriteOperations = true,
 }) => {
-  const activeTasks = tasks.filter((t) => t.status !== 'Resolved' && t.status !== 'Cancelled');
+  const activeTasks = useMemo(
+    () => tasks.filter((t) => t.status !== 'Resolved' && t.status !== 'Cancelled'),
+    [tasks],
+  );
+  const ledgerByDecisionId = useMemo(() => {
+    const map = new Map<string, RecommendationLifecycleRecord>();
+    for (const l of recommendationLedger) map.set(l.decisionId, l);
+    return map;
+  }, [recommendationLedger]);
   const selectedTask =
     tasks.find((t) => t.taskId === focusedTaskId) || activeTasks[0] || tasks[0] || null;
 
@@ -203,15 +263,30 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
           <div className="border-b border-slate-200 bg-slate-50 px-5 py-3 text-xs font-bold text-slate-700">
             Execution Queue ({activeTasks.length} open)
           </div>
-          <div className="divide-y divide-slate-200 max-h-[600px] overflow-y-auto">
-            {activeTasks.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500">
-                {tasks.length === 0
-                  ? 'No tasks yet — upload marketplace exports to generate tasks.'
-                  : 'All active tasks have been resolved.'}
-              </div>
-            ) : (
-              activeTasks.map((t) => {
+          {activeTasks.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              {tasks.length === 0
+                ? 'No tasks yet — upload marketplace exports to generate tasks.'
+                : 'All active tasks have been resolved.'}
+            </div>
+          ) : activeTasks.length > VIRTUALIZE_QUEUE_THRESHOLD ? (
+            <List
+              rowComponent={VirtualQueueRow}
+              rowCount={activeTasks.length}
+              rowHeight={104}
+              rowProps={{
+                tasks: activeTasks,
+                selectedTaskId: selectedTask?.taskId ?? null,
+                currency,
+                onSelectTask,
+              }}
+              defaultHeight={560}
+              overscanCount={6}
+              style={{ height: 560 }}
+            />
+          ) : (
+            <div className="divide-y divide-slate-200 max-h-[600px] overflow-y-auto">
+              {activeTasks.map((t) => {
                 const isSelected = selectedTask?.taskId === t.taskId;
                 return (
                   <button
@@ -241,9 +316,9 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                     </div>
                   </button>
                 );
-              })
-            )}
-          </div>
+              })}
+            </div>
+          )}
         </div>
 
         {/* Active Resolution Workspace */}
@@ -274,7 +349,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                   <div className="text-sm font-bold text-slate-900">
                     {selectedTask.status} ·{' '}
                     <span className="capitalize text-blue-800">
-                      {recommendationLedger.find((l) => l.decisionId === selectedTask.decisionId)?.status ?? 'presented'}
+                      {ledgerByDecisionId.get(selectedTask.decisionId)?.status ?? 'presented'}
                     </span>
                   </div>
                 </div>
@@ -478,39 +553,63 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                 const safeLrnPage = Math.min(learningPage, totalLrnPages);
                 return learningHistory
                   .slice((safeLrnPage - 1) * TABLE_PAGE_SIZE, safeLrnPage * TABLE_PAGE_SIZE)
-                  .map((lrn) => (
-                  <tr key={lrn.id} className="align-top hover:bg-slate-50/70">
-                    <td className="px-6 py-4">
-                      <div className="text-sm font-bold text-slate-900">{lrn.issueType}</div>
-                      <div className="mt-0.5 text-slate-600">
-                        {lrn.productTitle} ({lrn.sku})
-                      </div>
-                    </td>
-                    <td className="px-4 py-4 whitespace-nowrap">
-                      <div className="font-semibold text-slate-900">
-                        {MARKETPLACE_COMMAND_CENTERS[lrn.marketplace].name}
-                      </div>
-                      <div className="text-slate-500">{lrn.assignedTeam}</div>
-                    </td>
-                    <td className="px-4 py-4 whitespace-nowrap tabular-nums">
-                      <span className="font-bold text-slate-900">{lrn.timeToResolveLabel}</span>
-                      <div className="text-[11px] text-slate-500">
-                        {formatCompactDate(lrn.resolvedAt)}
-                      </div>
-                    </td>
-                    <td className="px-4 py-4 text-right font-bold tabular-nums text-emerald-700 whitespace-nowrap">
-                      {formatMoney(lrn.recoveredRevenue, currency)}
-                    </td>
-                    <td className="px-6 py-4 max-w-[300px]">
-                      <div className="text-slate-800">{lrn.notes}</div>
-                      {lrn.evidenceFileName && (
-                        <div className="mt-1 text-[11px] font-medium text-blue-800">
-                          Evidence: {lrn.evidenceFileName}
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                ));
+                  .map((lrn) => {
+                    const isSuperseded = lrn.status === 'superseded';
+                    return (
+                      <tr
+                        key={lrn.id}
+                        className={`align-top ${isSuperseded ? 'bg-amber-50/40 text-slate-500' : 'hover:bg-slate-50/70'}`}
+                      >
+                        <td className="px-6 py-4">
+                          <div className="flex items-center gap-2">
+                            <span className={`text-sm font-bold ${isSuperseded ? 'line-through text-slate-500' : 'text-slate-900'}`}>
+                              {lrn.issueType}
+                            </span>
+                            {isSuperseded && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-800">
+                                Superseded
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-slate-600">
+                            {lrn.productTitle} ({lrn.sku})
+                          </div>
+                        </td>
+                        <td className="px-4 py-4 whitespace-nowrap">
+                          <div className="font-semibold text-slate-900">
+                            {MARKETPLACE_COMMAND_CENTERS[lrn.marketplace].name}
+                          </div>
+                          <div className="text-slate-500">{lrn.assignedTeam}</div>
+                        </td>
+                        <td className="px-4 py-4 whitespace-nowrap tabular-nums">
+                          <span className="font-bold text-slate-900">{lrn.timeToResolveLabel}</span>
+                          <div className="text-[11px] text-slate-500">
+                            {formatCompactDate(lrn.resolvedAt)}
+                          </div>
+                        </td>
+                        <td
+                          className={`px-4 py-4 text-right font-bold tabular-nums whitespace-nowrap ${
+                            isSuperseded ? 'line-through text-slate-400' : 'text-emerald-700'
+                          }`}
+                        >
+                          {formatMoney(lrn.recoveredRevenue, currency)}
+                        </td>
+                        <td className="px-6 py-4 max-w-[300px]">
+                          <div className="text-slate-800">{lrn.notes}</div>
+                          {isSuperseded && lrn.supersededReason && (
+                            <div className="mt-1 text-[11px] font-medium text-amber-800">
+                              {lrn.supersededReason}
+                            </div>
+                          )}
+                          {lrn.evidenceFileName && (
+                            <div className="mt-1 text-[11px] font-medium text-blue-800">
+                              Evidence: {lrn.evidenceFileName}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  });
               })()}
             </tbody>
           </table>

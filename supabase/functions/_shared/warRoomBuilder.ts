@@ -243,7 +243,20 @@ const CATEGORY_LABELS: Record<string, string> = {
   vendor_asn: 'Vendor ASN / Chargebacks',
 };
 
-export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, workspaceId: string) {
+export interface WarRoomPageOptions {
+  page?: number;
+  pageSize?: number;
+  channel?: string;
+  severity?: string;
+  category?: string;
+  search?: string;
+}
+
+export async function buildWarRoomSnapshotFromDb(
+  adminClient: SupabaseClient,
+  workspaceId: string,
+  pageOpts?: WarRoomPageOptions,
+) {
   const now = new Date();
   const nowIso = now.toISOString();
   const todayDate = nowIso.slice(0, 10);
@@ -657,10 +670,14 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
     timeToResolveLabel: `${Number(h.time_to_resolve_hours)} hours`,
     revenueAtRisk: Number(h.revenue_at_risk),
     recoveredRevenue: Number(h.recovered_revenue),
+    status: String(h.status ?? 'verified') as 'verified' | 'superseded',
+    supersededAt: (h.superseded_at as string) ?? undefined,
+    supersededReason: (h.superseded_reason as string) ?? undefined,
     notes: String(h.notes),
     evidenceFileName: (h.evidence_file_name as string) ?? undefined,
     resolvedAt: String(h.resolved_at),
   }));
+  const activeLearningHistory = learningHistory.filter((l) => l.status !== 'superseded');
 
   const recommendationLedger = recsData.map((rec) => {
     const issue = issueById.get(String(rec.issue_id));
@@ -715,7 +732,7 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
   const completedTasksCount = tasks.filter((t) => t.status === 'Resolved').length;
   const tasksDueTodayCount = activeTasks.filter((t) => t.dueDate === todayDate).length;
   const overdueTasksCount = activeTasks.filter((t) => t.dueDate < todayDate).length;
-  const revenueRecoveredThisMonth = learningHistory
+  const revenueRecoveredThisMonth = activeLearningHistory
     .filter((l) => l.resolvedAt >= monthStartIso)
     .reduce((s, l) => s + l.recoveredRevenue, 0);
 
@@ -729,7 +746,7 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
         rec: Math.max(prev.rec, d.estimatedRecoverableMargin),
       });
     }
-    const chLearning = learningHistory.filter((l) => l.marketplace === ch);
+    const chLearning = activeLearningHistory.filter((l) => l.marketplace === ch);
     return {
       channel: ch,
       name: CHANNEL_NAMES[ch],
@@ -811,11 +828,11 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
     };
   });
 
-  const avgResHours = learningHistory.length > 0
-    ? Number((learningHistory.reduce((s, l) => s + l.timeToResolveHours, 0) / learningHistory.length).toFixed(1))
+  const avgResHours = activeLearningHistory.length > 0
+    ? Number((activeLearningHistory.reduce((s, l) => s + l.timeToResolveHours, 0) / activeLearningHistory.length).toFixed(1))
     : 0;
-  const totalIssuesCount = decisions.length + learningHistory.length;
-  const resolutionRatePct = totalIssuesCount > 0 ? Math.round((learningHistory.length / totalIssuesCount) * 100) : 0;
+  const totalIssuesCount = decisions.length + activeLearningHistory.length;
+  const resolutionRatePct = totalIssuesCount > 0 ? Math.round((activeLearningHistory.length / totalIssuesCount) * 100) : 0;
 
   const avgDataReadiness = Math.round(dataCenters.reduce((s, d) => s + d.readinessScore, 0) / Math.max(1, dataCenters.length));
   const benchmarks = [
@@ -892,6 +909,43 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
     Math.min(100, Math.round(88 - criticalIssuesCount * 4 - overdueTasksCount * 3 + completedTasksCount * 4)),
   );
 
+  let pagedDecisions = decisions;
+  let pagedTasks = tasks;
+  let paginationMeta:
+    | { page: number; pageSize: number; totalDecisions: number; totalTasks: number }
+    | undefined;
+
+  if (pageOpts && (pageOpts.page !== undefined || pageOpts.pageSize !== undefined)) {
+    const reqPage = Math.max(1, pageOpts.page ?? 1);
+    const reqPageSize = Math.min(250, Math.max(1, pageOpts.pageSize ?? 100));
+    const { data: pageRpc, error: pageRpcErr } = await adminClient.rpc('get_war_room_page', {
+      p_workspace_id: workspaceId,
+      p_page: reqPage,
+      p_page_size: reqPageSize,
+      p_channel: pageOpts.channel ?? null,
+      p_severity: pageOpts.severity ?? null,
+      p_category: pageOpts.category ?? null,
+      p_search: pageOpts.search ?? null,
+    });
+    if (pageRpcErr) throw pageRpcErr;
+    const pageData = (pageRpc ?? {}) as {
+      page?: number;
+      pageSize?: number;
+      totalDecisions?: number;
+      totalTasks?: number;
+      decisions?: typeof decisions;
+      tasks?: typeof tasks;
+    };
+    pagedDecisions = Array.isArray(pageData.decisions) ? pageData.decisions : decisions.slice(0, reqPageSize);
+    pagedTasks = Array.isArray(pageData.tasks) ? pageData.tasks : tasks.slice(0, reqPageSize);
+    paginationMeta = {
+      page: Number(pageData.page ?? reqPage),
+      pageSize: Number(pageData.pageSize ?? reqPageSize),
+      totalDecisions: Number(pageData.totalDecisions ?? decisions.length),
+      totalTasks: Number(pageData.totalTasks ?? tasks.length),
+    };
+  }
+
   return {
     generatedAt: nowIso,
     merchantName: workspace.name,
@@ -920,9 +974,9 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
           taskId: topTask?.taskId,
         }
       : null,
-    decisions,
+    decisions: pagedDecisions,
     rejectedDecisions,
-    tasks,
+    tasks: pagedTasks,
     learningHistory,
     recommendationLedger,
     recommendationAccuracy: {
@@ -959,7 +1013,7 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
     },
     monthlyImpact: {
       issuesDetected: totalIssuesCount,
-      issuesResolved: learningHistory.length,
+      issuesResolved: activeLearningHistory.length,
       resolutionRatePct,
       avgResolutionTimeHours: avgResHours,
       revenueAtRisk: netMarginRisk14d,
@@ -968,5 +1022,6 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
       topTeamPerformance,
     },
     records,
+    pagination: paginationMeta,
   };
 }

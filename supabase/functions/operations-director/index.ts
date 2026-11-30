@@ -74,7 +74,7 @@ Deno.serve(async (req: Request) => {
     const openTasksCount = Number(agg.openTasksCount ?? 0);
     const totalChannelSkus = Number(agg.totalChannelSkus ?? 0);
 
-    const buildDeterministicLiveAnswer = () => {
+    const buildDeterministicLiveAnswer = (degradedReason?: string) => {
       const topRecs = topDecisions.slice(0, 4);
       return {
         question,
@@ -94,13 +94,19 @@ Deno.serve(async (req: Request) => {
           expectedRecovery: fmtMoney(Number(r.recoverableMargin14d ?? 0), currency),
         })),
         generatedAt: new Date().toISOString(),
+        sourceMode: 'deterministic' as const,
+        degradedMode: true,
+        degradedReason: degradedReason ?? 'AI synthesis unavailable; serving live deterministic SQL summary.',
       };
     };
 
     const apiKey = Deno.env.get('GEMINI_API_KEY');
     if (!apiKey) {
       return new Response(
-        JSON.stringify({ ok: true, answer: buildDeterministicLiveAnswer() }),
+        JSON.stringify({
+          ok: true,
+          answer: buildDeterministicLiveAnswer('GEMINI_API_KEY is not configured; serving live SQL aggregate summary.'),
+        }),
         { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
       );
     }
@@ -109,7 +115,7 @@ Deno.serve(async (req: Request) => {
       apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
-    let answer = buildDeterministicLiveAnswer();
+    let answer: Record<string, unknown> = buildDeterministicLiveAnswer();
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 12000);
@@ -160,9 +166,13 @@ Deno.serve(async (req: Request) => {
           ? parsed.actionPlan
           : answer.actionPlan,
         generatedAt: new Date().toISOString(),
+        sourceMode: 'ai',
+        degradedMode: false,
       };
     } catch (aiErr) {
-      console.warn('Operations Director Gemini fallback triggered:', aiErr instanceof Error ? aiErr.message : aiErr);
+      const msg = aiErr instanceof Error ? aiErr.message : String(aiErr);
+      console.warn('Operations Director Gemini fallback triggered:', msg);
+      answer = buildDeterministicLiveAnswer(`AI response timed out or failed (${msg}); serving live deterministic SQL summary.`);
     } finally {
       clearTimeout(timeoutId);
     }

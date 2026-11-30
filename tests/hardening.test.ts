@@ -4,9 +4,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { calculateUnitEconomics } from '../src/engine/commercialSafety.ts';
 import { clearSlotFieldsFromRecords, mergeSlotPayloadIntoRecords } from '../src/engine/dataCenters.ts';
 import { buildWarRoomSnapshot } from '../src/engine/diagnostics.ts';
-import { UnifiedSkuRecord } from '../src/engine/types.ts';
+import { RecommendationLifecycleRecord, UnifiedSkuRecord } from '../src/engine/types.ts';
+import { autoVerifyImplementedRecommendations } from '../src/engine/validationAndBenchmarks.ts';
 import { formatMoney, getCurrencySymbol } from '../src/utils/format.ts';
 
 process.env.NODE_ENV = 'test';
@@ -17,11 +19,15 @@ process.env.ECOMPILOT_DB_PATH = TEST_DB_PATH;
 
 const { createApp } = await import('../server.ts');
 
-async function startTestServer(): Promise<{
+async function startTestServer(rateLimits?: {
+  auth?: number;
+  ops?: number;
+  director?: number;
+}): Promise<{
   baseUrl: string;
   close: () => Promise<void>;
 }> {
-  const app = createApp();
+  const app = createApp(rateLimits ? { rateLimits } : undefined);
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -101,7 +107,7 @@ function generateSyntheticCatalog(count: number): UnifiedSkuRecord[] {
 }
 
 describe('EcomPilot AI Production Hardening Suite', () => {
-  describe('1. Multi-Slot Upload Strict Field Ownership & No Synthetic Defaults', () => {
+  describe('1. Multi-Slot Upload Strict Field Ownership, Order Aggregation & No Synthetic Defaults', () => {
     it('preserves catalog, pricing, inventory, and orders fields across successive slot uploads', () => {
       let records: UnifiedSkuRecord[] = [];
 
@@ -182,6 +188,28 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       assert.equal(records[0].hasOrdersData, true);
     });
 
+    it('aggregates multi-line order exports by date span and preserves zero-velocity lines', () => {
+      const records = mergeSlotPayloadIntoRecords(
+        [],
+        [
+          { sku: 'ORD-AGG-1', order_id: 'O-101', order_qty: 2, order_date: '2026-11-01' },
+          { sku: 'ORD-AGG-1', order_id: 'O-102', order_qty: 3, order_date: '2026-11-05' },
+          { sku: 'ORD-ZERO-2', order_id: 'O-103', order_qty: 0, order_date: '2026-11-05' },
+        ],
+        'shopify_orders',
+        'csv_upload',
+      );
+
+      const aggSku = records.find((r) => r.sku === 'ORD-AGG-1');
+      const zeroSku = records.find((r) => r.sku === 'ORD-ZERO-2');
+      assert.ok(aggSku);
+      assert.ok(zeroSku);
+      assert.equal(aggSku.unitsSold30d, 5);
+      assert.equal(aggSku.dailyVelocity, 1);
+      assert.equal(zeroSku.unitsSold30d, 0);
+      assert.equal(zeroSku.dailyVelocity, 0);
+    });
+
     it('never injects synthetic Product SKU titles or R899 pricing when absent', () => {
       const records = mergeSlotPayloadIntoRecords(
         [],
@@ -255,7 +283,114 @@ describe('EcomPilot AI Production Hardening Suite', () => {
     });
   });
 
-  describe('2. Multi-Currency Formatting & Monthly Revenue Scoping', () => {
+  describe('2. Commercial Safety, COGS Guardrail, Evidence Auto-Verification & Currency', () => {
+    it('flags missing COGS safely without false loss-making or below-cost repricing', () => {
+      const noCostRec: UnifiedSkuRecord = {
+        sku: 'TKL-NOCOGS-1',
+        title: 'Air Fryer Missing Cost',
+        category: 'Appliances',
+        collection: 'Kitchen',
+        channel: 'takealot',
+        sourceOrigin: 'csv_upload',
+        stockOnHand: 40,
+        reservedStock: 0,
+        inboundStock: 0,
+        recommendedReorderQty: 0,
+        leadTimeDays: 14,
+        dailyVelocity: 3.2,
+        velocityChange14dPct: 10,
+        unitsSold30d: 96,
+        sellingPrice: 1200,
+        unitCost: 0,
+        marketplaceFeePct: 14.5,
+        fulfillmentCost: 60,
+        shippingCost: 0,
+        vatRatePct: 15,
+        adCostPerUnit: 0,
+        minMarginPct: 10,
+        msrp: 1399,
+        buyBoxPrice: 1099,
+        buyBoxOwned: false,
+        listingStatus: 'active',
+        imageCount: 6,
+        titleLength: 23,
+        hasBrandAttribute: true,
+        hasBarcodeGtin: true,
+        attributeCompletionPct: 95,
+        categoryCompliant: true,
+        descriptionChars: 400,
+        reviewRating: 4.6,
+        returnRatePct: 1.5,
+        poFillRatePct: 100,
+        asnComplianceOk: true,
+        chargebackRiskAmount: 0,
+        dispatchSlaBreachPct: 0.5,
+        syncLatencyMinutes: 4,
+        lastSyncedAt: '2026-11-29T10:00:00.000Z',
+        hasCatalogData: true,
+        hasInventoryData: true,
+        hasOrdersData: true,
+        hasPricingData: true,
+      };
+
+      const econ = calculateUnitEconomics(noCostRec);
+      assert.equal(econ.hasValidCost, false);
+      assert.equal(econ.isLossMaking, false);
+      assert.equal(econ.belowMinMargin, false);
+      assert.equal(econ.netMarginPct, 0);
+
+      const snapshot = buildWarRoomSnapshot([noCostRec], { currency: 'ZAR' });
+      const repriceDec = snapshot.decisions.find((d) => d.actionType === 'reprice_buybox');
+      assert.equal(repriceDec, undefined, 'Must never recommend Buy Box repricing without valid COGS');
+      const marginFixDec = snapshot.decisions.find((d) => d.category === 'pricing');
+      assert.equal(marginFixDec, undefined, 'Must never claim negative margin without valid COGS');
+    });
+
+    it('requires linked execution evidence before auto-verifying implemented recommendations', () => {
+      const ledger: Record<string, RecommendationLifecycleRecord> = {
+        'DEC-EVID-1': {
+          decisionId: 'DEC-EVID-1',
+          sku: 'SHP-EVID-1',
+          productTitle: 'Cordless Drill',
+          channel: 'shopify',
+          category: 'stockout',
+          actionType: 'replenish_stock',
+          issue: 'Stockout Risk',
+          status: 'implemented',
+          presentedAt: '2026-11-25T10:00:00.000Z',
+          implementedAt: '2026-11-26T10:00:00.000Z',
+          lastUpdatedAt: '2026-11-26T10:00:00.000Z',
+          predictedMarginRisk14d: 1800,
+          predictedRecoverableMargin: 1500,
+          verifiedRevenueRecovered: 0,
+        },
+      };
+
+      const withoutEvidence = autoVerifyImplementedRecommendations(
+        ledger,
+        [],
+        [],
+        '2026-11-29T10:00:00.000Z',
+        { 'TSK-EVID-1': { status: 'In Progress' } },
+      );
+      assert.equal(withoutEvidence['DEC-EVID-1'].status, 'implemented');
+
+      const withEvidence = autoVerifyImplementedRecommendations(
+        ledger,
+        [],
+        [],
+        '2026-11-29T10:00:00.000Z',
+        {
+          'TSK-EVID-1': {
+            status: 'In Progress',
+            evidenceSummary: 'Supplier PO #PO-4491 confirmed for 120 units.',
+          },
+        },
+      );
+      assert.equal(withEvidence['DEC-EVID-1'].status, 'verified');
+      assert.equal(withEvidence['DEC-EVID-1'].verifiedRevenueRecovered, 1500);
+    });
+
     it('formats ZAR, USD, EUR, GBP without hardcoded R symbol', () => {
       assert.equal(getCurrencySymbol('ZAR'), 'R');
       assert.equal(getCurrencySymbol('USD'), '$');
@@ -268,7 +403,7 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       assert.equal(formatMoney(12500, 'USD').includes('R'), false);
     });
 
-    it('scopes revenueRecoveredThisMonth strictly to current YYYY-MM month', () => {
+    it('scopes revenueRecoveredThisMonth strictly to current YYYY-MM month and excludes superseded records', () => {
       const currentMonthIso = new Date().toISOString();
       const now = new Date();
       const prevMonthDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 15, 12, 0, 0));
@@ -293,6 +428,25 @@ describe('EcomPilot AI Production Hardening Suite', () => {
             revenueAtRisk: 4000,
             recoveredRevenue: 4200,
             notes: 'PO confirmed',
+            resolvedAt: currentMonthIso,
+          },
+          {
+            id: 'LRN-SUPERSEDED',
+            taskId: 'TSK-3',
+            issueType: 'Stockout Risk',
+            category: 'stockout',
+            marketplace: 'shopify',
+            sku: 'SKU-3',
+            productTitle: 'Product 3',
+            rootCause: 'Reappeared after upload',
+            actionTaken: 'Reordered stock',
+            assignedTeam: 'Inventory Manager',
+            timeToResolveHours: 3,
+            timeToResolveLabel: '3h',
+            revenueAtRisk: 3000,
+            recoveredRevenue: 3300,
+            notes: 'Superseded regression',
+            status: 'superseded',
             resolvedAt: currentMonthIso,
           },
           {
@@ -321,7 +475,7 @@ describe('EcomPilot AI Production Hardening Suite', () => {
     });
   });
 
-  describe('3. Express Fail-Closed Auth, RBAC, 50MB Limits & Regression Lifecycle', () => {
+  describe('3. Express Security, RBAC, Ownership Transfer, Regression Supersession & Deterministic Fallback', () => {
     let baseUrl = '';
     let closeServer: () => Promise<void>;
     let ownerToken = '';
@@ -341,9 +495,11 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       fs.rmSync(TEST_TMP_DIR, { recursive: true, force: true });
     });
 
-    it('rejects unauthenticated requests with 401 and bootstraps first-run Owner setup', async () => {
+    it('sets HTTP security headers, rejects unauthenticated requests, and bootstraps first-run Owner setup', async () => {
       const unauthOps = await fetch(`${baseUrl}/api/ops/state`);
       assert.equal(unauthOps.status, 401);
+      assert.equal(unauthOps.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(unauthOps.headers.get('x-frame-options'), 'SAMEORIGIN');
 
       const unauthSaas = await fetch(`${baseUrl}/api/saas/state`);
       assert.equal(unauthSaas.status, 401);
@@ -384,7 +540,7 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       assert.equal(authOps.status, 200);
     });
 
-    it('enforces RBAC: blocks Admin privilege escalation, final Owner removal, and Executive write ops', async () => {
+    it('enforces RBAC, ownership hijack blocks, explicit owner transfer, and suspended invite rejection', async () => {
       // Seed Admin & Executive members in persisted workspace DB and authenticate via /login
       const rawDb = JSON.parse(fs.readFileSync(TEST_DB_PATH, 'utf-8'));
       const activeWs = rawDb.workspaces[0];
@@ -409,6 +565,16 @@ describe('EcomPilot AI Production Hardening Suite', () => {
           lastActiveAt: new Date().toISOString(),
           createdAt: new Date().toISOString(),
         },
+        {
+          id: 'mem-susp-1',
+          userId: 'usr-susp-1',
+          name: 'Suspended User',
+          email: 'suspended@merchant.test',
+          role: 'Content Manager',
+          status: 'suspended',
+          lastActiveAt: new Date().toISOString(),
+          createdAt: new Date().toISOString(),
+        },
       );
       fs.writeFileSync(TEST_DB_PATH, JSON.stringify(rawDb, null, 2), 'utf-8');
 
@@ -427,6 +593,39 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       execToken = execLogin.token;
 
       const ownerMemId = activeWs.teamMembers.find((m: { role: string }) => m.role === 'Owner').id;
+
+      // Admin cannot hijack ownership via workspace PATCH
+      const hijackPatch = await fetch(`${baseUrl}/api/saas/workspaces/current`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ ownerEmail: 'admin@merchant.test' }),
+      });
+      assert.equal(hijackPatch.status, 403);
+
+      // Admin cannot call transfer-ownership
+      const adminTransfer = await fetch(`${baseUrl}/api/saas/workspaces/transfer-ownership`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ newOwnerMemberId: 'mem-admin-1' }),
+      });
+      assert.equal(adminTransfer.status, 403);
+
+      // Suspended member cannot be re-invited to bypass suspension
+      const inviteSuspended = await fetch(`${baseUrl}/api/saas/team/invite`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({ email: 'suspended@merchant.test', role: 'Content Manager' }),
+      });
+      assert.equal(inviteSuspended.status, 409);
 
       // Admin cannot invite Owner
       const inviteOwnerByAdmin = await fetch(`${baseUrl}/api/saas/team/invite`, {
@@ -479,6 +678,41 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       });
       assert.equal(demoteLastOwner.status, 400);
 
+      // Explicit Owner transfer succeeds, demotes prior owner to Admin, and logs ownership_transferred
+      const transferRes = await fetch(`${baseUrl}/api/saas/workspaces/transfer-ownership`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({ newOwnerMemberId: 'mem-admin-1' }),
+      });
+      assert.equal(transferRes.status, 200);
+      const transferJson = (await transferRes.json()) as {
+        saasState: {
+          workspace: { ownerEmail: string };
+          auditLogs: Array<{ actionType: string }>;
+          teamMembers: Array<{ id: string; role: string }>;
+        };
+      };
+      assert.equal(transferJson.saasState.workspace.ownerEmail, 'admin@merchant.test');
+      assert.equal(
+        transferJson.saasState.teamMembers.find((m) => m.id === ownerMemId)?.role,
+        'Admin',
+      );
+      assert.equal(transferJson.saasState.auditLogs[0]?.actionType, 'ownership_transferred');
+
+      // Transfer ownership back to original owner for downstream tests
+      const transferBack = await fetch(`${baseUrl}/api/saas/workspaces/transfer-ownership`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ newOwnerMemberId: ownerMemId }),
+      });
+      assert.equal(transferBack.status, 200);
+
       // Executive can read ops state (200) but cannot mutate operations (403)
       const execRead = await fetch(`${baseUrl}/api/ops/state`, {
         headers: { Authorization: `Bearer ${execToken}` },
@@ -500,7 +734,7 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       assert.equal(execWriteUpload.status, 403);
     });
 
-    it('rejects >50MB upload payloads with 413 and reopens resolved regression tasks on fresh CSV upload', async () => {
+    it('rejects >50MB payloads, preserves partial task ownership, supersedes reopened learning history, and prevents fake clear-slot revenue', async () => {
       // >50MB payload test
       const oversizedCsv = 'sku,title,selling_price\n' + 'A'.repeat(50 * 1024 * 1024 + 4096);
       const bigRes = await fetch(`${baseUrl}/api/ops/data-centers/upload-slot`, {
@@ -562,7 +796,47 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       ).find((t) => t.sku === 'SHP-REG-1' && t.category === 'stockout');
       assert.ok(stockoutTask, 'Expected stockout task to be detected');
 
-      // Assign + Resolve the task
+      // Assign first, then send partial status update to verify omitted assignedTo/dueDate/notes are preserved
+      await fetch(`${baseUrl}/api/ops/tasks/${encodeURIComponent(stockoutTask.taskId)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          assignedTo: 'Inventory Manager',
+          dueDate: '2026-12-05',
+          notes: 'Supplier PO drafted',
+        }),
+      }).then((r) => assert.equal(r.status, 200));
+
+      const partialRes = await fetch(
+        `${baseUrl}/api/ops/tasks/${encodeURIComponent(stockoutTask.taskId)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${ownerToken}`,
+          },
+          body: JSON.stringify({ status: 'In Progress' }),
+        },
+      ).then((r) => r.json());
+
+      const updatedPartialTask = (
+        partialRes.snapshot.tasks as Array<{
+          taskId: string;
+          status: string;
+          assignedTo: string;
+          dueDate: string;
+          notes: string;
+        }>
+      ).find((t) => t.taskId === stockoutTask.taskId);
+      assert.equal(updatedPartialTask?.status, 'In Progress');
+      assert.equal(updatedPartialTask?.assignedTo, 'Inventory Manager');
+      assert.equal(updatedPartialTask?.dueDate, '2026-12-05');
+      assert.equal(updatedPartialTask?.notes, 'Supplier PO drafted');
+
+      // Resolve the task
       const resolveRes = await fetch(
         `${baseUrl}/api/ops/tasks/${encodeURIComponent(stockoutTask.taskId)}`,
         {
@@ -571,30 +845,18 @@ describe('EcomPilot AI Production Hardening Suite', () => {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${ownerToken}`,
           },
-          body: JSON.stringify({
-            status: 'Resolved',
-            assignedTo: 'Inventory Manager',
-            dueDate: '2026-12-05',
-          }),
+          body: JSON.stringify({ status: 'Resolved' }),
         },
       ).then((r) => r.json());
 
+      assert.ok(resolveRes.snapshot.revenueRecoveredThisMonth > 0);
       const stillOpen = (
         resolveRes.snapshot.tasks as Array<{ taskId: string }>
       ).find((t) => t.taskId === stockoutTask.taskId);
       assert.equal(stillOpen, undefined, 'Resolved issue should be removed from active tasks');
 
-      const ledgerAfterResolve = (
-        resolveRes.snapshot.recommendationLedger as Array<{ decisionId: string; status: string }>
-      ).find((l) => l.decisionId === `DEC-${stockoutTask.taskId.replace(/^TSK-/, '')}`);
-      assert.equal(ledgerAfterResolve?.status, 'verified');
-
-      const learningAfterResolve = (
-        resolveRes.snapshot.learningHistory as Array<{ taskId: string }>
-      ).find((l) => l.taskId === stockoutTask.taskId);
-      assert.ok(learningAfterResolve, 'Expected resolved task in learningHistory');
-
-      // Fresh CSV upload still showing stock_on_hand = 2 must reopen the resolved regression while preserving manual assignment
+      // Fresh CSV upload still showing stock_on_hand = 2 must reopen the resolved regression,
+      // preserve manual assignment, and mark prior learningHistory entry as superseded
       const reuploadRes = await fetch(`${baseUrl}/api/ops/data-centers/upload-slot`, {
         method: 'POST',
         headers: {
@@ -620,6 +882,92 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       assert.equal(reopenedTask?.status, 'Open');
       assert.equal(reopenedTask?.assignedTo, 'Inventory Manager');
       assert.equal(reopenedTask?.dueDate, '2026-12-05');
+      const supersededLrn = (
+        reuploadRes.snapshot.learningHistory as Array<{ taskId: string; status?: string }>
+      ).find((l) => l.taskId === stockoutTask.taskId);
+      assert.equal(supersededLrn?.status, 'superseded');
+      assert.equal(reuploadRes.snapshot.revenueRecoveredThisMonth, 0);
+
+      // Clearing a slot logs slot_cleared and creates zero fake recovered revenue
+      const clearRes = await fetch(`${baseUrl}/api/ops/data-centers/clear-slot`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({ slotId: 'shopify_inventory' }),
+      });
+      assert.equal(clearRes.status, 200);
+      const clearJson = (await clearRes.json()) as {
+        snapshot: { revenueRecoveredThisMonth: number };
+        saasState: { auditLogs: Array<{ actionType: string }> };
+      };
+      assert.equal(clearJson.snapshot.revenueRecoveredThisMonth, 0);
+      assert.equal(clearJson.saasState.auditLogs[0]?.actionType, 'slot_cleared');
+
+      // Server-side pagination on /api/ops/state
+      const pageRes = await fetch(`${baseUrl}/api/ops/state?page=1&pageSize=1`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert.equal(pageRes.status, 200);
+      const pageJson = (await pageRes.json()) as {
+        snapshot: {
+          decisions: unknown[];
+          pagination?: { page: number; pageSize: number; totalDecisions: number };
+        };
+      };
+      assert.equal(pageJson.snapshot.pagination?.page, 1);
+      assert.equal(pageJson.snapshot.pagination?.pageSize, 1);
+      assert.ok(pageJson.snapshot.decisions.length <= 1);
+    });
+
+    it('returns HTTP 200 deterministic executive brief when GEMINI_API_KEY is absent', async () => {
+      const prevKey = process.env.GEMINI_API_KEY;
+      delete process.env.GEMINI_API_KEY;
+      try {
+        const res = await fetch(`${baseUrl}/api/director/ask`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${ownerToken}`,
+          },
+          body: JSON.stringify({ question: 'What is our highest-priority revenue risk today?' }),
+        });
+        assert.equal(res.status, 200);
+        const json = (await res.json()) as {
+          answer: {
+            sourceMode?: string;
+            degradedMode?: boolean;
+            degradedReason?: string;
+            actionPlan: unknown[];
+          };
+        };
+        assert.equal(json.answer.sourceMode, 'deterministic');
+        assert.equal(json.answer.degradedMode, true);
+        assert.ok(json.answer.degradedReason);
+        assert.ok(Array.isArray(json.answer.actionPlan));
+      } finally {
+        if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+      }
+    });
+
+    it('enforces per-IP rate limiting with 429 and Retry-After header', async () => {
+      const limitedSrv = await startTestServer({ ops: 3 });
+      try {
+        for (let i = 0; i < 3; i++) {
+          const okRes = await fetch(`${limitedSrv.baseUrl}/api/ops/state`, {
+            headers: { Authorization: `Bearer ${ownerToken}` },
+          });
+          assert.equal(okRes.status, 200);
+        }
+        const blockedRes = await fetch(`${limitedSrv.baseUrl}/api/ops/state`, {
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        });
+        assert.equal(blockedRes.status, 429);
+        assert.ok(blockedRes.headers.get('retry-after'));
+      } finally {
+        await limitedSrv.close();
+      }
     });
 
     it('revokes session token jti on logout so token is immediately rejected', async () => {
@@ -636,7 +984,7 @@ describe('EcomPilot AI Production Hardening Suite', () => {
     });
   });
 
-  describe('4. Performance & Scale Benchmarks (1,000 and 5,000 SKUs)', () => {
+  describe('4. Performance & Scale Benchmarks (1,000, 5,000, and 10,000+ SKUs)', () => {
     it('evaluates 1,000 SKUs accurately within 1500ms and deduplicates SKU exposure totals', () => {
       const records = generateSyntheticCatalog(1000);
       const t0 = performance.now();
@@ -663,6 +1011,17 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       assert.equal(snapshot.records.length, 5000);
       assert.ok(snapshot.decisions.length > 0);
       assert.ok(elapsedMs < 4000, `5,000 SKU evaluation took ${elapsedMs.toFixed(1)}ms`);
+    });
+
+    it('evaluates 10,000 SKUs without quadratic timeout (< 6000ms)', () => {
+      const records = generateSyntheticCatalog(10000);
+      const t0 = performance.now();
+      const snapshot = buildWarRoomSnapshot(records, { currency: 'ZAR' });
+      const elapsedMs = performance.now() - t0;
+
+      assert.equal(snapshot.records.length, 10000);
+      assert.ok(snapshot.decisions.length > 0);
+      assert.ok(elapsedMs < 6000, `10,000 SKU evaluation took ${elapsedMs.toFixed(1)}ms`);
     });
   });
 });

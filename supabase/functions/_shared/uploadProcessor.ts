@@ -219,20 +219,31 @@ export function calculateUnitEconomics(
   },
   overridePrice?: number,
 ) {
+  const hasValidCost = Number.isFinite(row.unit_cost) && row.unit_cost > 0;
   const evaluatedPrice = Math.max(0.01, overridePrice ?? row.selling_price);
   const commission = Number((evaluatedPrice * (row.marketplace_fee_pct / 100)).toFixed(2));
   const vatFrac = row.vat_rate_pct > 0 ? row.vat_rate_pct / (100 + row.vat_rate_pct) : 0;
   const vatAmount = Number((evaluatedPrice * vatFrac).toFixed(2));
-  const fixed = row.unit_cost + row.fulfillment_cost + row.shipping_cost + row.ad_cost_per_unit;
-  const netUnitProfit = Number((evaluatedPrice - fixed - commission - vatAmount).toFixed(2));
-  const netMarginPct = Number(((netUnitProfit / evaluatedPrice) * 100).toFixed(1));
-  const breakEvenPrice = Math.ceil(fixed / Math.max(0.05, 1 - row.marketplace_fee_pct / 100 - vatFrac));
-  const safeMinimumPrice = Math.ceil(
-    fixed / Math.max(0.05, 1 - row.marketplace_fee_pct / 100 - vatFrac - row.min_margin_pct / 100),
-  );
+  const safeCost = hasValidCost ? row.unit_cost : 0;
+  const fixed = safeCost + row.fulfillment_cost + row.shipping_cost + row.ad_cost_per_unit;
+  const netUnitProfit = hasValidCost
+    ? Number((evaluatedPrice - fixed - commission - vatAmount).toFixed(2))
+    : 0;
+  const netMarginPct = hasValidCost
+    ? Number(((netUnitProfit / evaluatedPrice) * 100).toFixed(1))
+    : 0;
+  const breakEvenPrice = hasValidCost
+    ? Math.ceil(fixed / Math.max(0.05, 1 - row.marketplace_fee_pct / 100 - vatFrac))
+    : 0;
+  const safeMinimumPrice = hasValidCost
+    ? Math.ceil(
+        fixed / Math.max(0.05, 1 - row.marketplace_fee_pct / 100 - vatFrac - row.min_margin_pct / 100),
+      )
+    : 0;
   return {
+    hasValidCost,
     evaluatedPrice,
-    costPrice: row.unit_cost,
+    costPrice: safeCost,
     marketplaceFeePct: row.marketplace_fee_pct,
     commission,
     shippingCost: row.shipping_cost,
@@ -244,8 +255,8 @@ export function calculateUnitEconomics(
     netMarginPct,
     breakEvenPrice,
     safeMinimumPrice,
-    isLossMaking: netUnitProfit <= 0,
-    belowMinMargin: netMarginPct < row.min_margin_pct,
+    isLossMaking: hasValidCost && netUnitProfit <= 0,
+    belowMinMargin: hasValidCost && netMarginPct < row.min_margin_pct,
   };
 }
 
@@ -451,8 +462,13 @@ export async function processMarketplaceUpload(params: {
       chargebackRiskRaw?: number;
     }
 
-    const orderVelocityAgg = new Map<string, { unitsFromLines: number; hasLineQty: boolean }>();
+    const orderVelocityAgg = new Map<
+      string,
+      { unitsFromLines: number; hasLineQty: boolean; minDateMs: number | null; maxDateMs: number | null }
+    >();
     const parsedBySku = new Map<string, ParsedSkuEntry>();
+    const pickDef = <T>(nextVal: T | undefined, prevVal: T | undefined): T | undefined =>
+      nextVal !== undefined ? nextVal : prevVal;
     const rawOrderLines: Array<{
       sku: string;
       saleDate: string;
@@ -532,71 +548,85 @@ export async function processMarketplaceUpload(params: {
       const asnCompliantRaw = parseOptionalBool(pickFromNorm(norm, 'asn_compliance_ok', 'asn_ok'));
       const chargebackRiskRaw = parseOptionalNum(pickFromNorm(norm, 'chargeback_risk_amount', 'chargeback_risk'));
 
+      const saleDateRaw = ownsOrders ? pickFromNorm(norm, 'sale_date', 'order_date', 'ordered_at', 'date') : undefined;
+      let parsedSaleDateMs: number | null = null;
+      let saleDate = todayDate;
+      let orderedAtIso = nowIso;
+      if (saleDateRaw) {
+        const parsedDate = new Date(String(saleDateRaw));
+        if (!Number.isNaN(parsedDate.getTime())) {
+          parsedSaleDateMs = Date.UTC(parsedDate.getUTCFullYear(), parsedDate.getUTCMonth(), parsedDate.getUTCDate());
+          saleDate = parsedDate.toISOString().slice(0, 10);
+          orderedAtIso = parsedDate.toISOString();
+        }
+      }
+
       if (slotKind === 'orders') {
         const orderIdRaw = pickFromNorm(norm, 'order_id', 'external_order_id');
         const lineQty = parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units'));
         if (orderIdRaw && lineQty !== undefined) {
-          const prev = orderVelocityAgg.get(sku) ?? { unitsFromLines: 0, hasLineQty: false };
-          prev.unitsFromLines += Math.max(0, Math.round(lineQty));
-          prev.hasLineQty = true;
-          orderVelocityAgg.set(sku, prev);
+          const prevAgg = orderVelocityAgg.get(sku) ?? {
+            unitsFromLines: 0,
+            hasLineQty: false,
+            minDateMs: null,
+            maxDateMs: null,
+          };
+          prevAgg.unitsFromLines += Math.max(0, Math.round(lineQty));
+          prevAgg.hasLineQty = true;
+          if (parsedSaleDateMs !== null) {
+            prevAgg.minDateMs = prevAgg.minDateMs === null ? parsedSaleDateMs : Math.min(prevAgg.minDateMs, parsedSaleDateMs);
+            prevAgg.maxDateMs = prevAgg.maxDateMs === null ? parsedSaleDateMs : Math.max(prevAgg.maxDateMs, parsedSaleDateMs);
+          }
+          orderVelocityAgg.set(sku, prevAgg);
         }
       }
 
+      const prevEntry = parsedBySku.get(sku);
       parsedBySku.set(sku, {
         sku,
-        rawTitle: rawTitle !== undefined ? String(rawTitle).trim() : undefined,
-        rawCategory: rawCategory !== undefined ? String(rawCategory).trim() : undefined,
-        rawCollection: rawCollection !== undefined ? String(rawCollection).trim() : undefined,
-        rawBrand: rawBrand !== undefined ? String(rawBrand).trim() : undefined,
-        rawGtin: rawGtin !== undefined ? String(rawGtin).trim() : undefined,
-        descriptionChars,
-        sellingPrice,
-        msrpRaw,
-        unitCostRaw,
-        feePctRaw,
-        fulfillmentCostRaw,
-        shippingCostRaw,
-        vatRatePctRaw,
-        adCostRaw,
-        minMarginPctRaw,
-        buyBoxRaw,
-        buyBoxOwnedRaw,
-        listingStatus,
-        imageCount,
-        hasBrandRaw,
-        hasBarcodeRaw,
-        attrPctRaw,
-        categoryCompliantRaw,
-        stockOnHandRaw,
-        reservedStockRaw,
-        inboundStockRaw,
-        leadTimeDaysRaw,
-        reorderQtyRaw,
-        dailyVelocityRaw,
-        unitsSold30dRaw,
-        velocityChangeRaw,
-        returnRateRaw,
-        reviewRatingRaw,
-        dispatchSlaRaw,
-        poFillRateRaw,
-        asnCompliantRaw,
-        chargebackRiskRaw,
+        rawTitle: pickDef(rawTitle !== undefined ? String(rawTitle).trim() : undefined, prevEntry?.rawTitle),
+        rawCategory: pickDef(rawCategory !== undefined ? String(rawCategory).trim() : undefined, prevEntry?.rawCategory),
+        rawCollection: pickDef(rawCollection !== undefined ? String(rawCollection).trim() : undefined, prevEntry?.rawCollection),
+        rawBrand: pickDef(rawBrand !== undefined ? String(rawBrand).trim() : undefined, prevEntry?.rawBrand),
+        rawGtin: pickDef(rawGtin !== undefined ? String(rawGtin).trim() : undefined, prevEntry?.rawGtin),
+        descriptionChars: pickDef(descriptionChars, prevEntry?.descriptionChars),
+        sellingPrice: pickDef(sellingPrice, prevEntry?.sellingPrice),
+        msrpRaw: pickDef(msrpRaw, prevEntry?.msrpRaw),
+        unitCostRaw: pickDef(unitCostRaw, prevEntry?.unitCostRaw),
+        feePctRaw: pickDef(feePctRaw, prevEntry?.feePctRaw),
+        fulfillmentCostRaw: pickDef(fulfillmentCostRaw, prevEntry?.fulfillmentCostRaw),
+        shippingCostRaw: pickDef(shippingCostRaw, prevEntry?.shippingCostRaw),
+        vatRatePctRaw: pickDef(vatRatePctRaw, prevEntry?.vatRatePctRaw),
+        adCostRaw: pickDef(adCostRaw, prevEntry?.adCostRaw),
+        minMarginPctRaw: pickDef(minMarginPctRaw, prevEntry?.minMarginPctRaw),
+        buyBoxRaw: pickDef(buyBoxRaw, prevEntry?.buyBoxRaw),
+        buyBoxOwnedRaw: pickDef(buyBoxOwnedRaw, prevEntry?.buyBoxOwnedRaw),
+        listingStatus: pickDef(listingStatus, prevEntry?.listingStatus),
+        imageCount: pickDef(imageCount, prevEntry?.imageCount),
+        hasBrandRaw: pickDef(hasBrandRaw, prevEntry?.hasBrandRaw),
+        hasBarcodeRaw: pickDef(hasBarcodeRaw, prevEntry?.hasBarcodeRaw),
+        attrPctRaw: pickDef(attrPctRaw, prevEntry?.attrPctRaw),
+        categoryCompliantRaw: pickDef(categoryCompliantRaw, prevEntry?.categoryCompliantRaw),
+        stockOnHandRaw: pickDef(stockOnHandRaw, prevEntry?.stockOnHandRaw),
+        reservedStockRaw: pickDef(reservedStockRaw, prevEntry?.reservedStockRaw),
+        inboundStockRaw: pickDef(inboundStockRaw, prevEntry?.inboundStockRaw),
+        leadTimeDaysRaw: pickDef(leadTimeDaysRaw, prevEntry?.leadTimeDaysRaw),
+        reorderQtyRaw: pickDef(reorderQtyRaw, prevEntry?.reorderQtyRaw),
+        dailyVelocityRaw: pickDef(dailyVelocityRaw, prevEntry?.dailyVelocityRaw),
+        unitsSold30dRaw: pickDef(unitsSold30dRaw, prevEntry?.unitsSold30dRaw),
+        velocityChangeRaw: pickDef(velocityChangeRaw, prevEntry?.velocityChangeRaw),
+        returnRateRaw: pickDef(returnRateRaw, prevEntry?.returnRateRaw),
+        reviewRatingRaw: pickDef(reviewRatingRaw, prevEntry?.reviewRatingRaw),
+        dispatchSlaRaw: pickDef(dispatchSlaRaw, prevEntry?.dispatchSlaRaw),
+        poFillRateRaw: pickDef(poFillRateRaw, prevEntry?.poFillRateRaw),
+        asnCompliantRaw: pickDef(asnCompliantRaw, prevEntry?.asnCompliantRaw),
+        chargebackRiskRaw: pickDef(chargebackRiskRaw, prevEntry?.chargebackRiskRaw),
       });
 
       if (ownsOrders) {
-        const saleDateRaw = pickFromNorm(norm, 'sale_date', 'order_date', 'ordered_at', 'date');
-        let saleDate = todayDate;
-        let orderedAtIso = nowIso;
-        if (saleDateRaw) {
-          const parsedDate = new Date(String(saleDateRaw));
-          if (!Number.isNaN(parsedDate.getTime())) {
-            saleDate = parsedDate.toISOString().slice(0, 10);
-            orderedAtIso = parsedDate.toISOString();
-          }
-        }
         const orderIdRaw = pickFromNorm(norm, 'order_id', 'external_order_id');
-        const orderQty = Math.max(1, Math.round(parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units')) ?? 1));
+        const rawOrderQty = parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units'));
+        const orderQty = rawOrderQty !== undefined ? Math.max(0, Math.round(rawOrderQty)) : 0;
         const unitPrice = parseOptionalNum(pickFromNorm(norm, 'unit_price', 'item_price'));
         const grossAmount = parseOptionalNum(pickFromNorm(norm, 'gross_amount', 'order_total', 'total_amount', 'revenue'));
         const slaBreached =
@@ -973,9 +1003,13 @@ export async function processMarketplaceUpload(params: {
         } else if (entry.unitsSold30dRaw !== undefined) {
           nextSnap.units_sold_30d = Math.max(0, Math.round(entry.unitsSold30dRaw));
           nextSnap.daily_velocity = Number(((nextSnap.units_sold_30d as number) / 30).toFixed(2));
-        } else if (lineAgg?.hasLineQty && lineAgg.unitsFromLines > 0) {
+        } else if (lineAgg?.hasLineQty && lineAgg.unitsFromLines >= 0) {
+          const spanDays =
+            lineAgg.minDateMs !== null && lineAgg.maxDateMs !== null
+              ? Math.max(1, Math.round((lineAgg.maxDateMs - lineAgg.minDateMs) / 86400000) + 1)
+              : 30;
           nextSnap.units_sold_30d = lineAgg.unitsFromLines;
-          nextSnap.daily_velocity = Number((lineAgg.unitsFromLines / 30).toFixed(2));
+          nextSnap.daily_velocity = Number((lineAgg.unitsFromLines / spanDays).toFixed(2));
         }
         if (entry.velocityChangeRaw !== undefined) {
           nextSnap.velocity_change_14d_pct = Number(entry.velocityChangeRaw.toFixed(2));
@@ -1112,7 +1146,7 @@ export async function processMarketplaceUpload(params: {
 
         const itemRows: Record<string, unknown>[] = [];
         for (const line of rawOrderLines) {
-          if (!line.orderId) continue;
+          if (!line.orderId || line.orderQty <= 0) continue;
           const ordUuid = orderIdByExternal.get(line.orderId);
           const pc = channelBySku.get(line.sku);
           if (!ordUuid || !pc) continue;
@@ -1186,6 +1220,7 @@ export async function processMarketplaceUpload(params: {
     const warRoomResult = await rebuildWorkspaceWarRoom(adminClient, workspaceId, {
       uploadedChannel: channel,
       userId,
+      affectedSkus: Array.from(parsedBySku.keys()),
     });
 
     return {
@@ -1286,18 +1321,168 @@ function buildEdgePlaybook(
 export async function rebuildWorkspaceWarRoom(
   adminClient: SupabaseClient,
   workspaceId: string,
-  options?: { uploadedChannel?: MarketplaceChannel; userId?: string },
+  options?: { uploadedChannel?: MarketplaceChannel; userId?: string; affectedSkus?: string[] },
 ) {
-  const [wsRes, productChannels, products, currentSnaps, existingIssues, existingRecs, existingTasks] =
-    await Promise.all([
-      adminClient.from('workspaces').select('default_currency').eq('id', workspaceId).single(),
-      fetchAllPaged<ExistingProductChannelRow>((from, to) =>
-        adminClient
-          .from('product_channels')
-          .select(PC_SELECT_COLUMNS)
-          .eq('workspace_id', workspaceId)
-          .range(from, to),
+  const scopedSkus =
+    options?.uploadedChannel && options?.affectedSkus && options.affectedSkus.length > 0
+      ? Array.from(new Set(options.affectedSkus))
+      : null;
+
+  const wsRes = await adminClient
+    .from('workspaces')
+    .select('default_currency')
+    .eq('id', workspaceId)
+    .single();
+  if (wsRes.error) throw wsRes.error;
+
+  type IssueSummaryRow = {
+    id: string;
+    decision_key: string;
+    status: string;
+    channel: string;
+    sku: string;
+    product_title: string;
+    category: string;
+    title: string;
+    root_cause: string;
+  };
+  type RecSummaryRow = {
+    id: string;
+    issue_id: string;
+    decision_key: string;
+    channel: string;
+    sku: string;
+    category: string;
+    recommended_action: string;
+    owner_role: string;
+    lifecycle_status: string;
+    estimated_net_margin_risk_14d: number;
+    estimated_recoverable_margin_14d: number;
+    verified_revenue_recovered: number;
+  };
+  type TaskSummaryRow = {
+    id: string;
+    task_code: string;
+    issue_id: string;
+    recommendation_id: string;
+    status: string;
+    assigned_role: string;
+    assigned_user_id: string | null;
+    due_date: string;
+    resolution_time_hours: number | null;
+    notes: string;
+    evidence_file_name: string | null;
+    evidence_path: string | null;
+  };
+
+  let productChannels: ExistingProductChannelRow[] = [];
+  let products: ExistingProductRow[] = [];
+  let currentSnaps: ExistingSnapshotRow[] = [];
+  let existingIssues: IssueSummaryRow[] = [];
+  let existingRecs: RecSummaryRow[] = [];
+  let existingTasks: TaskSummaryRow[] = [];
+
+  if (scopedSkus && options?.uploadedChannel) {
+    const skuChunks = chunkArray(scopedSkus, 250);
+    const [pcGroups, issGroups, recGroups, tskGroups] = await Promise.all([
+      Promise.all(
+        skuChunks.map(async (chunk) => {
+          const { data, error } = await adminClient
+            .from('product_channels')
+            .select(PC_SELECT_COLUMNS)
+            .eq('workspace_id', workspaceId)
+            .eq('channel', options.uploadedChannel!)
+            .in('channel_sku', chunk);
+          if (error) throw error;
+          return (data ?? []) as ExistingProductChannelRow[];
+        }),
       ),
+      Promise.all(
+        skuChunks.map(async (chunk) => {
+          const { data, error } = await adminClient
+            .from('issues')
+            .select('id, decision_key, status, channel, sku, product_title, category, title, root_cause')
+            .eq('workspace_id', workspaceId)
+            .eq('channel', options.uploadedChannel!)
+            .in('sku', chunk);
+          if (error) throw error;
+          return (data ?? []) as IssueSummaryRow[];
+        }),
+      ),
+      Promise.all(
+        skuChunks.map(async (chunk) => {
+          const { data, error } = await adminClient
+            .from('recommendations')
+            .select(
+              'id, issue_id, decision_key, channel, sku, category, recommended_action, owner_role, lifecycle_status, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, verified_revenue_recovered',
+            )
+            .eq('workspace_id', workspaceId)
+            .eq('channel', options.uploadedChannel!)
+            .in('sku', chunk);
+          if (error) throw error;
+          return (data ?? []) as RecSummaryRow[];
+        }),
+      ),
+      Promise.all(
+        skuChunks.map(async (chunk) => {
+          const { data, error } = await adminClient
+            .from('tasks')
+            .select(
+              'id, task_code, issue_id, recommendation_id, status, assigned_role, assigned_user_id, due_date, resolution_time_hours, notes, evidence_file_name, evidence_path',
+            )
+            .eq('workspace_id', workspaceId)
+            .eq('channel', options.uploadedChannel!)
+            .in('sku', chunk);
+          if (error) throw error;
+          return (data ?? []) as TaskSummaryRow[];
+        }),
+      ),
+    ]);
+
+    productChannels = pcGroups.flat();
+    existingIssues = issGroups.flat();
+    existingRecs = recGroups.flat();
+    existingTasks = tskGroups.flat();
+
+    const prodIds = Array.from(new Set(productChannels.map((pc) => pc.product_id)));
+    const pcIds = Array.from(new Set(productChannels.map((pc) => pc.id)));
+
+    const [prodGroups, snapGroups] = await Promise.all([
+      Promise.all(
+        chunkArray(prodIds, 250).map(async (chunk) => {
+          const { data, error } = await adminClient
+            .from('products')
+            .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
+            .eq('workspace_id', workspaceId)
+            .in('id', chunk);
+          if (error) throw error;
+          return (data ?? []) as ExistingProductRow[];
+        }),
+      ),
+      Promise.all(
+        chunkArray(pcIds, 250).map(async (chunk) => {
+          const { data, error } = await adminClient
+            .from('inventory_snapshots')
+            .select(SNAP_SELECT_COLUMNS)
+            .eq('workspace_id', workspaceId)
+            .eq('is_current', true)
+            .in('product_channel_id', chunk);
+          if (error) throw error;
+          return (data ?? []) as ExistingSnapshotRow[];
+        }),
+      ),
+    ]);
+
+    products = prodGroups.flat();
+    currentSnaps = snapGroups.flat();
+  } else {
+    const channelFilter = options?.uploadedChannel;
+    const [pcAll, prodAll, snapAll, issAll, recAll, tskAll] = await Promise.all([
+      fetchAllPaged<ExistingProductChannelRow>((from, to) => {
+        let q = adminClient.from('product_channels').select(PC_SELECT_COLUMNS).eq('workspace_id', workspaceId);
+        if (channelFilter) q = q.eq('channel', channelFilter);
+        return q.range(from, to);
+      }),
       fetchAllPaged<ExistingProductRow>((from, to) =>
         adminClient
           .from('products')
@@ -1313,69 +1498,44 @@ export async function rebuildWorkspaceWarRoom(
           .eq('is_current', true)
           .range(from, to),
       ),
-      fetchAllPaged<{
-        id: string;
-        decision_key: string;
-        status: string;
-        channel: string;
-        sku: string;
-        product_title: string;
-        category: string;
-        title: string;
-        root_cause: string;
-      }>((from, to) =>
-        adminClient
+      fetchAllPaged<IssueSummaryRow>((from, to) => {
+        let q = adminClient
           .from('issues')
           .select('id, decision_key, status, channel, sku, product_title, category, title, root_cause')
-          .eq('workspace_id', workspaceId)
-          .range(from, to),
-      ),
-      fetchAllPaged<{
-        id: string;
-        issue_id: string;
-        decision_key: string;
-        channel: string;
-        sku: string;
-        category: string;
-        recommended_action: string;
-        owner_role: string;
-        lifecycle_status: string;
-        estimated_net_margin_risk_14d: number;
-        estimated_recoverable_margin_14d: number;
-        verified_revenue_recovered: number;
-      }>((from, to) =>
-        adminClient
+          .eq('workspace_id', workspaceId);
+        if (channelFilter) q = q.eq('channel', channelFilter);
+        return q.range(from, to);
+      }),
+      fetchAllPaged<RecSummaryRow>((from, to) => {
+        let q = adminClient
           .from('recommendations')
           .select(
             'id, issue_id, decision_key, channel, sku, category, recommended_action, owner_role, lifecycle_status, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, verified_revenue_recovered',
           )
-          .eq('workspace_id', workspaceId)
-          .range(from, to),
-      ),
-      fetchAllPaged<{
-        id: string;
-        task_code: string;
-        issue_id: string;
-        recommendation_id: string;
-        status: string;
-        assigned_role: string;
-        due_date: string;
-        resolution_time_hours: number | null;
-        notes: string;
-        evidence_file_name: string | null;
-        evidence_path: string | null;
-      }>((from, to) =>
-        adminClient
+          .eq('workspace_id', workspaceId);
+        if (channelFilter) q = q.eq('channel', channelFilter);
+        return q.range(from, to);
+      }),
+      fetchAllPaged<TaskSummaryRow>((from, to) => {
+        let q = adminClient
           .from('tasks')
           .select(
-            'id, task_code, issue_id, recommendation_id, status, assigned_role, due_date, resolution_time_hours, notes, evidence_file_name, evidence_path',
+            'id, task_code, issue_id, recommendation_id, status, assigned_role, assigned_user_id, due_date, resolution_time_hours, notes, evidence_file_name, evidence_path',
           )
-          .eq('workspace_id', workspaceId)
-          .range(from, to),
-      ),
+          .eq('workspace_id', workspaceId);
+        if (channelFilter) q = q.eq('channel', channelFilter);
+        return q.range(from, to);
+      }),
     ]);
 
-  if (wsRes.error) throw wsRes.error;
+    productChannels = pcAll;
+    products = prodAll;
+    currentSnaps = snapAll;
+    existingIssues = issAll;
+    existingRecs = recAll;
+    existingTasks = tskAll;
+  }
+
   const sym = getCurrencySymbol(wsRes.data?.default_currency);
 
   const prodById = new Map<string, ExistingProductRow>();
@@ -1587,50 +1747,77 @@ export async function rebuildWorkspaceWarRoom(
       row.buy_box_owned === false &&
       row.listing_status === 'active'
     ) {
-      const targetEcon = calculateUnitEconomics(
-        {
-          selling_price: Number(row.selling_price),
-          unit_cost: Number(row.unit_cost ?? 0),
-          marketplace_fee_pct: Number(row.marketplace_fee_pct ?? CHANNEL_DEFAULT_FEE[row.channel]),
-          fulfillment_cost: Number(row.fulfillment_cost ?? 0),
-          shipping_cost: Number(row.shipping_cost ?? 0),
-          vat_rate_pct: Number(row.vat_rate_pct ?? 15),
-          ad_cost_per_unit: Number(row.ad_cost_per_unit ?? 0),
-          min_margin_pct: Number(row.min_margin_pct ?? 10),
-        },
-        Number(row.buy_box_price),
-      );
-      const safeToMatch = !targetEcon.isLossMaking && !targetEcon.belowMinMargin;
       const bbMarginRisk = Math.round(marginRisk14d * 0.65);
       const bbRec = Math.round(bbMarginRisk * 0.72);
-      rowCandidates.push({
-        decisionKey: `DEC-${row.channel}-${row.channel_sku}-BUYBOX`,
-        category: 'buy_box',
-        severity: 'high',
-        titleIssue: safeToMatch
-          ? 'Lost Buy Box (Margin-Safe Reprice Available)'
-          : 'Lost Buy Box (Price Cut Blocked by Margin Floor)',
-        rootCause: `Your price ${fmtCurr(Number(row.selling_price), sym)} trails Buy Box ${fmtCurr(Number(row.buy_box_price), sym)}; Safe Min Floor is ${fmtCurr(econ.safeMinimumPrice, sym)}.`,
-        actionType: safeToMatch ? 'reprice_buybox' : 'bundle_or_pause_ads',
-        recommendedAction: safeToMatch
-          ? `Match Buy Box at ${fmtCurr(Number(row.buy_box_price), sym)} (preserves ${targetEcon.netMarginPct}% net margin above ${row.min_margin_pct}% floor).`
-          : `Do NOT cut below Safe Min ${fmtCurr(econ.safeMinimumPrice, sym)}. Launch a 2-pack multipack or pause paid ads.`,
-        expectedResult: `Recovers ${fmtCurr(bbRec, sym)} 14d net margin without eroding unit profitability.`,
-        ownerRole: 'Marketplace Manager',
-        safetyBlockedPriceCut: !safeToMatch,
-        suggestedTargetPrice: safeToMatch ? Number(row.buy_box_price) : econ.safeMinimumPrice,
-        revRisk14d: Math.round(revRisk14d * 0.65),
-        marginRisk14d: bbMarginRisk,
-        recMargin14d: bbRec,
-        confidence: 88,
-        ruleTriggered: safeToMatch ? 'Buy Box Lost & Target >= Safe Min' : 'Buy Box Below Commercial Safety Floor',
-        calculation: `Current ${fmtCurr(Number(row.selling_price), sym)} vs Buy Box ${fmtCurr(Number(row.buy_box_price), sym)} (Safe Min ${fmtCurr(econ.safeMinimumPrice, sym)})`,
-        rootCauseMetrics: [
-          { label: 'Your Price', value: fmtCurr(Number(row.selling_price), sym), tone: 'warning' },
-          { label: 'Buy Box Price', value: fmtCurr(Number(row.buy_box_price), sym), tone: 'critical' },
-          { label: 'Safe Minimum', value: fmtCurr(econ.safeMinimumPrice, sym), tone: 'neutral' },
-        ],
-      });
+      if (!hasCost || !econ.hasValidCost) {
+        rowCandidates.push({
+          decisionKey: `DEC-${row.channel}-${row.channel_sku}-BUYBOX`,
+          category: 'buy_box',
+          severity: 'high',
+          titleIssue: 'Buy Box Ownership Loss (Missing Cost Data)',
+          rootCause: `Your price ${fmtCurr(Number(row.selling_price), sym)} trails Buy Box ${fmtCurr(Number(row.buy_box_price), sym)}, but unit cost (COGS) is missing so price cuts are blocked.`,
+          actionType: 'bundle_or_pause_ads',
+          recommendedAction: `Upload verified unit_cost (COGS) before repricing to Buy Box ${fmtCurr(Number(row.buy_box_price), sym)}, or launch a multipack bundle.`,
+          expectedResult: `Protects unit margin while resolving ${fmtCurr(bbRec, sym)} Buy Box exposure.`,
+          ownerRole: 'Marketplace Manager',
+          safetyBlockedPriceCut: true,
+          suggestedTargetPrice: undefined,
+          revRisk14d: Math.round(revRisk14d * 0.65),
+          marginRisk14d: bbMarginRisk,
+          recMargin14d: bbRec,
+          confidence: 82,
+          ruleTriggered: 'Buy Box Lost & Missing Cost Data (Reprice Blocked)',
+          calculation: `Your Price ${fmtCurr(Number(row.selling_price), sym)} vs Buy Box ${fmtCurr(Number(row.buy_box_price), sym)} | Safe Min: Missing Cost Data`,
+          rootCauseMetrics: [
+            { label: 'Your Price', value: fmtCurr(Number(row.selling_price), sym), tone: 'warning' },
+            { label: 'Buy Box Price', value: fmtCurr(Number(row.buy_box_price), sym), tone: 'critical' },
+            { label: 'Safe Minimum', value: 'Missing Cost Data', tone: 'warning' },
+          ],
+        });
+      } else {
+        const targetEcon = calculateUnitEconomics(
+          {
+            selling_price: Number(row.selling_price),
+            unit_cost: Number(row.unit_cost ?? 0),
+            marketplace_fee_pct: Number(row.marketplace_fee_pct ?? CHANNEL_DEFAULT_FEE[row.channel]),
+            fulfillment_cost: Number(row.fulfillment_cost ?? 0),
+            shipping_cost: Number(row.shipping_cost ?? 0),
+            vat_rate_pct: Number(row.vat_rate_pct ?? 15),
+            ad_cost_per_unit: Number(row.ad_cost_per_unit ?? 0),
+            min_margin_pct: Number(row.min_margin_pct ?? 10),
+          },
+          Number(row.buy_box_price),
+        );
+        const safeToMatch = !targetEcon.isLossMaking && !targetEcon.belowMinMargin;
+        rowCandidates.push({
+          decisionKey: `DEC-${row.channel}-${row.channel_sku}-BUYBOX`,
+          category: 'buy_box',
+          severity: 'high',
+          titleIssue: safeToMatch
+            ? 'Lost Buy Box (Margin-Safe Reprice Available)'
+            : 'Lost Buy Box (Price Cut Blocked by Margin Floor)',
+          rootCause: `Your price ${fmtCurr(Number(row.selling_price), sym)} trails Buy Box ${fmtCurr(Number(row.buy_box_price), sym)}; Safe Min Floor is ${fmtCurr(econ.safeMinimumPrice, sym)}.`,
+          actionType: safeToMatch ? 'reprice_buybox' : 'bundle_or_pause_ads',
+          recommendedAction: safeToMatch
+            ? `Match Buy Box at ${fmtCurr(Number(row.buy_box_price), sym)} (preserves ${targetEcon.netMarginPct}% net margin above ${row.min_margin_pct}% floor).`
+            : `Do NOT cut below Safe Min ${fmtCurr(econ.safeMinimumPrice, sym)}. Launch a 2-pack multipack or pause paid ads.`,
+          expectedResult: `Recovers ${fmtCurr(bbRec, sym)} 14d net margin without eroding unit profitability.`,
+          ownerRole: 'Marketplace Manager',
+          safetyBlockedPriceCut: !safeToMatch,
+          suggestedTargetPrice: safeToMatch ? Number(row.buy_box_price) : econ.safeMinimumPrice,
+          revRisk14d: Math.round(revRisk14d * 0.65),
+          marginRisk14d: bbMarginRisk,
+          recMargin14d: bbRec,
+          confidence: 88,
+          ruleTriggered: safeToMatch ? 'Buy Box Lost & Target >= Safe Min' : 'Buy Box Below Commercial Safety Floor',
+          calculation: `Current ${fmtCurr(Number(row.selling_price), sym)} vs Buy Box ${fmtCurr(Number(row.buy_box_price), sym)} (Safe Min ${fmtCurr(econ.safeMinimumPrice, sym)})`,
+          rootCauseMetrics: [
+            { label: 'Your Price', value: fmtCurr(Number(row.selling_price), sym), tone: 'warning' },
+            { label: 'Buy Box Price', value: fmtCurr(Number(row.buy_box_price), sym), tone: 'critical' },
+            { label: 'Safe Minimum', value: fmtCurr(econ.safeMinimumPrice, sym), tone: 'neutral' },
+          ],
+        });
+      }
     }
 
     if (
@@ -1775,8 +1962,8 @@ export async function rebuildWorkspaceWarRoom(
       velocity > 0
     ) {
       const excessUnits = Math.max(1, Math.round(availInventory - velocity * 90));
-      const unitCostVal = Number(row.unit_cost ?? 0);
-      const trapped = Math.round(excessUnits * unitCostVal);
+      const unitCostVal = hasCost ? Number(row.unit_cost) : 0;
+      const trapped = hasCost ? Math.round(excessUnits * unitCostVal) : 0;
       const storageFee = Math.round(excessUnits * 18);
       rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-AGED`,
@@ -1785,8 +1972,10 @@ export async function rebuildWorkspaceWarRoom(
         titleIssue: 'Aged Inventory & Storage Fee Exposure (>150d Cover)',
         rootCause: `${daysCover}d cover holds ${excessUnits} excess units above 90d threshold.`,
         actionType: 'liquidate_dead_stock',
-        recommendedAction: `Bundle excess stock or rebalance to high-velocity channel${econ ? ` while staying above Break-Even ${fmtCurr(econ.breakEvenPrice, sym)}` : ''}.`,
-        expectedResult: `Unlocks ${fmtCurr(trapped, sym)} trapped working capital and cuts ${fmtCurr(storageFee, sym)}/mo storage fees.`,
+        recommendedAction: `Bundle excess stock or rebalance to high-velocity channel${econ && econ.hasValidCost ? ` while staying above Break-Even ${fmtCurr(econ.breakEvenPrice, sym)}` : ''}.`,
+        expectedResult: hasCost
+          ? `Unlocks ${fmtCurr(trapped, sym)} trapped working capital and cuts ${fmtCurr(storageFee, sym)}/mo storage fees.`
+          : `Cuts ${fmtCurr(storageFee, sym)}/mo storage fees (upload unit_cost to value trapped capital).`,
         ownerRole: 'Inventory Manager',
         safetyBlockedPriceCut: false,
         revRisk14d: Math.round(storageFee * 0.5),
@@ -1796,10 +1985,12 @@ export async function rebuildWorkspaceWarRoom(
         storageExposure: storageFee,
         confidence: 86,
         ruleTriggered: `Days Cover (${daysCover}d) > 150d`,
-        calculation: `${excessUnits} excess units × ${fmtCurr(unitCostVal, sym)} COGS = ${fmtCurr(trapped, sym)} capital`,
+        calculation: hasCost
+          ? `${excessUnits} excess units × ${fmtCurr(unitCostVal, sym)} COGS = ${fmtCurr(trapped, sym)} capital`
+          : `${excessUnits} excess units (Missing Cost Data) | ${fmtCurr(storageFee, sym)}/mo storage`,
         rootCauseMetrics: [
           { label: 'Days Cover', value: `${daysCover}d`, tone: 'warning' },
-          { label: 'Capital Trapped', value: fmtCurr(trapped, sym), tone: 'warning' },
+          { label: 'Capital Trapped', value: hasCost ? fmtCurr(trapped, sym) : 'Missing Cost Data', tone: 'warning' },
           { label: 'Storage Penalty', value: `${fmtCurr(storageFee, sym)}/mo`, tone: 'critical' },
         ],
       });
@@ -1994,6 +2185,7 @@ export async function rebuildWorkspaceWarRoom(
     if (auditErr) throw auditErr;
   }
 
+  const regressedTaskIds: string[] = [];
   const taskUpserts = allCandidates.map((c) => {
     const issueId = issueIdByKey.get(c.decisionKey);
     const recId = recIdByKey.get(c.decisionKey);
@@ -2007,6 +2199,10 @@ export async function rebuildWorkspaceWarRoom(
       c.suggestedTargetPrice,
     );
 
+    if (c.isVerifiedRegression && c.prevTask?.id) {
+      regressedTaskIds.push(c.prevTask.id);
+    }
+
     const payload: Record<string, unknown> = {
       workspace_id: workspaceId,
       issue_id: issueId,
@@ -2017,9 +2213,11 @@ export async function rebuildWorkspaceWarRoom(
       product_title: c.title,
       category: c.category,
       priority: c.severity,
-      // Preserve manual assignee and due date when updating an existing open/in-progress task
-      assigned_role: c.prevTask && !c.isVerifiedRegression ? c.prevTask.assigned_role : c.ownerRole,
-      due_date: c.prevTask && !c.isVerifiedRegression ? c.prevTask.due_date : todayDate,
+      // Data Integrity #10: Always preserve manual task assignee, due date, and notes even on regression
+      assigned_role: c.prevTask ? c.prevTask.assigned_role : c.ownerRole,
+      assigned_user_id: c.prevTask ? c.prevTask.assigned_user_id : null,
+      due_date: c.prevTask ? c.prevTask.due_date : todayDate,
+      notes: c.prevTask ? c.prevTask.notes : '',
       playbook,
     };
     if (c.isVerifiedRegression) {
@@ -2038,8 +2236,23 @@ export async function rebuildWorkspaceWarRoom(
     if (taskErr) throw taskErr;
   }
 
+  // Data Integrity #7: Mark prior verified resolution_history rows as 'superseded' on verified regressions
+  for (const chunk of chunkArray(regressedTaskIds, 250)) {
+    const { error: supErr } = await adminClient
+      .from('resolution_history')
+      .update({
+        status: 'superseded',
+        superseded_at: nowIso,
+        superseded_reason: 'Issue regressed in subsequent marketplace upload.',
+      })
+      .eq('workspace_id', workspaceId)
+      .in('task_id', chunk)
+      .eq('status', 'verified');
+    if (supErr) throw supErr;
+  }
+
   // ------------------------------------------------------------------------
-  // LIFECYCLE RECONCILIATION: CLOSE FIXED ISSUES/TASKS & AUTO-VERIFY + HISTORY
+  // LIFECYCLE RECONCILIATION: CLOSE FIXED ISSUES/TASKS & EVIDENCE-GATED VERIFICATION
   // ------------------------------------------------------------------------
   const issueIdsToClose: string[] = [];
   for (const [decisionKey, iss] of existingIssueByKey.entries()) {
@@ -2069,10 +2282,11 @@ export async function rebuildWorkspaceWarRoom(
   const historyUpserts: Record<string, unknown>[] = [];
 
   for (const [decisionKey, rec] of existingRecByKey.entries()) {
-    if (
-      !activeDecisionKeys.has(decisionKey) &&
-      (rec.lifecycle_status === 'implemented' || rec.lifecycle_status === 'accepted')
-    ) {
+    const linkedTask = existingTaskByRecId.get(rec.id);
+    const hasEvidence = Boolean(linkedTask?.evidence_path || linkedTask?.evidence_file_name);
+
+    // Data Integrity #9: Never auto-verify 'accepted' recommendations, and require execution + evidence
+    if (!activeDecisionKeys.has(decisionKey) && rec.lifecycle_status === 'implemented' && hasEvidence) {
       const recovered =
         Number(rec.verified_revenue_recovered) > 0
           ? Number(rec.verified_revenue_recovered)
@@ -2096,10 +2310,9 @@ export async function rebuildWorkspaceWarRoom(
         outcome: 'verified',
         verified_revenue_recovered: recovered,
         issue_validation_status: 'verified_fixed',
-        issue_validation_detail: 'Auto-verified: updated marketplace upload resolved condition.',
+        issue_validation_detail: 'Verified: evidence attached and updated marketplace upload resolved condition.',
       });
 
-      const linkedTask = existingTaskByRecId.get(rec.id);
       const linkedIssue = existingIssueByKey.get(decisionKey);
       if (linkedTask) {
         historyUpserts.push({
@@ -2118,9 +2331,12 @@ export async function rebuildWorkspaceWarRoom(
           time_to_resolve_hours: Number(linkedTask.resolution_time_hours ?? 4),
           revenue_at_risk: Number(rec.estimated_net_margin_risk_14d ?? 0),
           recovered_revenue: recovered,
+          status: 'verified',
+          superseded_at: null,
+          superseded_reason: null,
           issue_validation_status: 'verified_fixed',
-          issue_validation_detail: 'Auto-verified: updated marketplace upload resolved condition.',
-          notes: linkedTask.notes || 'Auto-verified after subsequent marketplace upload cleared condition.',
+          issue_validation_detail: 'Verified: evidence attached and updated marketplace upload resolved condition.',
+          notes: linkedTask.notes || 'Verified after execution evidence and subsequent marketplace upload cleared condition.',
           evidence_file_name: linkedTask.evidence_file_name,
           evidence_storage_path: linkedTask.evidence_path,
           resolved_at: nowIso,
@@ -2141,40 +2357,63 @@ export async function rebuildWorkspaceWarRoom(
     if (histErr) throw histErr;
   }
 
-  const { error: riskUpdErr } = await adminClient.from('revenue_risk_analysis').upsert(
-    {
-      workspace_id: workspaceId,
-      channel: 'all',
-      analysis_date: todayDate,
-      revenue_at_risk_14d: total14dRevRisk,
-      net_margin_risk_14d: total14dMarginRisk,
-      working_capital_trapped: totalWorkingCapital,
-      storage_fee_exposure: totalStorageExposure,
-      return_cost_exposure_14d: totalReturnExposure,
-    },
-    { onConflict: 'workspace_id,channel,analysis_date' },
-  );
-  if (riskUpdErr) throw riskUpdErr;
+  // Recompute workspace-wide KPIs from live SQL state (essential for incremental SKU-scoped rebuilds)
+  const { data: kpiSummary, error: kpiRpcErr } = await adminClient.rpc('rebuild_workspace_kpis_from_db', {
+    p_workspace_id: workspaceId,
+  });
+  if (kpiRpcErr) throw kpiRpcErr;
 
-  const { error: recAnalysisErr } = await adminClient.from('revenue_recovery_analysis').upsert(
-    {
-      workspace_id: workspaceId,
-      analysis_date: todayDate,
-      recoverable_margin_14d: totalRecoverableMargin,
-    },
-    { onConflict: 'workspace_id,analysis_date' },
-  );
-  if (recAnalysisErr) throw recAnalysisErr;
-
+  const kpi = (kpiSummary ?? {}) as Record<string, unknown>;
   return {
     generatedCount,
-    total14dRevRisk,
-    total14dMarginRisk,
-    totalRecoverableMargin,
-    totalWorkingCapital,
-    totalStorageExposure,
-    totalReturnExposure,
+    total14dRevRisk: Number(kpi.revenueAtRisk14d ?? total14dRevRisk),
+    total14dMarginRisk: Number(kpi.netMarginRisk14d ?? total14dMarginRisk),
+    totalRecoverableMargin: Number(kpi.recoverableMargin14d ?? totalRecoverableMargin),
+    totalWorkingCapital: Number(kpi.workingCapitalTrapped ?? totalWorkingCapital),
+    totalStorageExposure: Number(kpi.storageFeeExposure ?? totalStorageExposure),
+    totalReturnExposure: Number(kpi.returnCostExposure14d ?? totalReturnExposure),
   };
+}
+
+export async function reconcileClearedSlotData(
+  adminClient: SupabaseClient,
+  workspaceId: string,
+  opts: { channel?: string; slotId?: string; userId?: string; remainingSlotsExist: boolean; details: string },
+) {
+  // Data Integrity #6: Never mark cleared-slot issues as 'resolved' or synthesize recovered revenue.
+  // Remove non-resolved issues (and cascading non-verified recs/tasks) while preserving genuine resolved history.
+  let delQuery = adminClient
+    .from('issues')
+    .delete()
+    .eq('workspace_id', workspaceId)
+    .in('status', ['open', 'in_progress']);
+  if (opts.channel) {
+    delQuery = delQuery.eq('channel', opts.channel);
+  }
+  const { error: delIssErr } = await delQuery;
+  if (delIssErr) throw delIssErr;
+
+  if (opts.remainingSlotsExist && opts.channel) {
+    await rebuildWorkspaceWarRoom(adminClient, workspaceId, {
+      uploadedChannel: opts.channel as MarketplaceChannel,
+      userId: opts.userId,
+    });
+  } else {
+    const { error: kpiErr } = await adminClient.rpc('rebuild_workspace_kpis_from_db', {
+      p_workspace_id: workspaceId,
+    });
+    if (kpiErr) throw kpiErr;
+  }
+
+  await adminClient.from('workspace_audit_logs').insert({
+    workspace_id: workspaceId,
+    actor_user_id: opts.userId ?? null,
+    actor_email: 'system',
+    action_type: 'slot_cleared',
+    target_email: null,
+    details: opts.details,
+    metadata: { channel: opts.channel ?? null, slotId: opts.slotId ?? null },
+  });
 }
 
 export async function executeVerifiedMarketplaceUpload(params: {

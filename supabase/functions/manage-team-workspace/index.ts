@@ -2,6 +2,7 @@ import { handleCors, jsonResponse } from '../_shared/cors.ts';
 import {
   assertValidUuid,
   AuthContext,
+  chunkArray,
   fetchAllPaged,
   requireWorkspaceAuth,
   ResponseError,
@@ -192,24 +193,8 @@ Deno.serve(async (req) => {
           if (existingMember.status === 'active') {
             throw new ResponseError(`${rawEmail} is already an active member of this workspace.`, 409);
           }
-          // Reactivate suspended/invited existing profile directly
-          const { error: reactErr } = await ctx.adminClient
-            .from('workspace_members')
-            .update({ role, status: 'active', last_active_at: new Date().toISOString() })
-            .eq('id', existingMember.id)
-            .eq('workspace_id', ctx.workspaceId);
-          if (reactErr) throw reactErr;
-
-          const { error: auditErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
-            workspace_id: ctx.workspaceId,
-            actor_user_id: ctx.userId,
-            actor_email: ctx.email,
-            action_type: 'user_invited',
-            target_email: rawEmail,
-            details: `Added existing user ${rawEmail} as ${role}`,
-          });
-          if (auditErr) throw auditErr;
-          return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
+          // Security #3: Do NOT directly reactivate suspended/non-active members on invite.
+          // Fall through to issue a pending workspace_invites record requiring explicit user acceptance.
         }
       }
 
@@ -491,6 +476,47 @@ Deno.serve(async (req) => {
       return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
     }
 
+    if (action === 'transfer_ownership') {
+      if (ctx.role !== 'Owner') {
+        throw new ResponseError('Only the active Workspace Owner can transfer workspace ownership.', 403);
+      }
+
+      let newOwnerUserId = body.newOwnerUserId ? assertValidUuid(body.newOwnerUserId, 'newOwnerUserId') : '';
+      if (!newOwnerUserId && body.memberId) {
+        const memberId = assertValidUuid(body.memberId, 'memberId');
+        const { data: memberRow, error: memErr } = await ctx.adminClient
+          .from('workspace_members')
+          .select('user_id')
+          .eq('id', memberId)
+          .eq('workspace_id', ctx.workspaceId)
+          .single();
+        if (memErr || !memberRow) {
+          throw new ResponseError('Target workspace member not found.', 404);
+        }
+        newOwnerUserId = String(memberRow.user_id);
+      }
+      if (!newOwnerUserId) {
+        throw new ResponseError('newOwnerUserId is required to transfer workspace ownership.', 400);
+      }
+
+      const { error: rpcErr } = await ctx.userClient.rpc('transfer_workspace_ownership', {
+        p_workspace_id: ctx.workspaceId,
+        p_new_owner_user_id: newOwnerUserId,
+      });
+      if (rpcErr) {
+        throw new ResponseError(rpcErr.message || 'Ownership transfer failed.', 400);
+      }
+
+      return await buildSaasStateResponse(
+        { ...ctx, role: 'Admin' },
+        { auditLimit, auditOffset },
+      );
+    }
+
+    if (action !== 'get_saas_state') {
+      throw new ResponseError(`Unsupported team workspace action "${action}".`, 400);
+    }
+
     return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
   } catch (err) {
     const status = err instanceof ResponseError ? err.status : 500;
@@ -559,15 +585,16 @@ async function buildSaasStateResponse(
     ]),
   );
 
-  const { data: profilesData, error: profListErr } = await ctx.adminClient
-    .from('users_profiles')
-    .select('id, email, full_name')
-    .in('id', memberUserIds);
-  if (profListErr) throw profListErr;
-
   const profileMap = new Map<string, { email: string; full_name: string | null }>();
-  for (const p of profilesData ?? []) {
-    profileMap.set(String(p.id), { email: String(p.email), full_name: p.full_name as string | null });
+  for (const idChunk of chunkArray(memberUserIds, 250)) {
+    const { data: profilesData, error: profListErr } = await ctx.adminClient
+      .from('users_profiles')
+      .select('id, email, full_name')
+      .in('id', idChunk);
+    if (profListErr) throw profListErr;
+    for (const p of profilesData ?? []) {
+      profileMap.set(String(p.id), { email: String(p.email), full_name: p.full_name as string | null });
+    }
   }
 
   const ownerProf = profileMap.get(String(wsRes.data.owner_user_id));

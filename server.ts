@@ -59,8 +59,54 @@ const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.resolve(__dirname, 'data');
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_REVOKED_TOKENS = 10_000;
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
-const revokedTokenIds = new Set<string>();
+const revokedTokenIds = new Map<string, number>();
+
+function revokeToken(jti: string, exp: number): void {
+  const now = Date.now();
+  for (const [id, expiry] of revokedTokenIds.entries()) {
+    if (expiry <= now) revokedTokenIds.delete(id);
+  }
+  if (revokedTokenIds.size >= MAX_REVOKED_TOKENS) {
+    const oldest = revokedTokenIds.keys().next().value;
+    if (oldest) revokedTokenIds.delete(oldest);
+  }
+  revokedTokenIds.set(jti, exp);
+}
+
+interface RateLimitBucket {
+  timestamps: number[];
+}
+
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const buckets = new Map<string, RateLimitBucket>();
+  return (req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    if (buckets.size > 5_000) {
+      for (const [k, b] of buckets.entries()) {
+        if (b.timestamps.length === 0 || b.timestamps[b.timestamps.length - 1] <= cutoff) {
+          buckets.delete(k);
+        }
+      }
+    }
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const bucket = buckets.get(key) ?? { timestamps: [] };
+    bucket.timestamps = bucket.timestamps.filter((t) => t > cutoff);
+    if (bucket.timestamps.length >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.timestamps[0] + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Rate limit exceeded. Please wait briefly before sending more requests.',
+      });
+      return;
+    }
+    bucket.timestamps.push(now);
+    buckets.set(key, bucket);
+    next();
+  };
+}
 
 function getDbPath(): string {
   if (process.env.ECOMPILOT_DB_PATH) {
@@ -188,7 +234,14 @@ function verifySessionToken(token: string, secret: string): ExpressTokenPayload 
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as ExpressTokenPayload;
     if (!payload?.jti || !payload?.email || typeof payload.exp !== 'number') return null;
     if (payload.exp <= Date.now()) return null;
-    if (revokedTokenIds.has(payload.jti)) return null;
+    const revokedExp = revokedTokenIds.get(payload.jti);
+    if (revokedExp !== undefined) {
+      if (revokedExp <= Date.now()) {
+        revokedTokenIds.delete(payload.jti);
+      } else {
+        return null;
+      }
+    }
     return payload;
   } catch {
     return null;
@@ -556,6 +609,7 @@ function buildAndPersistSnapshot(
     });
 
     let reopenedAny = false;
+    const reopenedTaskIds = new Set<string>();
     for (const dec of rawSnapshot.decisions) {
       const taskId = `TSK-${dec.id.replace(/^DEC-/, '')}`;
       const existingTask = db.taskOverrides[taskId];
@@ -565,6 +619,7 @@ function buildAndPersistSnapshot(
           status: 'Open',
           resolvedAt: undefined,
         };
+        reopenedTaskIds.add(taskId);
         reopenedAny = true;
       }
       const existingLedger = db.recommendationLedger[dec.id];
@@ -581,8 +636,22 @@ function buildAndPersistSnapshot(
           issueValidationStatus: undefined,
           issueValidationDetail: 'Reopened: condition still active in newly uploaded marketplace export.',
         };
+        reopenedTaskIds.add(taskId);
         reopenedAny = true;
       }
+    }
+    if (reopenedTaskIds.size > 0) {
+      db.learningHistory = db.learningHistory.map((lrn) =>
+        reopenedTaskIds.has(lrn.taskId) && lrn.status !== 'superseded'
+          ? {
+              ...lrn,
+              status: 'superseded',
+              supersededAt: nowIso,
+              supersededReason:
+                'Superseded: underlying issue reappeared in subsequent marketplace export.',
+            }
+          : lrn,
+      );
     }
     if (reopenedAny) {
       saveDb(db);
@@ -611,6 +680,7 @@ function buildAndPersistSnapshot(
       snapshot.decisions,
       db.records,
       nowIso,
+      db.taskOverrides,
     );
   }
 
@@ -648,9 +718,23 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-export function createApp() {
+export function createApp(options?: {
+  rateLimits?: { auth?: number; ops?: number; director?: number };
+}) {
   const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({ limit: '52mb' }));
+
+  const authRateLimiter = createRateLimiter(options?.rateLimits?.auth ?? 60, 60_000);
+  const opsRateLimiter = createRateLimiter(options?.rateLimits?.ops ?? 180, 60_000);
+  const directorRateLimiter = createRateLimiter(options?.rateLimits?.director ?? 40, 60_000);
+  app.use('/api/saas/auth', authRateLimiter);
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -790,7 +874,7 @@ export function createApp() {
       const db = loadDb();
       const payload = verifySessionToken(token, getSessionSecret(db));
       if (payload?.jti) {
-        revokedTokenIds.add(payload.jti);
+        revokeToken(payload.jti, payload.exp);
       }
     }
     res.json({ ok: true });
@@ -843,8 +927,8 @@ export function createApp() {
     if (req.path.startsWith('/auth/')) return next();
     return requireAuth(req as AuthenticatedRequest, res, next);
   });
-  app.use('/api/ops', requireAuth);
-  app.use('/api/director', requireAuth);
+  app.use('/api/ops', opsRateLimiter, requireAuth);
+  app.use('/api/director', directorRateLimiter, requireAuth);
 
   // ============================================================================
   // SAAS WORKSPACE, TEAM COLLABORATION & ONBOARDING ROUTES (AUTHENTICATED + RBAC)
@@ -957,7 +1041,14 @@ export function createApp() {
     requireActiveWorkspaceMember(['Owner', 'Admin']),
     (req: AuthenticatedRequest, res) => {
       const callerEmail = req.authUser!.email;
-      const { name, currency } = req.body as { name?: string; currency?: CurrencyCode };
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if ('ownerEmail' in body || 'ownerName' in body || 'ownerUserId' in body || 'owner_user_id' in body) {
+        res.status(403).json({
+          error: 'Workspace ownership cannot be modified directly. Use the explicit Transfer Ownership workflow.',
+        });
+        return;
+      }
+      const { name, currency } = body as { name?: string; currency?: CurrencyCode };
       const db = loadDb();
       const active = getActiveWorkspace(db);
       const changes: string[] = [];
@@ -998,6 +1089,58 @@ export function createApp() {
   );
 
   app.post(
+    '/api/saas/workspaces/transfer-ownership',
+    requireActiveWorkspaceMember(['Owner']),
+    (req: AuthenticatedRequest, res) => {
+      const callerEmail = req.authUser!.email;
+      const { newOwnerMemberId } = req.body as { newOwnerMemberId?: string };
+      if (!newOwnerMemberId || typeof newOwnerMemberId !== 'string') {
+        res.status(400).json({ error: 'newOwnerMemberId is required.' });
+        return;
+      }
+
+      const db = loadDb();
+      const active = getActiveWorkspace(db);
+      const caller = getCallerMembership(active, callerEmail);
+      if (!caller || caller.role !== 'Owner') {
+        res.status(403).json({ error: 'Only an active Workspace Owner can transfer ownership.' });
+        return;
+      }
+
+      const target = active.teamMembers.find((m) => m.id === newOwnerMemberId);
+      if (!target) {
+        res.status(404).json({ error: 'Target team member not found in this workspace.' });
+        return;
+      }
+      if (target.status !== 'active') {
+        res.status(400).json({ error: 'Ownership can only be transferred to an active team member.' });
+        return;
+      }
+      if (target.id === caller.id || target.role === 'Owner') {
+        res.status(400).json({ error: 'Target member is already a Workspace Owner.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      caller.role = 'Admin';
+      target.role = 'Owner';
+      active.ownerEmail = target.email;
+      active.ownerName = target.name;
+      active.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        actorEmail: callerEmail,
+        actionType: 'ownership_transferred',
+        targetEmail: target.email,
+        details: `Transferred workspace ownership from ${caller.email} to ${target.email}`,
+        createdAt: nowIso,
+      });
+
+      saveDb(db);
+      res.json({ saasState: buildSaaSState(db, callerEmail) });
+    },
+  );
+
+  app.post(
     '/api/saas/team/invite',
     requireActiveWorkspaceMember(['Owner', 'Admin']),
     (req: AuthenticatedRequest, res) => {
@@ -1021,8 +1164,16 @@ export function createApp() {
         return;
       }
 
-      if (active.teamMembers.some((m) => m.email.toLowerCase() === cleanEmail)) {
-        res.status(409).json({ error: `${cleanEmail} is already a member of this workspace.` });
+      const existingMember = active.teamMembers.find(
+        (m) => m.email.toLowerCase() === cleanEmail,
+      );
+      if (existingMember) {
+        res.status(409).json({
+          error:
+            existingMember.status === 'suspended'
+              ? `Cannot invite suspended member ${cleanEmail}; reactivate or remove them from Team Members instead.`
+              : `${cleanEmail} is already a member of this workspace.`,
+        });
         return;
       }
 
@@ -1313,10 +1464,84 @@ export function createApp() {
     'Marketplace Manager',
   ];
 
-  app.get('/api/ops/state', requireActiveWorkspaceMember(), (_req, res) => {
+  app.get('/api/ops/state', requireActiveWorkspaceMember(), (req, res) => {
     const db = loadDb();
     const snapshot = buildAndPersistSnapshot(db);
-    res.json({ snapshot });
+    const hasFilterOrPage =
+      req.query.page !== undefined ||
+      req.query.pageSize !== undefined ||
+      req.query.channel !== undefined ||
+      req.query.severity !== undefined ||
+      req.query.category !== undefined ||
+      req.query.search !== undefined;
+
+    if (!hasFilterOrPage) {
+      res.json({
+        snapshot: {
+          ...snapshot,
+          pagination: {
+            page: 1,
+            pageSize: snapshot.decisions.length,
+            totalDecisions: snapshot.decisions.length,
+            totalTasks: snapshot.tasks.length,
+          },
+        },
+      });
+      return;
+    }
+
+    const channelFilter = typeof req.query.channel === 'string' && req.query.channel !== 'all' ? req.query.channel : null;
+    const severityFilter = typeof req.query.severity === 'string' && req.query.severity !== 'all' ? req.query.severity : null;
+    const categoryFilter = typeof req.query.category === 'string' && req.query.category !== 'all' ? req.query.category : null;
+    const searchFilter = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
+    const filteredDecisions = snapshot.decisions.filter((d) => {
+      if (channelFilter && d.channel !== channelFilter) return false;
+      if (severityFilter && d.severity !== severityFilter) return false;
+      if (categoryFilter && d.category !== categoryFilter) return false;
+      if (
+        searchFilter &&
+        !d.sku.toLowerCase().includes(searchFilter) &&
+        !d.productTitle.toLowerCase().includes(searchFilter) &&
+        !d.issue.toLowerCase().includes(searchFilter)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const filteredTasks = snapshot.tasks.filter((t) => {
+      if (channelFilter && t.platform !== channelFilter) return false;
+      if (severityFilter && t.priority !== severityFilter) return false;
+      if (categoryFilter && t.category !== categoryFilter) return false;
+      if (
+        searchFilter &&
+        !t.sku.toLowerCase().includes(searchFilter) &&
+        !t.productTitle.toLowerCase().includes(searchFilter) &&
+        !t.issue.toLowerCase().includes(searchFilter)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const safePage = Math.max(1, Math.floor(Number(req.query.page ?? 1) || 1));
+    const safePageSize = Math.min(200, Math.max(1, Math.floor(Number(req.query.pageSize ?? 50) || 50)));
+    const offset = (safePage - 1) * safePageSize;
+
+    res.json({
+      snapshot: {
+        ...snapshot,
+        decisions: filteredDecisions.slice(offset, offset + safePageSize),
+        tasks: filteredTasks.slice(offset, offset + safePageSize),
+        pagination: {
+          page: safePage,
+          pageSize: safePageSize,
+          totalDecisions: filteredDecisions.length,
+          totalTasks: filteredTasks.length,
+        },
+      },
+    });
   });
 
   // Merchant Feedback Loop: Accept, Reject (with reason), Mark Implemented, or Restore a recommendation
@@ -1515,9 +1740,18 @@ export function createApp() {
     const nextStatus = patch.status ?? prevOverride.status ?? targetTask.status;
     const nowIso = new Date().toISOString();
 
+    const sanitizedPatch: Partial<TaskOverride> = {};
+    if (patch.assignedTo !== undefined) sanitizedPatch.assignedTo = patch.assignedTo;
+    if (patch.dueDate !== undefined) sanitizedPatch.dueDate = patch.dueDate;
+    if (patch.notes !== undefined) sanitizedPatch.notes = patch.notes;
+    if (patch.completedStepNumbers !== undefined) sanitizedPatch.completedStepNumbers = patch.completedStepNumbers;
+    if (patch.evidenceFileName !== undefined) sanitizedPatch.evidenceFileName = patch.evidenceFileName;
+    if (patch.evidenceSummary !== undefined) sanitizedPatch.evidenceSummary = patch.evidenceSummary;
+    if (patch.recoveredRevenueActual !== undefined) sanitizedPatch.recoveredRevenueActual = patch.recoveredRevenueActual;
+
     const nextOverride: TaskOverride = {
       ...prevOverride,
-      ...patch,
+      ...sanitizedPatch,
       status: nextStatus,
       resolvedAt: nextStatus === 'Resolved' ? nowIso : prevOverride.resolvedAt,
     };
@@ -1826,33 +2060,53 @@ export function createApp() {
   });
 
   // Clear a single upload slot or all slots for a marketplace (cleanly preserving sibling slot fields)
-  app.post('/api/ops/data-centers/clear-slot', requireActiveWorkspaceMember(WRITE_OPS_ROLES), (req, res) => {
+  app.post('/api/ops/data-centers/clear-slot', requireActiveWorkspaceMember(WRITE_OPS_ROLES), (req: AuthenticatedRequest, res) => {
     const { slotId, channel } = req.body as {
       slotId?: MarketplaceFeedSlotId;
       channel?: ChannelId;
     };
+    if (!slotId && !channel) {
+      res.status(400).json({ error: 'Either slotId or channel is required.' });
+      return;
+    }
+
     const db = loadDb();
+    const active = getActiveWorkspace(db);
+    const actorEmail = req.authUser!.email;
 
     if (slotId) {
       const def = getSlotDefinition(slotId);
-      if (def) {
-        db.feedSlots[slotId] = {
-          slotId,
-          channel: def.channel,
-          status: 'missing',
-          lastUploadedAt: null,
-          recordsImported: 0,
-        };
-        const remainingUploadedSlots = MARKETPLACE_FEED_SLOTS
-          .filter((s) => s.channel === def.channel && s.slotId !== slotId && db.feedSlots[s.slotId]?.status === 'uploaded')
-          .map((s) => s.slotId);
-        db.records = clearSlotFieldsFromRecords(db.records, {
-          channel: def.channel,
-          slotId,
-          remainingUploadedSlots,
-        });
+      if (!def) {
+        res.status(400).json({ error: `Unknown Data Center upload slot: ${slotId}` });
+        return;
       }
+      db.feedSlots[slotId] = {
+        slotId,
+        channel: def.channel,
+        status: 'missing',
+        lastUploadedAt: null,
+        recordsImported: 0,
+      };
+      const remainingUploadedSlots = MARKETPLACE_FEED_SLOTS
+        .filter((s) => s.channel === def.channel && s.slotId !== slotId && db.feedSlots[s.slotId]?.status === 'uploaded')
+        .map((s) => s.slotId);
+      db.records = clearSlotFieldsFromRecords(db.records, {
+        channel: def.channel,
+        slotId,
+        remainingUploadedSlots,
+      });
+      active.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        actorEmail,
+        actionType: 'slot_cleared',
+        details: `Cleared ${def.title} feed slot for ${MARKETPLACE_COMMAND_CENTERS[def.channel].name} without altering verified revenue`,
+        createdAt: new Date().toISOString(),
+      });
     } else if (channel) {
+      if (!MARKETPLACE_COMMAND_CENTERS[channel]) {
+        res.status(400).json({ error: `Unknown marketplace channel: ${channel}` });
+        return;
+      }
       for (const def of MARKETPLACE_FEED_SLOTS) {
         if (def.channel === channel) {
           db.feedSlots[def.slotId] = {
@@ -1865,11 +2119,18 @@ export function createApp() {
         }
       }
       db.records = clearSlotFieldsFromRecords(db.records, { channel });
+      active.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        actorEmail,
+        actionType: 'slot_cleared',
+        details: `Cleared all marketplace feed slots for ${MARKETPLACE_COMMAND_CENTERS[channel].name}`,
+        createdAt: new Date().toISOString(),
+      });
     }
 
     saveDb(db);
     const snapshot = buildAndPersistSnapshot(db);
-    res.json({ snapshot });
+    res.json({ snapshot, saasState: buildSaaSState(db, actorEmail) });
   });
 
   // Update currency preference
@@ -1915,12 +2176,70 @@ export function createApp() {
     res.json({ snapshot, saasState: buildSaaSState(db, req.authUser?.email) });
   });
 
+  function buildDeterministicDirectorAnswer(
+    snapshot: WarRoomSnapshot,
+    question: string,
+    degradedReason: string,
+  ): OperationsDirectorAnswer {
+    const cur = snapshot.currency;
+    const topDecisions = snapshot.decisions.slice(0, 4);
+    const blockedCount = snapshot.dataCenters.reduce(
+      (sum, dc) => sum + dc.blockedAnalysesCount,
+      0,
+    );
+
+    const headlineDecision =
+      topDecisions.length > 0
+        ? `Prioritize ${topDecisions[0].sku} (${MARKETPLACE_COMMAND_CENTERS[topDecisions[0].channel].name}) — ${formatMoney(topDecisions[0].estimatedRecoverableMargin, cur)} 14d recoverable margin`
+        : `${snapshot.merchantName}: No active commercial threats detected in current exports`;
+
+    const directAnswerParts = [
+      `Deterministic analysis from live workspace telemetry (${cur}): 14-day revenue at risk is ${formatMoney(snapshot.revenueAtRisk, cur)}, 14-day net margin risk is ${formatMoney(snapshot.netMarginRisk14d, cur)}, and recoverable margin is ${formatMoney(snapshot.revenueRecoverable, cur)} across ${snapshot.criticalIssuesCount} critical and ${snapshot.highIssuesCount} high-severity issues.`,
+    ];
+    if (blockedCount > 0) {
+      directAnswerParts.push(
+        `Note: ${blockedCount} marketplace diagnostic analyses are currently blocked pending required feed slot uploads.`,
+      );
+    }
+
+    return {
+      question,
+      headlineDecision,
+      directAnswer: directAnswerParts.join(' '),
+      actionPlan: topDecisions.map((d, idx) => ({
+        step: idx + 1,
+        marketplace: MARKETPLACE_COMMAND_CENTERS[d.channel].name,
+        action: `${d.sku}: ${d.whatMustBeDone}`,
+        owner: d.whoShouldDoIt,
+        expectedRecovery: formatMoney(d.estimatedRecoverableMargin, cur),
+      })),
+      generatedAt: new Date().toISOString(),
+      sourceMode: 'deterministic',
+      degradedMode: true,
+      degradedReason,
+    };
+  }
+
   // Operations Director Q&A endpoint
   app.post('/api/director/ask', requireActiveWorkspaceMember(), async (req, res) => {
+    const { question } = (req.body ?? {}) as { question?: string };
+    if (!question || !question.trim()) {
+      res.status(400).json({ error: 'Question is required.' });
+      return;
+    }
+
+    const db = loadDb();
+    const snapshot = buildAndPersistSnapshot(db);
+    const cur = snapshot.currency;
     const ai = getGeminiClient();
+
     if (!ai) {
-      res.status(503).json({
-        error: 'API key is not configured in Settings > Secrets.',
+      res.json({
+        answer: buildDeterministicDirectorAnswer(
+          snapshot,
+          question.trim(),
+          'AI synthesis unavailable (GEMINI_API_KEY not configured). Showing deterministic live snapshot brief.',
+        ),
       });
       return;
     }
@@ -1928,16 +2247,6 @@ export function createApp() {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
-      const { question } = req.body as { question: string };
-      if (!question || !question.trim()) {
-        res.status(400).json({ error: 'Question is required.' });
-        return;
-      }
-
-      const db = loadDb();
-      const snapshot = buildAndPersistSnapshot(db);
-      const cur = snapshot.currency;
-
       const prompt = `You are employed as the Head of Ecommerce, Operations Director, Inventory Planner, Marketplace Specialist, and Commercial Manager for ${snapshot.merchantName}.
 
 Live War Room State (Commercial Safety & Trust Engine — Reporting Currency: ${cur}):
@@ -2037,19 +2346,23 @@ Respond with commercially safe operational decisions, exact calculations, assign
 
       res.json({
         answer: {
-          question,
+          question: question.trim(),
           ...parsed,
           generatedAt: new Date().toISOString(),
+          sourceMode: 'ai',
+          degradedMode: false,
         } satisfies OperationsDirectorAnswer,
       });
     } catch (err) {
       const isTimeout = err instanceof Error && err.name === 'AbortError';
-      res.status(isTimeout ? 504 : 502).json({
-        error: isTimeout
-          ? 'Operations Director request timed out after 12 seconds.'
-          : err instanceof Error
-            ? err.message
-            : 'Operations Director request failed.',
+      res.json({
+        answer: buildDeterministicDirectorAnswer(
+          snapshot,
+          question.trim(),
+          isTimeout
+            ? 'AI synthesis timed out after 12 seconds. Showing deterministic live snapshot brief.'
+            : 'AI synthesis temporarily unavailable. Showing deterministic live snapshot brief.',
+        ),
       });
     } finally {
       clearTimeout(timeoutId);

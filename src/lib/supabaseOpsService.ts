@@ -38,9 +38,20 @@ async function invokeEdgeFunction<T>(name: string, body: Record<string, unknown>
   return data as T;
 }
 
-export async function fetchSupabaseWarRoomSnapshot(workspaceId: string): Promise<WarRoomSnapshot> {
+export async function fetchSupabaseWarRoomSnapshot(
+  workspaceId: string,
+  opts?: {
+    page?: number;
+    pageSize?: number;
+    channel?: ChannelId | 'all';
+    severity?: string;
+    category?: string;
+    search?: string;
+  },
+): Promise<WarRoomSnapshot> {
   const res = await invokeEdgeFunction<{ ok: boolean; snapshot: WarRoomSnapshot }>('generate-war-room', {
     workspaceId,
+    ...(opts ?? {}),
   });
   return res.snapshot;
 }
@@ -148,7 +159,7 @@ export async function updateTaskInSupabase(params: {
 
   const { data: taskRow, error: taskFetchErr } = await sb
     .from('tasks')
-    .select('*, issues!inner(title, root_cause), recommendations!inner(recommended_action, estimated_revenue_at_risk_14d, estimated_recoverable_margin_14d, verified_revenue_recovered)')
+    .select('*, issues!inner(title, root_cause), recommendations!inner(decision_key, recommended_action, estimated_revenue_at_risk_14d, estimated_recoverable_margin_14d, verified_revenue_recovered)')
     .eq('workspace_id', workspaceId)
     .eq('task_code', taskCode)
     .single();
@@ -226,19 +237,31 @@ export async function updateTaskInSupabase(params: {
   };
 
   if (nextStatus === 'Cancelled' && taskRow.status !== 'Cancelled') {
-    const { error: issErr } = await sb
-      .from('issues')
-      .update({ status: 'dismissed' })
-      .eq('id', taskRow.issue_id)
-      .eq('workspace_id', workspaceId);
-    if (issErr) throw issErr;
+    const recMeta = Array.isArray(taskRow.recommendations) ? taskRow.recommendations[0] : taskRow.recommendations;
+    if (recMeta?.decision_key) {
+      const { error: rpcErr } = await sb.rpc('submit_recommendation_feedback_atomic', {
+        p_workspace_id: workspaceId,
+        p_decision_key: String(recMeta.decision_key),
+        p_outcome: 'reject',
+        p_rejection_reason: 'not_priority',
+        p_rejection_note: patch.notes ?? 'Task cancelled',
+      });
+      if (rpcErr) throw rpcErr;
+    } else {
+      const { error: issErr } = await sb
+        .from('issues')
+        .update({ status: 'dismissed' })
+        .eq('id', taskRow.issue_id)
+        .eq('workspace_id', workspaceId);
+      if (issErr) throw issErr;
 
-    const { error: recErr } = await sb
-      .from('recommendations')
-      .update({ lifecycle_status: 'rejected', rejected_at: nowIso })
-      .eq('id', taskRow.recommendation_id)
-      .eq('workspace_id', workspaceId);
-    if (recErr) throw recErr;
+      const { error: recErr } = await sb
+        .from('recommendations')
+        .update({ lifecycle_status: 'rejected', rejected_at: nowIso })
+        .eq('id', taskRow.recommendation_id)
+        .eq('workspace_id', workspaceId);
+      if (recErr) throw recErr;
+    }
   }
 
   const { error: updErr } = await sb
@@ -460,6 +483,13 @@ export function updateProfileNotificationsInSupabase(
   patch: { fullName?: string; notificationPreferences?: NotificationPreferences },
 ): Promise<EdgeSaasPayload> {
   return invokeTeamAction(workspaceId, 'update_profile_notifications', patch);
+}
+
+export function transferWorkspaceOwnershipInSupabase(
+  workspaceId: string,
+  newOwnerMemberId: string,
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'transfer_ownership', { newOwnerMemberId });
 }
 
 export async function fetchMyPendingInvitesInSupabase(): Promise<PendingUserInvite[]> {

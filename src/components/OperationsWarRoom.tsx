@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -9,11 +9,14 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
+import { List, RowComponentProps, useDynamicRowHeight } from 'react-window';
 import { MARKETPLACE_COMMAND_CENTERS } from '../engine/connectors.ts';
 import {
   ChannelId,
+  CurrencyCode,
   ExecutionDecision,
   ExecutionTask,
+  RecommendationLifecycleRecord,
   RejectionReason,
   WarRoomSnapshot,
 } from '../engine/types.ts';
@@ -37,6 +40,387 @@ interface OperationsWarRoomProps {
 }
 
 const REJECTION_OPTIONS = Object.entries(REJECTION_REASON_LABELS) as [RejectionReason, string][];
+const VIRTUALIZE_THRESHOLD = 40;
+
+interface DecisionCardProps {
+  dec: ExecutionDecision;
+  linkedTask?: ExecutionTask;
+  currency: CurrencyCode;
+  todayDate: string;
+  canWriteOperations: boolean;
+  rejectingId: string | null;
+  rejectionReason: RejectionReason;
+  rejectionNote: string;
+  submittingId: string | null;
+  onSetRejectingId: (id: string | null) => void;
+  onSetRejectionReason: (reason: RejectionReason) => void;
+  onSetRejectionNote: (note: string) => void;
+  onSubmitFeedback: (
+    decisionId: string,
+    payload: {
+      outcome: 'accepted' | 'rejected' | 'implemented' | 'restore';
+      rejectionReason?: RejectionReason;
+      rejectionNote?: string;
+    },
+  ) => Promise<void>;
+  onNavigate: (view: 'warroom' | 'channels' | 'tasks' | 'resolution' | 'ceo' | 'upload' | 'email' | 'pdf') => void;
+  onOpenResolution: (task: ExecutionTask) => void;
+}
+
+const DecisionCard: React.FC<DecisionCardProps> = ({
+  dec,
+  linkedTask,
+  currency,
+  todayDate,
+  canWriteOperations,
+  rejectingId,
+  rejectionReason,
+  rejectionNote,
+  submittingId,
+  onSetRejectingId,
+  onSetRejectionReason,
+  onSetRejectionNote,
+  onSubmitFeedback,
+  onNavigate,
+  onOpenResolution,
+}) => (
+  <article className="rounded-xl border border-slate-200 bg-white p-6">
+    <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+      <div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span
+            className={`font-bold uppercase tracking-wide ${
+              dec.severity === 'critical'
+                ? 'text-red-700'
+                : dec.severity === 'high'
+                  ? 'text-amber-700'
+                  : 'text-slate-700'
+            }`}
+          >
+            {dec.severity}
+          </span>
+          <span className="text-slate-300" aria-hidden="true">·</span>
+          <span className="font-semibold text-slate-800">
+            #{dec.priorityRank} Priority
+          </span>
+          <span className="text-slate-300" aria-hidden="true">·</span>
+          <span className="font-medium text-slate-700">
+            {MARKETPLACE_COMMAND_CENTERS[dec.channel].name}
+          </span>
+          <span className="text-slate-300" aria-hidden="true">·</span>
+          <span className="tabular-nums text-slate-500">{dec.sku}</span>
+          {dec.unitEconomics?.hasValidCost === false && (
+            <>
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                Missing Cost Data
+              </span>
+            </>
+          )}
+        </div>
+
+        <h3 className="mt-1.5 text-lg font-bold text-slate-900">
+          {dec.issue} — {dec.productTitle}
+        </h3>
+      </div>
+
+      {/* Revenue Recovery Engine Strip */}
+      <div className="flex flex-wrap items-center gap-6 shrink-0">
+        <div className="text-right">
+          <div className="text-[11px] text-slate-500">14d Revenue At Risk</div>
+          <div className="text-base font-bold tabular-nums text-slate-900">
+            {formatMoney(dec.estimatedRevenueAtRisk, currency)}
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-[11px] text-slate-500">14d Margin Risk</div>
+          <div className="text-base font-bold tabular-nums text-red-700">
+            {formatMoney(dec.estimatedNetMarginRisk14d, currency)}
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-[11px] text-slate-500">Recoverable Margin</div>
+          <div className="text-lg font-bold tabular-nums text-blue-800">
+            {formatMoney(dec.estimatedRecoverableMargin, currency)}
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-[11px] text-slate-500">Confidence</div>
+          <div className="text-lg font-bold tabular-nums text-slate-900">
+            {dec.confidenceScore}%
+          </div>
+        </div>
+      </div>
+    </div>
+
+    {/* Root Cause Engine Metrics */}
+    <div className="grid grid-cols-2 gap-4 border-b border-slate-100 py-3.5 sm:grid-cols-5">
+      {dec.rootCauseMetrics.map((m) => (
+        <div key={m.label}>
+          <div className="text-[11px] text-slate-500">{m.label}</div>
+          <div
+            className={`mt-0.5 text-sm font-bold tabular-nums ${
+              m.tone === 'critical'
+                ? 'text-red-700'
+                : m.tone === 'warning'
+                  ? 'text-amber-700'
+                  : 'text-slate-900'
+            }`}
+          >
+            {m.value}
+          </div>
+        </div>
+      ))}
+      <div>
+        <div className="text-[11px] text-slate-500">Smart Owner</div>
+        <div className="mt-0.5 text-sm font-semibold text-slate-900">
+          {dec.whoShouldDoIt}
+        </div>
+      </div>
+      <div>
+        <div className="text-[11px] text-slate-500">Due Date</div>
+        <div className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900">
+          {dec.whenItShouldBeDone < todayDate
+            ? `Overdue (${dec.whenItShouldBeDone})`
+            : dec.whenItShouldBeDone === todayDate
+              ? 'Due Today'
+              : dec.whenItShouldBeDone}
+        </div>
+      </div>
+    </div>
+
+    {/* Why It Happened -> What Must Be Done -> Expected Result */}
+    <div className="grid grid-cols-1 gap-4 pt-4 md:grid-cols-3">
+      <div>
+        <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+          Root Cause
+        </div>
+        <p className="mt-1 text-sm text-slate-700">{dec.whyItHappened}</p>
+        {dec.learningNote && (
+          <p className="mt-1.5 text-xs text-blue-800">{dec.learningNote}</p>
+        )}
+      </div>
+
+      <div>
+        <div className="text-[11px] font-bold uppercase tracking-wide text-blue-800">
+          Execution Decision &amp; Playbook
+        </div>
+        <p className="mt-1 text-sm font-semibold text-slate-900">
+          {dec.whatMustBeDone}
+        </p>
+        <div className="mt-1.5 text-xs text-slate-500">
+          {dec.playbook.steps.length}-step playbook ({dec.playbook.estimatedTimeLabel})
+        </div>
+      </div>
+
+      <div>
+        <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-800">
+          Expected Outcome
+        </div>
+        <p className="mt-1 text-sm text-emerald-900">{dec.expectedResult}</p>
+      </div>
+    </div>
+
+    {/* Trust Engine Audit Trail */}
+    <div className="mt-4 grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs md:grid-cols-2">
+      <div className="space-y-1">
+        <div>
+          <span className="font-bold text-slate-800">Data Used: </span>
+          <span className="text-slate-600">{dec.trustAudit.dataUsed}</span>
+        </div>
+        <div>
+          <span className="font-bold text-slate-800">Rule Triggered: </span>
+          <span className="text-slate-700">{dec.trustAudit.ruleTriggered}</span>
+        </div>
+        <div>
+          <span className="font-bold text-slate-800">Calculation: </span>
+          <span className="text-slate-700">{dec.trustAudit.calculation}</span>
+        </div>
+      </div>
+      <div className="space-y-1">
+        <div>
+          <span className="font-bold text-red-800">If You Do Nothing: </span>
+          <span className="text-slate-700">{dec.trustAudit.ifDoNothing}</span>
+        </div>
+        <div>
+          <span className="font-bold text-emerald-800">If You Act: </span>
+          <span className="text-slate-700">{dec.trustAudit.ifAct}</span>
+        </div>
+        <div>
+          <span className="font-bold text-slate-800">Confidence Basis: </span>
+          <span className="text-slate-600">{dec.trustAudit.confidence}</span>
+        </div>
+      </div>
+    </div>
+
+    {/* Action Footer & Merchant Validation Loop */}
+    <div className="mt-5 space-y-3 border-t border-slate-100 pt-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+          <span className="font-medium text-slate-700">
+            Task: {linkedTask?.taskId} · Status: {linkedTask?.status ?? 'Open'}
+          </span>
+          <span className="text-slate-300" aria-hidden="true">·</span>
+          <span
+            className={`font-semibold capitalize ${
+              dec.lifecycleStatus === 'verified'
+                ? 'text-emerald-700'
+                : dec.lifecycleStatus === 'implemented'
+                  ? 'text-amber-700'
+                  : dec.lifecycleStatus === 'accepted'
+                    ? 'text-blue-800'
+                    : 'text-slate-600'
+            }`}
+          >
+            Recommendation: {dec.lifecycleStatus ?? 'presented'}
+          </span>
+          {dec.calibrationAdjustmentPct !== undefined && dec.calibrationAdjustmentPct !== 0 && (
+            <>
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <span className="font-medium text-blue-800">
+                Learned weight {dec.calibrationAdjustmentPct > 0 ? `+${dec.calibrationAdjustmentPct}%` : `${dec.calibrationAdjustmentPct}%`}
+              </span>
+            </>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {dec.lifecycleStatus !== 'accepted' && dec.lifecycleStatus !== 'implemented' && dec.lifecycleStatus !== 'verified' && (
+            <button
+              type="button"
+              disabled={!canWriteOperations || submittingId === dec.id}
+              onClick={() => onSubmitFeedback(dec.id, { outcome: 'accepted' })}
+              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-60 whitespace-nowrap"
+            >
+              <ThumbsUp className="h-3.5 w-3.5" />
+              Accept
+            </button>
+          )}
+          {dec.lifecycleStatus !== 'implemented' && dec.lifecycleStatus !== 'verified' && (
+            <button
+              type="button"
+              disabled={!canWriteOperations || submittingId === dec.id}
+              onClick={() => onSubmitFeedback(dec.id, { outcome: 'implemented' })}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Check className="h-3.5 w-3.5" />
+              Mark Implemented
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={!canWriteOperations || submittingId === dec.id}
+            onClick={() =>
+              onSetRejectingId(rejectingId === dec.id ? null : dec.id)
+            }
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:border-red-200 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+          >
+            <ThumbsDown className="h-3.5 w-3.5" />
+            Reject
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('tasks')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+          >
+            <ClipboardList className="h-3.5 w-3.5" />
+            Manage Task
+          </button>
+          {linkedTask && (
+            <button
+              type="button"
+              onClick={() => onOpenResolution(linkedTask)}
+              className="rounded-lg bg-blue-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
+            >
+              Execute Playbook &amp; Resolve
+            </button>
+          )}
+        </div>
+      </div>
+
+      {rejectingId === dec.id && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-red-50/70 p-3 text-xs">
+          <span className="font-semibold text-red-900">Rejection Reason:</span>
+          <select
+            aria-label="Rejection Reason"
+            value={rejectionReason}
+            onChange={(e) => onSetRejectionReason(e.target.value as RejectionReason)}
+            className="rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
+          >
+            {REJECTION_OPTIONS.map(([val, label]) => (
+              <option key={val} value={val}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            value={rejectionNote}
+            onChange={(e) => onSetRejectionNote(e.target.value)}
+            placeholder="Optional note to train prioritization..."
+            className="min-w-[200px] flex-1 rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={submittingId === dec.id}
+            onClick={() =>
+              onSubmitFeedback(dec.id, {
+                outcome: 'rejected',
+                rejectionReason,
+                rejectionNote,
+              })
+            }
+            className="rounded-md bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+          >
+            Confirm Reject
+          </button>
+          <button
+            type="button"
+            onClick={() => onSetRejectingId(null)}
+            className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+    </div>
+  </article>
+);
+
+interface VirtualDecisionRowData {
+  decisions: ExecutionDecision[];
+  tasksByDecisionId: Map<string, ExecutionTask>;
+  currency: CurrencyCode;
+  todayDate: string;
+  canWriteOperations: boolean;
+  rejectingId: string | null;
+  rejectionReason: RejectionReason;
+  rejectionNote: string;
+  submittingId: string | null;
+  onSetRejectingId: (id: string | null) => void;
+  onSetRejectionReason: (reason: RejectionReason) => void;
+  onSetRejectionNote: (note: string) => void;
+  onSubmitFeedback: DecisionCardProps['onSubmitFeedback'];
+  onNavigate: DecisionCardProps['onNavigate'];
+  onOpenResolution: DecisionCardProps['onOpenResolution'];
+}
+
+const VirtualDecisionRow = ({
+  ariaAttributes,
+  index,
+  style,
+  decisions,
+  tasksByDecisionId,
+  ...rest
+}: RowComponentProps<VirtualDecisionRowData>) => {
+  const dec = decisions[index];
+  if (!dec) return null;
+  return (
+    <div {...ariaAttributes} style={style} className="pb-4">
+      <DecisionCard dec={dec} linkedTask={tasksByDecisionId.get(dec.id)} {...rest} />
+    </div>
+  );
+};
 
 export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
   snapshot,
@@ -77,8 +461,31 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [showRejected, setShowRejected] = useState(false);
 
-  const findTaskForDecision = (dec: ExecutionDecision): ExecutionTask | undefined =>
-    tasks.find((t) => t.decisionId === dec.id);
+  const tasksByDecisionId = useMemo(() => {
+    const map = new Map<string, ExecutionTask>();
+    for (const t of tasks) {
+      map.set(t.decisionId, t);
+    }
+    return map;
+  }, [tasks]);
+
+  const ledgerByDecisionId = useMemo(() => {
+    const map = new Map<string, RecommendationLifecycleRecord>();
+    for (const l of recommendationLedger) {
+      map.set(l.decisionId, l);
+    }
+    return map;
+  }, [recommendationLedger]);
+
+  const dataCenterByChannel = useMemo(() => {
+    const map = new Map(snapshot.dataCenters.map((dc) => [dc.channel, dc]));
+    return map;
+  }, [snapshot.dataCenters]);
+
+  const dynamicRowHeight = useDynamicRowHeight({
+    defaultRowHeight: 420,
+    key: decisions.length,
+  });
 
   const topTask = mostImportantAction?.taskId
     ? tasks.find((t) => t.taskId === mostImportantAction.taskId)
@@ -108,6 +515,37 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
       setSubmittingId(null);
     }
   };
+
+  const virtualRowProps = useMemo<VirtualDecisionRowData>(
+    () => ({
+      decisions,
+      tasksByDecisionId,
+      currency,
+      todayDate: snapshot.todayDate,
+      canWriteOperations,
+      rejectingId,
+      rejectionReason,
+      rejectionNote,
+      submittingId,
+      onSetRejectingId: setRejectingId,
+      onSetRejectionReason: setRejectionReason,
+      onSetRejectionNote: setRejectionNote,
+      onSubmitFeedback: submitFeedback,
+      onNavigate,
+      onOpenResolution,
+    }),
+    [
+      decisions,
+      tasksByDecisionId,
+      currency,
+      snapshot.todayDate,
+      canWriteOperations,
+      rejectingId,
+      rejectionReason,
+      rejectionNote,
+      submittingId,
+    ],
+  );
 
   return (
     <div className="space-y-8">
@@ -342,7 +780,7 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {marketplaceStats.map((ms) => {
-            const dc = snapshot.dataCenters.find((d) => d.channel === ms.channel);
+            const dc = dataCenterByChannel.get(ms.channel);
             const readiness = dc?.readinessScore ?? 100;
             const blockedCount = dc?.blockedAnalysesCount ?? 0;
             return (
@@ -470,309 +908,38 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
               )}
             </div>
           );
-        })() : (
+        })() : decisions.length > VIRTUALIZE_THRESHOLD ? (
+          <List
+            rowComponent={VirtualDecisionRow}
+            rowCount={decisions.length}
+            rowHeight={dynamicRowHeight}
+            rowProps={virtualRowProps}
+            defaultHeight={760}
+            overscanCount={4}
+            style={{ height: 760 }}
+          />
+        ) : (
           <div className="space-y-4">
-            {decisions.map((dec) => {
-              const linkedTask = findTaskForDecision(dec);
-              return (
-                <article
-                  key={dec.id}
-                  className="rounded-xl border border-slate-200 bg-white p-6"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span
-                          className={`font-bold uppercase tracking-wide ${
-                            dec.severity === 'critical'
-                              ? 'text-red-700'
-                              : dec.severity === 'high'
-                                ? 'text-amber-700'
-                                : 'text-slate-700'
-                          }`}
-                        >
-                          {dec.severity}
-                        </span>
-                        <span className="text-slate-300" aria-hidden="true">·</span>
-                        <span className="font-semibold text-slate-800">
-                          #{dec.priorityRank} Priority
-                        </span>
-                        <span className="text-slate-300" aria-hidden="true">·</span>
-                        <span className="font-medium text-slate-700">
-                          {MARKETPLACE_COMMAND_CENTERS[dec.channel].name}
-                        </span>
-                        <span className="text-slate-300" aria-hidden="true">·</span>
-                        <span className="tabular-nums text-slate-500">{dec.sku}</span>
-                      </div>
-
-                      <h3 className="mt-1.5 text-lg font-bold text-slate-900">
-                        {dec.issue} — {dec.productTitle}
-                      </h3>
-                    </div>
-
-                    {/* Revenue Recovery Engine Strip */}
-                    <div className="flex flex-wrap items-center gap-6 shrink-0">
-                      <div className="text-right">
-                        <div className="text-[11px] text-slate-500">14d Revenue At Risk</div>
-                        <div className="text-base font-bold tabular-nums text-slate-900">
-                          {formatMoney(dec.estimatedRevenueAtRisk, currency)}
-                        </div>
-                      </div>
-                      <div className="text-right">
-                        <div className="text-[11px] text-slate-500">14d Margin Risk</div>
-                        <div className="text-base font-bold tabular-nums text-red-700">
-                          {formatMoney(dec.estimatedNetMarginRisk14d, currency)}
-                        </div>
-                      </div>
-                      <div className="text-right">
-                        <div className="text-[11px] text-slate-500">Recoverable Margin</div>
-                        <div className="text-lg font-bold tabular-nums text-blue-800">
-                          {formatMoney(dec.estimatedRecoverableMargin, currency)}
-                        </div>
-                      </div>
-                      <div className="text-right">
-                        <div className="text-[11px] text-slate-500">Confidence</div>
-                        <div className="text-lg font-bold tabular-nums text-slate-900">
-                          {dec.confidenceScore}%
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Root Cause Engine Metrics */}
-                  <div className="grid grid-cols-2 gap-4 border-b border-slate-100 py-3.5 sm:grid-cols-5">
-                    {dec.rootCauseMetrics.map((m) => (
-                      <div key={m.label}>
-                        <div className="text-[11px] text-slate-500">{m.label}</div>
-                        <div
-                          className={`mt-0.5 text-sm font-bold tabular-nums ${
-                            m.tone === 'critical'
-                              ? 'text-red-700'
-                              : m.tone === 'warning'
-                                ? 'text-amber-700'
-                                : 'text-slate-900'
-                          }`}
-                        >
-                          {m.value}
-                        </div>
-                      </div>
-                    ))}
-                    <div>
-                      <div className="text-[11px] text-slate-500">Smart Owner</div>
-                      <div className="mt-0.5 text-sm font-semibold text-slate-900">
-                        {dec.whoShouldDoIt}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-slate-500">Due Date</div>
-                      <div className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900">
-                        {dec.whenItShouldBeDone < snapshot.todayDate
-                          ? `Overdue (${dec.whenItShouldBeDone})`
-                          : dec.whenItShouldBeDone === snapshot.todayDate
-                            ? 'Due Today'
-                            : dec.whenItShouldBeDone}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Why It Happened -> What Must Be Done -> Expected Result */}
-                  <div className="grid grid-cols-1 gap-4 pt-4 md:grid-cols-3">
-                    <div>
-                      <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                        Root Cause
-                      </div>
-                      <p className="mt-1 text-sm text-slate-700">{dec.whyItHappened}</p>
-                      {dec.learningNote && (
-                        <p className="mt-1.5 text-xs text-blue-800">{dec.learningNote}</p>
-                      )}
-                    </div>
-
-                    <div>
-                      <div className="text-[11px] font-bold uppercase tracking-wide text-blue-800">
-                        Execution Decision &amp; Playbook
-                      </div>
-                      <p className="mt-1 text-sm font-semibold text-slate-900">
-                        {dec.whatMustBeDone}
-                      </p>
-                      <div className="mt-1.5 text-xs text-slate-500">
-                        {dec.playbook.steps.length}-step playbook ({dec.playbook.estimatedTimeLabel})
-                      </div>
-                    </div>
-
-                    <div>
-                      <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-800">
-                        Expected Outcome
-                      </div>
-                      <p className="mt-1 text-sm text-emerald-900">{dec.expectedResult}</p>
-                    </div>
-                  </div>
-
-                  {/* Trust Engine Audit Trail */}
-                  <div className="mt-4 grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs md:grid-cols-2">
-                    <div className="space-y-1">
-                      <div>
-                        <span className="font-bold text-slate-800">Data Used: </span>
-                        <span className="text-slate-600">{dec.trustAudit.dataUsed}</span>
-                      </div>
-                      <div>
-                        <span className="font-bold text-slate-800">Rule Triggered: </span>
-                        <span className="text-slate-700">{dec.trustAudit.ruleTriggered}</span>
-                      </div>
-                      <div>
-                        <span className="font-bold text-slate-800">Calculation: </span>
-                        <span className="text-slate-700">{dec.trustAudit.calculation}</span>
-                      </div>
-                    </div>
-                    <div className="space-y-1">
-                      <div>
-                        <span className="font-bold text-red-800">If You Do Nothing: </span>
-                        <span className="text-slate-700">{dec.trustAudit.ifDoNothing}</span>
-                      </div>
-                      <div>
-                        <span className="font-bold text-emerald-800">If You Act: </span>
-                        <span className="text-slate-700">{dec.trustAudit.ifAct}</span>
-                      </div>
-                      <div>
-                        <span className="font-bold text-slate-800">Confidence Basis: </span>
-                        <span className="text-slate-600">{dec.trustAudit.confidence}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Action Footer & Merchant Validation Loop */}
-                  <div className="mt-5 space-y-3 border-t border-slate-100 pt-4">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
-                        <span className="font-medium text-slate-700">
-                          Task: {linkedTask?.taskId} · Status: {linkedTask?.status ?? 'Open'}
-                        </span>
-                        <span className="text-slate-300" aria-hidden="true">·</span>
-                        <span
-                          className={`font-semibold capitalize ${
-                            dec.lifecycleStatus === 'verified'
-                              ? 'text-emerald-700'
-                              : dec.lifecycleStatus === 'implemented'
-                                ? 'text-amber-700'
-                                : dec.lifecycleStatus === 'accepted'
-                                  ? 'text-blue-800'
-                                  : 'text-slate-600'
-                          }`}
-                        >
-                          Recommendation: {dec.lifecycleStatus ?? 'presented'}
-                        </span>
-                        {dec.calibrationAdjustmentPct !== undefined && dec.calibrationAdjustmentPct !== 0 && (
-                          <>
-                            <span className="text-slate-300" aria-hidden="true">·</span>
-                            <span className="font-medium text-blue-800">
-                              Learned weight {dec.calibrationAdjustmentPct > 0 ? `+${dec.calibrationAdjustmentPct}%` : `${dec.calibrationAdjustmentPct}%`}
-                            </span>
-                          </>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        {dec.lifecycleStatus !== 'accepted' && dec.lifecycleStatus !== 'implemented' && dec.lifecycleStatus !== 'verified' && (
-                          <button
-                            type="button"
-                            disabled={!canWriteOperations || submittingId === dec.id}
-                            onClick={() => submitFeedback(dec.id, { outcome: 'accepted' })}
-                            className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-60 whitespace-nowrap"
-                          >
-                            <ThumbsUp className="h-3.5 w-3.5" />
-                            Accept
-                          </button>
-                        )}
-                        {dec.lifecycleStatus !== 'implemented' && dec.lifecycleStatus !== 'verified' && (
-                          <button
-                            type="button"
-                            disabled={!canWriteOperations || submittingId === dec.id}
-                            onClick={() => submitFeedback(dec.id, { outcome: 'implemented' })}
-                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            Mark Implemented
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={!canWriteOperations || submittingId === dec.id}
-                          onClick={() =>
-                            setRejectingId(rejectingId === dec.id ? null : dec.id)
-                          }
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:border-red-200 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
-                        >
-                          <ThumbsDown className="h-3.5 w-3.5" />
-                          Reject
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onNavigate('tasks')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                        >
-                          <ClipboardList className="h-3.5 w-3.5" />
-                          Manage Task
-                        </button>
-                        {linkedTask && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenResolution(linkedTask)}
-                            className="rounded-lg bg-blue-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
-                          >
-                            Execute Playbook &amp; Resolve
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {rejectingId === dec.id && (
-                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-red-50/70 p-3 text-xs">
-                        <span className="font-semibold text-red-900">Rejection Reason:</span>
-                        <select
-                          aria-label="Rejection Reason"
-                          value={rejectionReason}
-                          onChange={(e) => setRejectionReason(e.target.value as RejectionReason)}
-                          className="rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
-                        >
-                          {REJECTION_OPTIONS.map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          type="text"
-                          value={rejectionNote}
-                          onChange={(e) => setRejectionNote(e.target.value)}
-                          placeholder="Optional note to train prioritization..."
-                          className="min-w-[200px] flex-1 rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-red-500 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={submittingId === dec.id}
-                          onClick={() =>
-                            submitFeedback(dec.id, {
-                              outcome: 'rejected',
-                              rejectionReason,
-                              rejectionNote,
-                            })
-                          }
-                          className="rounded-md bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
-                        >
-                          Confirm Reject
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRejectingId(null)}
-                          className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
+            {decisions.map((dec) => (
+              <DecisionCard
+                key={dec.id}
+                dec={dec}
+                linkedTask={tasksByDecisionId.get(dec.id)}
+                currency={currency}
+                todayDate={snapshot.todayDate}
+                canWriteOperations={canWriteOperations}
+                rejectingId={rejectingId}
+                rejectionReason={rejectionReason}
+                rejectionNote={rejectionNote}
+                submittingId={submittingId}
+                onSetRejectingId={setRejectingId}
+                onSetRejectionReason={setRejectionReason}
+                onSetRejectionNote={setRejectionNote}
+                onSubmitFeedback={submitFeedback}
+                onNavigate={onNavigate}
+                onOpenResolution={onOpenResolution}
+              />
+            ))}
           </div>
         )}
 
@@ -791,7 +958,7 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
             {showRejected && (
               <div className="divide-y divide-slate-200 border-t border-slate-200">
                 {rejectedDecisions.map((rej) => {
-                  const ledger = recommendationLedger.find((l) => l.decisionId === rej.id);
+                  const ledger = ledgerByDecisionId.get(rej.id);
                   return (
                     <div
                       key={rej.id}

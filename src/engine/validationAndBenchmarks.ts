@@ -14,6 +14,7 @@ import {
   RecommendationLifecycleRecord,
   RejectionReason,
   RejectionReasonBreakdownItem,
+  TaskOverride,
   UnifiedSkuRecord,
 } from './types.ts';
 
@@ -99,6 +100,12 @@ export function validateIssueResolution(
 
     case 'pricing':
     case 'buy_box': {
+      if (!econ.hasValidCost) {
+        return {
+          status: 'pending_reupload',
+          detail: 'Missing Cost Data: upload verified unit_cost (COGS) before validating margin floor.',
+        };
+      }
       if (!econ.isLossMaking && !econ.belowMinMargin && (category !== 'buy_box' || record.buyBoxOwned || actionType === 'bundle_or_pause_ads')) {
         return {
           status: 'verified_fixed',
@@ -224,6 +231,7 @@ export function autoVerifyImplementedRecommendations(
   activeDecisions: ExecutionDecision[],
   records: UnifiedSkuRecord[],
   nowIso: string,
+  taskOverrides?: Record<string, TaskOverride>,
 ): Record<string, RecommendationLifecycleRecord> {
   const activeIds = new Set(activeDecisions.map((d) => d.id));
   const recordMap = new Map<string, UnifiedSkuRecord>();
@@ -235,6 +243,15 @@ export function autoVerifyImplementedRecommendations(
 
   for (const [id, entry] of Object.entries(next)) {
     if (entry.status !== 'implemented') continue;
+    const taskId = `TSK-${id.replace(/^DEC-/, '')}`;
+    const taskOverride = taskOverrides?.[taskId];
+    const hasLinkedEvidence = Boolean(
+      taskOverride?.evidenceFileName?.trim() ||
+        taskOverride?.evidenceSummary?.trim() ||
+        entry.validationNotes?.trim(),
+    );
+    if (!hasLinkedEvidence) continue;
+
     const rec = recordMap.get(`${entry.channel}::${entry.sku}`);
     const check = validateIssueResolution(rec, entry.category, entry.actionType);
     if (!activeIds.has(id) || check.status === 'verified_fixed') {
@@ -250,7 +267,7 @@ export function autoVerifyImplementedRecommendations(
         verifiedRevenueRecovered: validatedRecovery,
         issueValidationStatus: 'verified_fixed',
         issueValidationDetail: !activeIds.has(id)
-          ? 'Auto-verified: condition no longer appears in updated marketplace export.'
+          ? 'Auto-verified with execution evidence: condition resolved in updated marketplace export.'
           : check.detail,
       };
     }
@@ -281,7 +298,11 @@ export function computeLearnedAdjustment(
   const verified = catRecords.filter((r) => r.status === 'verified' && r.predictedRecoverableMargin > 0);
 
   const histMatches = learningHistory.filter(
-    (l) => l.marketplace === channel && l.category === category && l.revenueAtRisk > 0,
+    (l) =>
+      l.status !== 'superseded' &&
+      l.marketplace === channel &&
+      l.category === category &&
+      l.revenueAtRisk > 0,
   );
 
   let realizedRecoveryRatio: number | null = null;
@@ -394,7 +415,9 @@ export function buildIndustryBenchmarks(
     buyBoxEligible.length > 0 ? Number(((buyBoxWins / buyBoxEligible.length) * 100).toFixed(1)) : 100;
 
   // 5. Net Contribution Margin %
-  const pricingRecords = records.filter((r) => r.hasPricingData !== false && r.sellingPrice > 0);
+  const pricingRecords = records.filter(
+    (r) => r.hasPricingData !== false && r.sellingPrice > 0 && r.unitCost > 0,
+  );
   const avgNetMargin =
     pricingRecords.length > 0
       ? Number(
