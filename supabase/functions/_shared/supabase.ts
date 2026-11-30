@@ -8,6 +8,88 @@ export type WorkspaceRole =
   | 'Marketplace Manager'
   | 'Executive';
 
+export const MAX_UPLOAD_BYTES = 52_428_800; // 50 MB
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
+
+export function assertValidUuid(value: unknown, fieldName: string): string {
+  if (!isValidUuid(value)) {
+    throw new ResponseError(`Invalid ${fieldName} format: expected UUID.`, 400);
+  }
+  return value.trim();
+}
+
+export function isSafeWorkspaceStoragePath(workspaceId: string, storagePath: string): boolean {
+  if (!isValidUuid(workspaceId)) return false;
+  if (typeof storagePath !== 'string' || !storagePath) return false;
+  if (storagePath.includes('\0') || storagePath.includes('\\') || storagePath.startsWith('/')) {
+    return false;
+  }
+  const segments = storagePath.split('/');
+  if (segments.some((s) => s === '' || s === '.' || s === '..')) {
+    return false;
+  }
+  return storagePath.startsWith(`${workspaceId}/`);
+}
+
+export async function logSecurityViolation(
+  adminClient: SupabaseClient,
+  params: {
+    workspaceId: string;
+    userId: string;
+    email: string;
+    details: string;
+    metadata?: Record<string, unknown>;
+  },
+): Promise<void> {
+  if (!isValidUuid(params.workspaceId)) return;
+  try {
+    await adminClient.from('workspace_audit_logs').insert({
+      workspace_id: params.workspaceId,
+      actor_user_id: params.userId,
+      actor_email: params.email || 'unknown',
+      action_type: 'security_violation',
+      target_email: null,
+      details: params.details,
+      metadata: params.metadata ?? {},
+    });
+  } catch {
+    // Never mask primary security rejection on audit write error
+  }
+}
+
+export function chunkArray<T>(items: T[], chunkSize = 250): T[][] {
+  if (items.length === 0) return [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+export async function fetchAllPaged<T>(
+  fetchPage: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>,
+  pageSize = 1000,
+): Promise<T[]> {
+  const all: T[] = [];
+  let from = 0;
+  while (true) {
+    const to = from + pageSize - 1;
+    const { data, error } = await fetchPage(from, to);
+    if (error) throw error;
+    const rows = data ?? [];
+    all.push(...rows);
+    if (rows.length < pageSize) break;
+    from += pageSize;
+  }
+  return all;
+}
+
 export interface AuthContext {
   userId: string;
   email: string;
@@ -35,6 +117,8 @@ export async function requireWorkspaceAuth(
     throw new ResponseError('Missing Authorization Bearer token.', 401);
   }
 
+  const cleanWorkspaceId = assertValidUuid(workspaceId, 'workspaceId');
+
   const userClient = createClient(supabaseUrl, anonKey, {
     global: { headers: { Authorization: authHeader } },
     auth: { persistSession: false },
@@ -49,14 +133,10 @@ export async function requireWorkspaceAuth(
     throw new ResponseError('Invalid or expired user session.', 401);
   }
 
-  if (!workspaceId) {
-    throw new ResponseError('workspaceId is required.', 400);
-  }
-
   const { data: membership, error: memberErr } = await adminClient
     .from('workspace_members')
     .select('role, status')
-    .eq('workspace_id', workspaceId)
+    .eq('workspace_id', cleanWorkspaceId)
     .eq('user_id', userData.user.id)
     .single();
 
@@ -72,7 +152,7 @@ export async function requireWorkspaceAuth(
   return {
     userId: userData.user.id,
     email: userData.user.email ?? '',
-    workspaceId,
+    workspaceId: cleanWorkspaceId,
     role,
     userClient,
     adminClient,

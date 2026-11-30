@@ -1,5 +1,13 @@
 import { handleCors, jsonResponse } from '../_shared/cors.ts';
-import { AuthContext, requireWorkspaceAuth, ResponseError, WorkspaceRole } from '../_shared/supabase.ts';
+import {
+  assertValidUuid,
+  AuthContext,
+  fetchAllPaged,
+  requireWorkspaceAuth,
+  ResponseError,
+  WorkspaceRole,
+} from '../_shared/supabase.ts';
+import { rebuildWorkspaceWarRoom } from '../_shared/uploadProcessor.ts';
 
 const VALID_ROLES: WorkspaceRole[] = [
   'Owner',
@@ -24,16 +32,19 @@ Deno.serve(async (req) => {
     const body = await req.json();
     const workspaceId = String(body.workspaceId ?? '');
     const action = String(body.action ?? 'get_saas_state');
+    const auditLimit = Math.min(200, Math.max(10, Number(body.auditLimit ?? 50)));
+    const auditOffset = Math.max(0, Number(body.auditOffset ?? 0));
 
     const ctx = await requireWorkspaceAuth(req, workspaceId);
     const isAdminOrOwner = ctx.role === 'Owner' || ctx.role === 'Admin';
 
     // Update last_active_at heartbeat safely
-    await ctx.adminClient
+    const { error: hbErr } = await ctx.adminClient
       .from('workspace_members')
       .update({ last_active_at: new Date().toISOString() })
-      .eq('workspace_id', workspaceId)
+      .eq('workspace_id', ctx.workspaceId)
       .eq('user_id', ctx.userId);
+    if (hbErr) throw hbErr;
 
     if (action === 'heartbeat') {
       return jsonResponse({ ok: true });
@@ -66,7 +77,23 @@ Deno.serve(async (req) => {
         if (profErr) throw profErr;
       }
 
-      return await buildSaasStateResponse(ctx);
+      return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
+    }
+
+    if (action === 'save_onboarding') {
+      if (!isAdminOrOwner) {
+        throw new ResponseError('Only Owners and Admins can update workspace onboarding.', 403);
+      }
+      const onboardingState =
+        body.onboardingState && typeof body.onboardingState === 'object'
+          ? body.onboardingState
+          : {};
+      const { error: obErr } = await ctx.adminClient
+        .from('workspaces')
+        .update({ onboarding_state: onboardingState })
+        .eq('id', ctx.workspaceId);
+      if (obErr) throw obErr;
+      return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
     }
 
     // Mutating workspace or team actions require Owner or Admin
@@ -83,6 +110,13 @@ Deno.serve(async (req) => {
       const nextName = typeof body.name === 'string' ? body.name.trim() : undefined;
       const nextCurrency =
         typeof body.currency === 'string' ? body.currency.toUpperCase().trim() : undefined;
+
+      const { data: currentWs, error: curWsErr } = await ctx.adminClient
+        .from('workspaces')
+        .select('default_currency')
+        .eq('id', ctx.workspaceId)
+        .single();
+      if (curWsErr) throw curWsErr;
 
       const updateFields: Record<string, unknown> = {};
       if (nextName !== undefined) {
@@ -102,11 +136,15 @@ Deno.serve(async (req) => {
         const { error: wsErr } = await ctx.adminClient
           .from('workspaces')
           .update(updateFields)
-          .eq('id', workspaceId);
+          .eq('id', ctx.workspaceId);
         if (wsErr) throw wsErr;
 
+        if (nextCurrency && nextCurrency !== currentWs?.default_currency) {
+          await rebuildWorkspaceWarRoom(ctx.adminClient, ctx.workspaceId, { userId: ctx.userId });
+        }
+
         const { error: logErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
-          workspace_id: workspaceId,
+          workspace_id: ctx.workspaceId,
           actor_user_id: ctx.userId,
           actor_email: ctx.email,
           action_type: 'workspace_updated',
@@ -116,7 +154,7 @@ Deno.serve(async (req) => {
         if (logErr) throw logErr;
       }
 
-      return await buildSaasStateResponse(ctx);
+      return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
     }
 
     if (action === 'invite_member') {
@@ -134,19 +172,21 @@ Deno.serve(async (req) => {
       }
 
       // Check if an existing user already belongs to this workspace
-      const { data: existingProfile } = await ctx.adminClient
+      const { data: existingProfile, error: profLookupErr } = await ctx.adminClient
         .from('users_profiles')
         .select('id, email')
         .ilike('email', rawEmail)
         .maybeSingle();
+      if (profLookupErr) throw profLookupErr;
 
       if (existingProfile?.id) {
-        const { data: existingMember } = await ctx.adminClient
+        const { data: existingMember, error: memLookupErr } = await ctx.adminClient
           .from('workspace_members')
           .select('id, status')
-          .eq('workspace_id', workspaceId)
+          .eq('workspace_id', ctx.workspaceId)
           .eq('user_id', existingProfile.id)
           .maybeSingle();
+        if (memLookupErr) throw memLookupErr;
 
         if (existingMember) {
           if (existingMember.status === 'active') {
@@ -156,11 +196,12 @@ Deno.serve(async (req) => {
           const { error: reactErr } = await ctx.adminClient
             .from('workspace_members')
             .update({ role, status: 'active', last_active_at: new Date().toISOString() })
-            .eq('id', existingMember.id);
+            .eq('id', existingMember.id)
+            .eq('workspace_id', ctx.workspaceId);
           if (reactErr) throw reactErr;
 
           const { error: auditErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
-            workspace_id: workspaceId,
+            workspace_id: ctx.workspaceId,
             actor_user_id: ctx.userId,
             actor_email: ctx.email,
             action_type: 'user_invited',
@@ -168,7 +209,7 @@ Deno.serve(async (req) => {
             details: `Added existing user ${rawEmail} as ${role}`,
           });
           if (auditErr) throw auditErr;
-          return await buildSaasStateResponse(ctx);
+          return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
         }
       }
 
@@ -176,13 +217,13 @@ Deno.serve(async (req) => {
       const { error: cancelStaleErr } = await ctx.adminClient
         .from('workspace_invites')
         .update({ status: 'cancelled' })
-        .eq('workspace_id', workspaceId)
+        .eq('workspace_id', ctx.workspaceId)
         .ilike('email', rawEmail)
         .eq('status', 'pending');
       if (cancelStaleErr) throw cancelStaleErr;
 
       const { error: invErr } = await ctx.adminClient.from('workspace_invites').insert({
-        workspace_id: workspaceId,
+        workspace_id: ctx.workspaceId,
         email: rawEmail,
         role,
         invited_by: ctx.userId,
@@ -196,12 +237,12 @@ Deno.serve(async (req) => {
         try {
           await ctx.adminClient.auth.admin.inviteUserByEmail(rawEmail);
         } catch {
-          // Pending invite record persists so user auto-joins upon signup even without SMTP
+          // Pending invite record persists so user joins upon email-verified signup even without SMTP
         }
       }
 
       const { error: invAuditErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
-        workspace_id: workspaceId,
+        workspace_id: ctx.workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
         action_type: 'user_invited',
@@ -210,16 +251,16 @@ Deno.serve(async (req) => {
       });
       if (invAuditErr) throw invAuditErr;
 
-      return await buildSaasStateResponse(ctx);
+      return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
     }
 
     if (action === 'resend_invite') {
-      const inviteId = String(body.inviteId ?? '');
+      const inviteId = assertValidUuid(body.inviteId, 'inviteId');
       const { data: invite, error: findErr } = await ctx.adminClient
         .from('workspace_invites')
         .select('id, email, role, status')
         .eq('id', inviteId)
-        .eq('workspace_id', workspaceId)
+        .eq('workspace_id', ctx.workspaceId)
         .single();
 
       if (findErr || !invite || invite.status !== 'pending') {
@@ -232,7 +273,8 @@ Deno.serve(async (req) => {
           last_sent_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 14 * 86400000).toISOString(),
         })
-        .eq('id', inviteId);
+        .eq('id', inviteId)
+        .eq('workspace_id', ctx.workspaceId);
       if (resUpdErr) throw resUpdErr;
 
       try {
@@ -242,7 +284,7 @@ Deno.serve(async (req) => {
       }
 
       const { error: resLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
-        workspace_id: workspaceId,
+        workspace_id: ctx.workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
         action_type: 'invite_resent',
@@ -251,16 +293,16 @@ Deno.serve(async (req) => {
       });
       if (resLogErr) throw resLogErr;
 
-      return await buildSaasStateResponse(ctx);
+      return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
     }
 
     if (action === 'cancel_invite') {
-      const inviteId = String(body.inviteId ?? '');
+      const inviteId = assertValidUuid(body.inviteId, 'inviteId');
       const { data: invite, error: findErr } = await ctx.adminClient
         .from('workspace_invites')
         .select('id, email, status')
         .eq('id', inviteId)
-        .eq('workspace_id', workspaceId)
+        .eq('workspace_id', ctx.workspaceId)
         .single();
 
       if (findErr || !invite) {
@@ -270,11 +312,12 @@ Deno.serve(async (req) => {
       const { error: canErr } = await ctx.adminClient
         .from('workspace_invites')
         .update({ status: 'cancelled' })
-        .eq('id', inviteId);
+        .eq('id', inviteId)
+        .eq('workspace_id', ctx.workspaceId);
       if (canErr) throw canErr;
 
       const { error: canLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
-        workspace_id: workspaceId,
+        workspace_id: ctx.workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
         action_type: 'invite_cancelled',
@@ -283,11 +326,11 @@ Deno.serve(async (req) => {
       });
       if (canLogErr) throw canLogErr;
 
-      return await buildSaasStateResponse(ctx);
+      return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
     }
 
     if (action === 'change_member_role') {
-      const memberId = String(body.memberId ?? '');
+      const memberId = assertValidUuid(body.memberId, 'memberId');
       const nextRole = String(body.role ?? '') as WorkspaceRole;
 
       if (!VALID_ROLES.includes(nextRole)) {
@@ -298,7 +341,7 @@ Deno.serve(async (req) => {
         .from('workspace_members')
         .select('id, user_id, role, status')
         .eq('id', memberId)
-        .eq('workspace_id', workspaceId)
+        .eq('workspace_id', ctx.workspaceId)
         .single();
 
       if (targetErr || !target) {
@@ -310,12 +353,13 @@ Deno.serve(async (req) => {
       }
 
       if (target.role === 'Owner' && nextRole !== 'Owner') {
-        const { count } = await ctx.adminClient
+        const { count, error: cntErr } = await ctx.adminClient
           .from('workspace_members')
           .select('id', { count: 'exact', head: true })
-          .eq('workspace_id', workspaceId)
+          .eq('workspace_id', ctx.workspaceId)
           .eq('role', 'Owner')
           .eq('status', 'active');
+        if (cntErr) throw cntErr;
         if ((count ?? 0) <= 1) {
           throw new ResponseError('Workspace must retain at least one active Owner.', 400);
         }
@@ -324,7 +368,8 @@ Deno.serve(async (req) => {
       const { error: roleUpdErr } = await ctx.adminClient
         .from('workspace_members')
         .update({ role: nextRole })
-        .eq('id', memberId);
+        .eq('id', memberId)
+        .eq('workspace_id', ctx.workspaceId);
       if (roleUpdErr) throw roleUpdErr;
 
       const { data: targetProfile } = await ctx.adminClient
@@ -336,7 +381,7 @@ Deno.serve(async (req) => {
       const targetEmail = targetProfile?.email ?? target.user_id;
 
       const { error: roleLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
-        workspace_id: workspaceId,
+        workspace_id: ctx.workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
         action_type: 'role_changed',
@@ -345,16 +390,16 @@ Deno.serve(async (req) => {
       });
       if (roleLogErr) throw roleLogErr;
 
-      return await buildSaasStateResponse(ctx);
+      return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
     }
 
     if (action === 'suspend_member' || action === 'reactivate_member') {
-      const memberId = String(body.memberId ?? '');
+      const memberId = assertValidUuid(body.memberId, 'memberId');
       const { data: target, error: targetErr } = await ctx.adminClient
         .from('workspace_members')
         .select('id, user_id, role')
         .eq('id', memberId)
-        .eq('workspace_id', workspaceId)
+        .eq('workspace_id', ctx.workspaceId)
         .single();
 
       if (targetErr || !target) {
@@ -371,7 +416,8 @@ Deno.serve(async (req) => {
       const { error: suspErr } = await ctx.adminClient
         .from('workspace_members')
         .update({ status: nextStatus })
-        .eq('id', memberId);
+        .eq('id', memberId)
+        .eq('workspace_id', ctx.workspaceId);
       if (suspErr) throw suspErr;
 
       const { data: targetProfile } = await ctx.adminClient
@@ -383,7 +429,7 @@ Deno.serve(async (req) => {
       const targetEmail = targetProfile?.email ?? target.user_id;
 
       const { error: suspLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
-        workspace_id: workspaceId,
+        workspace_id: ctx.workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
         action_type: action === 'suspend_member' ? 'access_suspended' : 'access_reactivated',
@@ -395,16 +441,16 @@ Deno.serve(async (req) => {
       });
       if (suspLogErr) throw suspLogErr;
 
-      return await buildSaasStateResponse(ctx);
+      return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
     }
 
     if (action === 'remove_member') {
-      const memberId = String(body.memberId ?? '');
+      const memberId = assertValidUuid(body.memberId, 'memberId');
       const { data: target, error: targetErr } = await ctx.adminClient
         .from('workspace_members')
         .select('id, user_id, role')
         .eq('id', memberId)
-        .eq('workspace_id', workspaceId)
+        .eq('workspace_id', ctx.workspaceId)
         .single();
 
       if (targetErr || !target) {
@@ -428,11 +474,12 @@ Deno.serve(async (req) => {
       const { error: remMemErr } = await ctx.adminClient
         .from('workspace_members')
         .delete()
-        .eq('id', memberId);
+        .eq('id', memberId)
+        .eq('workspace_id', ctx.workspaceId);
       if (remMemErr) throw remMemErr;
 
       const { error: remLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
-        workspace_id: workspaceId,
+        workspace_id: ctx.workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
         action_type: 'access_removed',
@@ -441,28 +488,41 @@ Deno.serve(async (req) => {
       });
       if (remLogErr) throw remLogErr;
 
-      return await buildSaasStateResponse(ctx);
+      return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
     }
 
-    return await buildSaasStateResponse(ctx);
+    return await buildSaasStateResponse(ctx, { auditLimit, auditOffset });
   } catch (err) {
     const status = err instanceof ResponseError ? err.status : 500;
     return jsonResponse({ error: err instanceof Error ? err.message : 'Team operation failed.' }, status);
   }
 });
 
-async function buildSaasStateResponse(ctx: AuthContext) {
-  const [wsRes, membersRes, invitesRes, logsRes, profileRes, uploadsRes] = await Promise.all([
+async function buildSaasStateResponse(
+  ctx: AuthContext,
+  opts: { auditLimit: number; auditOffset: number },
+) {
+  const [wsRes, membersData, invitesRes, logsRes, profileRes, uploadsRes] = await Promise.all([
     ctx.adminClient
       .from('workspaces')
-      .select('id, name, default_currency, owner_user_id, created_at')
+      .select('id, name, default_currency, owner_user_id, created_at, onboarding_state')
       .eq('id', ctx.workspaceId)
       .single(),
-    ctx.adminClient
-      .from('workspace_members')
-      .select('id, user_id, role, status, last_active_at, created_at')
-      .eq('workspace_id', ctx.workspaceId)
-      .order('created_at', { ascending: true }),
+    fetchAllPaged<{
+      id: string;
+      user_id: string;
+      role: string;
+      status: string;
+      last_active_at: string | null;
+      created_at: string;
+    }>((from, to) =>
+      ctx.adminClient
+        .from('workspace_members')
+        .select('id, user_id, role, status, last_active_at, created_at')
+        .eq('workspace_id', ctx.workspaceId)
+        .order('created_at', { ascending: true })
+        .range(from, to),
+    ),
     ctx.adminClient
       .from('workspace_invites')
       .select('id, email, role, status, invited_by_email, last_sent_at, created_at')
@@ -471,10 +531,10 @@ async function buildSaasStateResponse(ctx: AuthContext) {
       .order('created_at', { ascending: false }),
     ctx.adminClient
       .from('workspace_audit_logs')
-      .select('id, actor_email, action_type, target_email, details, created_at')
+      .select('id, actor_email, action_type, target_email, details, created_at', { count: 'exact' })
       .eq('workspace_id', ctx.workspaceId)
       .order('created_at', { ascending: false })
-      .limit(50),
+      .range(opts.auditOffset, opts.auditOffset + opts.auditLimit - 1),
     ctx.adminClient
       .from('users_profiles')
       .select('id, email, full_name, notification_preferences')
@@ -487,18 +547,23 @@ async function buildSaasStateResponse(ctx: AuthContext) {
   ]);
 
   if (wsRes.error) throw wsRes.error;
+  if (invitesRes.error) throw invitesRes.error;
+  if (logsRes.error) throw logsRes.error;
+  if (profileRes.error) throw profileRes.error;
+  if (uploadsRes.error) throw uploadsRes.error;
 
   const memberUserIds = Array.from(
     new Set([
       wsRes.data.owner_user_id,
-      ...((membersRes.data ?? []).map((m) => String(m.user_id))),
+      ...membersData.map((m) => String(m.user_id)),
     ]),
   );
 
-  const { data: profilesData } = await ctx.adminClient
+  const { data: profilesData, error: profListErr } = await ctx.adminClient
     .from('users_profiles')
     .select('id, email, full_name')
     .in('id', memberUserIds);
+  if (profListErr) throw profListErr;
 
   const profileMap = new Map<string, { email: string; full_name: string | null }>();
   for (const p of profilesData ?? []) {
@@ -507,7 +572,7 @@ async function buildSaasStateResponse(ctx: AuthContext) {
 
   const ownerProf = profileMap.get(String(wsRes.data.owner_user_id));
 
-  const teamMembers = (membersRes.data ?? []).map((m) => {
+  const teamMembers = membersData.map((m) => {
     const prof = profileMap.get(String(m.user_id));
     return {
       id: String(m.id),
@@ -558,6 +623,7 @@ async function buildSaasStateResponse(ctx: AuthContext) {
       ownerEmail: ownerProf?.email || '',
       role: ctx.role,
       hasUploads: (uploadsRes.count ?? 0) > 0,
+      onboardingState: wsRes.data.onboarding_state ?? {},
     },
     currentUser: {
       id: ctx.userId,
@@ -569,5 +635,6 @@ async function buildSaasStateResponse(ctx: AuthContext) {
     teamMembers,
     pendingInvites,
     auditLogs,
+    totalAuditLogs: logsRes.count ?? auditLogs.length,
   });
 }

@@ -33,6 +33,7 @@ interface OperationsWarRoomProps {
       rejectionNote?: string;
     },
   ) => Promise<void>;
+  canWriteOperations?: boolean;
 }
 
 const REJECTION_OPTIONS = Object.entries(REJECTION_REASON_LABELS) as [RejectionReason, string][];
@@ -43,6 +44,7 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
   onOpenChannelCenter,
   onNavigate,
   onRecommendationFeedback,
+  canWriteOperations = true,
 }) => {
   const {
     currency,
@@ -437,21 +439,38 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
           </div>
         )}
 
-        {decisions.length === 0 ? (
-          <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
-            <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-600" />
-            <h3 className="mt-3 text-base font-semibold text-slate-900">
-              {snapshot.records.length === 0
-                ? 'No marketplace data uploaded yet'
-                : 'All operational issues resolved'}
-            </h3>
-            <p className="mt-1 text-xs text-slate-500">
-              {snapshot.records.length === 0
-                ? 'Upload marketplace exports in Marketplace Data Centers to populate diagnostics and execution tasks.'
-                : 'Upload fresh marketplace exports or review the Historical Learning Engine in the Resolution Center.'}
-            </p>
-          </div>
-        ) : (
+        {decisions.length === 0 ? (() => {
+          const noDataUploaded =
+            snapshot.records.length === 0 ||
+            snapshot.dataCenters.every((dc) => dc.uploadedCount === 0);
+          return (
+            <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
+              <CheckCircle2
+                className={`mx-auto h-8 w-8 ${noDataUploaded ? 'text-blue-700' : 'text-emerald-600'}`}
+              />
+              <h3 className="mt-3 text-base font-semibold text-slate-900">
+                {noDataUploaded
+                  ? 'Upload Your First Marketplace Export'
+                  : 'All operational issues resolved'}
+              </h3>
+              <p className="mt-1 text-xs text-slate-500">
+                {noDataUploaded
+                  ? 'Upload CSV or JSON exports in Marketplace Data Centers to populate diagnostics, margin exposure, and execution tasks.'
+                  : 'Upload fresh marketplace exports or review the Historical Learning Engine in the Resolution Center.'}
+              </p>
+              {noDataUploaded && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('upload')}
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800"
+                >
+                  Open Marketplace Data Centers
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          );
+        })() : (
           <div className="space-y-4">
             {decisions.map((dec) => {
               const linkedTask = findTaskForDecision(dec);
@@ -655,7 +674,7 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
                         {dec.lifecycleStatus !== 'accepted' && dec.lifecycleStatus !== 'implemented' && dec.lifecycleStatus !== 'verified' && (
                           <button
                             type="button"
-                            disabled={submittingId === dec.id}
+                            disabled={!canWriteOperations || submittingId === dec.id}
                             onClick={() => submitFeedback(dec.id, { outcome: 'accepted' })}
                             className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-60 whitespace-nowrap"
                           >
@@ -666,7 +685,7 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
                         {dec.lifecycleStatus !== 'implemented' && dec.lifecycleStatus !== 'verified' && (
                           <button
                             type="button"
-                            disabled={submittingId === dec.id}
+                            disabled={!canWriteOperations || submittingId === dec.id}
                             onClick={() => submitFeedback(dec.id, { outcome: 'implemented' })}
                             className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap"
                           >
@@ -676,7 +695,7 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
                         )}
                         <button
                           type="button"
-                          disabled={submittingId === dec.id}
+                          disabled={!canWriteOperations || submittingId === dec.id}
                           onClick={() =>
                             setRejectingId(rejectingId === dec.id ? null : dec.id)
                           }
@@ -795,9 +814,9 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
                       </div>
                       <button
                         type="button"
-                        disabled={submittingId === rej.id}
+                        disabled={!canWriteOperations || submittingId === rej.id}
                         onClick={() => submitFeedback(rej.id, { outcome: 'restore' })}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
                         Restore to Queue

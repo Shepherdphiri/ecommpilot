@@ -3,7 +3,19 @@ import { Loader2, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../lib/authContext.tsx';
 
 export const AuthGate: React.FC = () => {
-  const { user, memberships, signInWithPassword, signUpWithPassword, createWorkspace, signOut } = useAuth();
+  const {
+    user,
+    memberships,
+    pendingInvites,
+    authError,
+    signInWithPassword,
+    signUpWithPassword,
+    createWorkspace,
+    acceptInvite,
+    declineInvite,
+    signOut,
+    retryAuthLoad,
+  } = useAuth();
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -54,7 +66,7 @@ export const AuthGate: React.FC = () => {
     }
   };
 
-  // Signed in, but needs initial workspace provisioned
+  // Signed in, but needs initial workspace provisioned (or has verified pending invites)
   if (user && memberships.length === 0) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
@@ -68,6 +80,67 @@ export const AuthGate: React.FC = () => {
               Signed in as {user.email}. Create your merchant operations workspace to begin.
             </p>
           </div>
+
+          {authError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 flex items-center justify-between gap-2">
+              <span>{authError}</span>
+              <button
+                type="button"
+                onClick={() => void retryAuthLoad()}
+                className="font-semibold underline shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {pendingInvites.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-blue-200 bg-blue-50/70 p-3.5">
+              <div className="text-xs font-semibold text-blue-900">
+                Pending Workspace Invitations ({pendingInvites.length})
+              </div>
+              {pendingInvites.map((inv) => (
+                <div key={inv.id} className="rounded-md border border-blue-200 bg-white p-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 truncate">{inv.workspaceName}</div>
+                    <div className="text-[11px] text-slate-500">
+                      Role: {inv.role} · From {inv.invitedByEmail || 'Workspace Admin'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setBusy(true);
+                        setError(null);
+                        void acceptInvite(inv.id)
+                          .catch((err) => setError(err instanceof Error ? err.message : 'Could not accept invitation.'))
+                          .finally(() => setBusy(false));
+                      }}
+                      className="rounded bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setBusy(true);
+                        setError(null);
+                        void declineInvite(inv.id)
+                          .catch((err) => setError(err instanceof Error ? err.message : 'Could not decline invitation.'))
+                          .finally(() => setBusy(false));
+                      }}
+                      className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      Decline
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           <form onSubmit={handleCreateWorkspace} className="space-y-4">
             <div>
@@ -165,7 +238,7 @@ export const AuthGate: React.FC = () => {
                   required
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  placeholder="Sheperd Phiri"
+                  placeholder="Alex Morgan"
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:border-blue-700 focus:outline-none"
                 />
               </div>

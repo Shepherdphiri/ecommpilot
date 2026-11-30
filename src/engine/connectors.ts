@@ -95,7 +95,7 @@ export function normalizeChannelId(raw: string): ChannelId {
   return 'shopify';
 }
 
-function parseListingStatus(raw: string | undefined, stock: number): ListingStatus {
+function parseListingStatus(raw: string | undefined, stock?: number): ListingStatus {
   const s = (raw || '').trim().toLowerCase();
   if (s.includes('non_buyable') || s.includes('non-buyable') || s.includes('not buyable')) {
     return 'non_buyable';
@@ -104,7 +104,9 @@ function parseListingStatus(raw: string | undefined, stock: number): ListingStat
     return 'suppressed';
   }
   if (s.includes('draft') || s.includes('inactive')) return 'draft';
-  if (s.includes('out') || stock <= 0) return 'out_of_stock';
+  if (s.includes('out') || (typeof stock === 'number' && stock <= 0 && s !== 'active')) {
+    return 'out_of_stock';
+  }
   return 'active';
 }
 
@@ -145,7 +147,11 @@ export function normalizePayloadToUnifiedRecords(
 
       const pick = (...keys: string[]) => {
         for (const key of keys) {
-          if (normalizedKeys[key] !== undefined && normalizedKeys[key] !== '') {
+          if (
+            normalizedKeys[key] !== undefined &&
+            normalizedKeys[key] !== null &&
+            String(normalizedKeys[key]).trim() !== ''
+          ) {
             return normalizedKeys[key];
           }
         }
@@ -165,83 +171,178 @@ export function normalizePayloadToUnifiedRecords(
           `SKU-${channel.toUpperCase()}-${idx + 101}`,
       ).trim();
 
-      const title = String(
-        pick('title', 'product_title', 'name', 'product_name', 'item_name') ??
-          `Product ${sku}`,
-      ).trim();
+      const rawTitle = pick('title', 'product_title', 'name', 'product_name', 'item_name');
+      const title = rawTitle !== undefined ? String(rawTitle).trim() : '';
 
-      const category = String(
-        pick('category', 'department', 'product_type', 'vertical') ?? 'Home & Appliances',
-      ).trim();
+      const rawCategory = pick('category', 'department', 'product_type', 'vertical');
+      const category = rawCategory !== undefined ? String(rawCategory).trim() : '';
 
-      const collection = String(
-        pick('collection', 'merch_collection', 'storefront_collection') ?? 'Core Bestsellers',
-      ).trim();
+      const rawCollection = pick('collection', 'merch_collection', 'storefront_collection');
+      const collection = rawCollection !== undefined ? String(rawCollection).trim() : '';
 
-      const stockOnHand = Math.max(
-        0,
-        Math.round(toNum(pick('stock_on_hand', 'stock', 'current_stock', 'inventory', 'qty', 'quantity', 'available'), 0)),
-      );
-      const reservedStock = Math.max(0, Math.round(toNum(pick('reserved_stock', 'reserved'), 0)));
-      const inboundStock = Math.max(0, Math.round(toNum(pick('inbound_stock', 'inbound', 'on_order', 'po_qty'), 0)));
-      const leadTimeDays = Math.max(1, Math.round(toNum(pick('lead_time_days', 'lead_time', 'replenishment_days'), 14)));
+      const stockRaw = pick('stock_on_hand', 'stock', 'current_stock', 'inventory', 'qty', 'quantity', 'available');
+      const reservedRaw = pick('reserved_stock', 'reserved');
+      const inboundRaw = pick('inbound_stock', 'inbound', 'on_order', 'po_qty');
+      const leadTimeRaw = pick('lead_time_days', 'lead_time', 'replenishment_days');
+
+      const hasInventoryData =
+        stockRaw !== undefined ||
+        reservedRaw !== undefined ||
+        inboundRaw !== undefined ||
+        leadTimeRaw !== undefined;
+
+      const stockOnHand =
+        stockRaw !== undefined ? Math.max(0, Math.round(toNum(stockRaw, 0))) : 0;
+      const reservedStock =
+        reservedRaw !== undefined ? Math.max(0, Math.round(toNum(reservedRaw, 0))) : 0;
+      const inboundStock =
+        inboundRaw !== undefined ? Math.max(0, Math.round(toNum(inboundRaw, 0))) : 0;
+      const leadTimeDays =
+        leadTimeRaw !== undefined ? Math.max(1, Math.round(toNum(leadTimeRaw, 14))) : 14;
 
       const unitsSold30dRaw = pick('units_sold_30d', 'sales_30d', 'monthly_units', 'orders_30d');
       const velocityRaw = pick('daily_velocity', 'velocity', 'avg_daily_sales', 'units_per_day');
+      const velocityChangeRaw = pick('velocity_change_14d_pct', 'velocity_change');
+      const returnRateRaw = pick('return_rate_pct', 'returns_pct', 'return_rate');
+      const reviewRatingRaw = pick('review_rating', 'rating');
+      const dispatchSlaRaw = pick('dispatch_sla_breach_pct', 'late_dispatch_pct');
+
+      const hasOrdersData =
+        unitsSold30dRaw !== undefined ||
+        velocityRaw !== undefined ||
+        velocityChangeRaw !== undefined ||
+        returnRateRaw !== undefined ||
+        reviewRatingRaw !== undefined ||
+        dispatchSlaRaw !== undefined;
+
       const dailyVelocity =
         velocityRaw !== undefined
           ? Math.max(0, toNum(velocityRaw, 0))
-          : Math.max(0, toNum(unitsSold30dRaw, 0) / 30);
+          : unitsSold30dRaw !== undefined
+            ? Math.max(0, toNum(unitsSold30dRaw, 0) / 30)
+            : 0;
       const unitsSold30d =
         unitsSold30dRaw !== undefined
           ? Math.max(0, Math.round(toNum(unitsSold30dRaw, 0)))
           : Math.round(dailyVelocity * 30);
 
-      const velocityChange14dPct = toNum(pick('velocity_change_14d_pct', 'velocity_change'), 0);
-      const recommendedReorderQty = Math.max(
-        0,
-        Math.round(
-          toNum(
-            pick('recommended_reorder_qty', 'reorder_qty'),
-            Math.max(25, Math.ceil(dailyVelocity * (leadTimeDays + 21)) - stockOnHand),
-          ),
-        ),
-      );
+      const velocityChange14dPct =
+        velocityChangeRaw !== undefined ? toNum(velocityChangeRaw, 0) : 0;
+      const reorderRaw = pick('recommended_reorder_qty', 'reorder_qty');
+      const recommendedReorderQty =
+        reorderRaw !== undefined ? Math.max(0, Math.round(toNum(reorderRaw, 0))) : 0;
 
-      const sellingPrice = Math.max(1, toNum(pick('selling_price', 'price', 'offer_price', 'retail_price'), 899));
-      const unitCost = Math.max(0, toNum(pick('unit_cost', 'cost', 'cogs', 'landed_cost'), sellingPrice * 0.54));
-      const marketplaceFeePct = Math.max(0, toNum(pick('marketplace_fee_pct', 'fee_pct', 'commission_pct'), channelDef.defaultFeePct));
-      const fulfillmentCost = Math.max(0, toNum(pick('fulfillment_cost', 'pick_pack_cost'), 65));
-      const shippingCost = Math.max(0, toNum(pick('shipping_cost', 'courier_cost', 'freight_cost'), 0));
-      const vatRatePct = Math.max(0, toNum(pick('vat_rate_pct', 'vat_pct', 'tax_pct'), 15));
-      const adCostPerUnit = Math.max(0, toNum(pick('ad_cost_per_unit', 'ad_cost', 'cpc_cost'), 0));
-      const minMarginPct = Math.max(0, toNum(pick('min_margin_pct', 'margin_floor_pct'), 10));
-      const msrp = Math.max(sellingPrice * 0.85, toNum(pick('msrp', 'rrp', 'list_price'), sellingPrice * 1.12));
-
+      const sellingPriceRaw = pick('selling_price', 'price', 'offer_price', 'retail_price');
+      const unitCostRaw = pick('unit_cost', 'cost', 'cogs', 'landed_cost');
+      const msrpRaw = pick('msrp', 'rrp', 'list_price');
       const buyBoxRaw = pick('buy_box_price', 'buybox_price', 'competitor_price', 'lowest_offer');
-      const buyBoxPrice = buyBoxRaw !== undefined ? Math.max(1, toNum(buyBoxRaw)) : null;
-      const buyBoxOwned = toBool(
-        pick('buy_box_owned', 'owns_buy_box', 'buybox_won'),
-        buyBoxPrice === null ? true : sellingPrice <= buyBoxPrice * 1.01,
-      );
+      const buyBoxOwnedRaw = pick('buy_box_owned', 'owns_buy_box', 'buybox_won');
+      const feePctRaw = pick('marketplace_fee_pct', 'fee_pct', 'commission_pct');
+      const fulfillmentRaw = pick('fulfillment_cost', 'pick_pack_cost');
+      const shippingRaw = pick('shipping_cost', 'courier_cost', 'freight_cost');
+      const vatRaw = pick('vat_rate_pct', 'vat_pct', 'tax_pct');
+      const adCostRaw = pick('ad_cost_per_unit', 'ad_cost', 'cpc_cost');
+      const minMarginRaw = pick('min_margin_pct', 'margin_floor_pct');
+
+      const hasPricingData =
+        sellingPriceRaw !== undefined ||
+        unitCostRaw !== undefined ||
+        buyBoxRaw !== undefined ||
+        buyBoxOwnedRaw !== undefined ||
+        msrpRaw !== undefined;
+
+      const sellingPrice =
+        sellingPriceRaw !== undefined ? Math.max(0, toNum(sellingPriceRaw, 0)) : 0;
+      const unitCost =
+        unitCostRaw !== undefined ? Math.max(0, toNum(unitCostRaw, 0)) : 0;
+      const marketplaceFeePct =
+        feePctRaw !== undefined
+          ? Math.max(0, toNum(feePctRaw, channelDef.defaultFeePct))
+          : channelDef.defaultFeePct;
+      const fulfillmentCost =
+        fulfillmentRaw !== undefined ? Math.max(0, toNum(fulfillmentRaw, 0)) : 0;
+      const shippingCost =
+        shippingRaw !== undefined ? Math.max(0, toNum(shippingRaw, 0)) : 0;
+      const vatRatePct = vatRaw !== undefined ? Math.max(0, toNum(vatRaw, 15)) : 15;
+      const adCostPerUnit =
+        adCostRaw !== undefined ? Math.max(0, toNum(adCostRaw, 0)) : 0;
+      const minMarginPct =
+        minMarginRaw !== undefined ? Math.max(0, toNum(minMarginRaw, 10)) : 10;
+      const msrp =
+        msrpRaw !== undefined ? Math.max(0, toNum(msrpRaw, 0)) : 0;
+
+      const buyBoxPrice = buyBoxRaw !== undefined ? Math.max(0, toNum(buyBoxRaw, 0)) : null;
+      const buyBoxOwned =
+        buyBoxOwnedRaw !== undefined
+          ? toBool(buyBoxOwnedRaw, true)
+          : buyBoxPrice === null || sellingPrice <= 0
+            ? true
+            : sellingPrice <= buyBoxPrice * 1.01;
 
       const statusRaw = pick('listing_status', 'offer_status', 'status', 'state');
-      const listingStatus = parseListingStatus(statusRaw ? String(statusRaw) : undefined, stockOnHand);
+      const imageCountRaw = pick('image_count', 'images', 'num_images');
+      const titleLengthRaw = pick('title_length');
+      const hasBrandRaw = pick('has_brand_attribute', 'has_brand', 'brand_ok');
+      const hasBarcodeRaw = pick('has_barcode_gtin', 'has_gtin', 'has_ean', 'barcode_ok');
+      const attrRaw = pick('attribute_completion_pct', 'completeness_pct');
+      const categoryCompliantRaw = pick('category_compliant', 'compliance_ok');
+      const descCharsRaw = pick('description_chars', 'desc_length');
 
-      const imageCount = Math.max(0, Math.round(toNum(pick('image_count', 'images', 'num_images'), 5)));
-      const titleLength = Math.max(title.length, Math.round(toNum(pick('title_length'), title.length)));
-      const hasBrandAttribute = toBool(pick('has_brand_attribute', 'has_brand', 'brand_ok'), true);
-      const hasBarcodeGtin = toBool(pick('has_barcode_gtin', 'has_gtin', 'has_ean', 'barcode_ok'), true);
-      const attributeCompletionPct = Math.min(100, Math.max(0, Math.round(toNum(pick('attribute_completion_pct', 'completeness_pct'), 92))));
-      const categoryCompliant = toBool(pick('category_compliant', 'compliance_ok'), true);
-      const descriptionChars = Math.max(0, Math.round(toNum(pick('description_chars', 'desc_length'), 480)));
-      const reviewRating = Math.min(5, Math.max(1, toNum(pick('review_rating', 'rating'), 4.5)));
-      const returnRatePct = Math.max(0, toNum(pick('return_rate_pct', 'returns_pct', 'return_rate'), 2.2));
-      const poFillRatePct = Math.min(100, Math.max(0, toNum(pick('po_fill_rate_pct', 'fill_rate_pct'), 96)));
+      const hasCatalogData =
+        rawTitle !== undefined ||
+        rawCategory !== undefined ||
+        rawCollection !== undefined ||
+        statusRaw !== undefined ||
+        imageCountRaw !== undefined ||
+        hasBrandRaw !== undefined ||
+        hasBarcodeRaw !== undefined ||
+        attrRaw !== undefined ||
+        categoryCompliantRaw !== undefined ||
+        descCharsRaw !== undefined;
+
+      const listingStatus =
+        statusRaw !== undefined
+          ? parseListingStatus(String(statusRaw), stockRaw !== undefined ? stockOnHand : undefined)
+          : 'active';
+
+      const imageCount =
+        imageCountRaw !== undefined ? Math.max(0, Math.round(toNum(imageCountRaw, 0))) : 0;
+      const titleLength =
+        titleLengthRaw !== undefined
+          ? Math.max(title.length, Math.round(toNum(titleLengthRaw, title.length)))
+          : title.length;
+      const hasBrandAttribute =
+        hasBrandRaw !== undefined ? toBool(hasBrandRaw, true) : true;
+      const hasBarcodeGtin =
+        hasBarcodeRaw !== undefined ? toBool(hasBarcodeRaw, true) : true;
+      const attributeCompletionPct =
+        attrRaw !== undefined
+          ? Math.min(100, Math.max(0, Math.round(toNum(attrRaw, 100))))
+          : 100;
+      const categoryCompliant =
+        categoryCompliantRaw !== undefined ? toBool(categoryCompliantRaw, true) : true;
+      const descriptionChars =
+        descCharsRaw !== undefined ? Math.max(0, Math.round(toNum(descCharsRaw, 0))) : 0;
+      const reviewRating =
+        reviewRatingRaw !== undefined
+          ? Math.min(5, Math.max(1, toNum(reviewRatingRaw, 0)))
+          : 0;
+      const returnRatePct =
+        returnRateRaw !== undefined ? Math.max(0, toNum(returnRateRaw, 0)) : 0;
+      const poFillRaw = pick('po_fill_rate_pct', 'fill_rate_pct');
+      const poFillRatePct =
+        poFillRaw !== undefined ? Math.min(100, Math.max(0, toNum(poFillRaw, 100))) : 100;
       const asnComplianceOk = toBool(pick('asn_compliance_ok', 'asn_ok'), true);
-      const chargebackRiskAmount = Math.max(0, toNum(pick('chargeback_risk_amount', 'chargeback_risk'), 0));
-      const dispatchSlaBreachPct = Math.max(0, toNum(pick('dispatch_sla_breach_pct', 'late_dispatch_pct'), 1.2));
-      const syncLatencyMinutes = Math.max(0, Math.round(toNum(pick('sync_latency_minutes', 'sync_lag_min'), 10)));
+      const chargebackRiskAmount = Math.max(
+        0,
+        toNum(pick('chargeback_risk_amount', 'chargeback_risk'), 0),
+      );
+      const dispatchSlaBreachPct =
+        dispatchSlaRaw !== undefined ? Math.max(0, toNum(dispatchSlaRaw, 0)) : 0;
+      const syncLatencyMinutes = Math.max(
+        0,
+        Math.round(toNum(pick('sync_latency_minutes', 'sync_lag_min'), 0)),
+      );
 
       return {
         sku,
@@ -285,6 +386,10 @@ export function normalizePayloadToUnifiedRecords(
         dispatchSlaBreachPct: Number(dispatchSlaBreachPct.toFixed(1)),
         syncLatencyMinutes,
         lastSyncedAt: String(pick('last_synced_at') ?? nowIso),
+        hasCatalogData,
+        hasInventoryData,
+        hasOrdersData,
+        hasPricingData,
       };
     });
 }
@@ -1064,5 +1169,9 @@ export const DEFAULT_MERCHANT_RECORDS: UnifiedSkuRecord[] = RAW_DEFAULT_MERCHANT
     vatRatePct: 15,
     adCostPerUnit: 0,
     minMarginPct: 10,
+    hasCatalogData: true,
+    hasInventoryData: true,
+    hasOrdersData: true,
+    hasPricingData: true,
   }),
 );

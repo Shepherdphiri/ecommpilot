@@ -112,6 +112,12 @@ export interface UnifiedSkuRecord {
   dispatchSlaBreachPct: number;
   syncLatencyMinutes: number;
   lastSyncedAt: string;
+
+  // Slot presence flags prevent unuploaded zero/placeholder fields from triggering false diagnostics
+  hasCatalogData?: boolean;
+  hasInventoryData?: boolean;
+  hasOrdersData?: boolean;
+  hasPricingData?: boolean;
 }
 
 export interface UnitEconomicsBreakdown {
@@ -594,17 +600,31 @@ export interface PendingInviteRecord {
   invitedAt: string;
 }
 
+export interface PendingUserInvite {
+  id: string;
+  workspaceId: string;
+  workspaceName: string;
+  workspaceCurrency: CurrencyCode;
+  email: string;
+  role: TeamRole;
+  invitedByEmail: string;
+  createdAt: string;
+  expiresAt?: string | null;
+}
+
 export type WorkspaceAuditAction =
   | 'user_invited'
   | 'invite_resent'
   | 'invite_cancelled'
   | 'invite_accepted'
+  | 'invite_declined'
   | 'role_changed'
   | 'access_suspended'
   | 'access_reactivated'
   | 'access_removed'
   | 'workspace_created'
-  | 'workspace_updated';
+  | 'workspace_updated'
+  | 'upload_processed';
 
 export interface WorkspaceAuditRecord {
   id: string;
@@ -646,6 +666,7 @@ export interface SaaSWorkspaceState {
   teamMembers: TeamMemberRecord[];
   pendingInvites: PendingInviteRecord[];
   auditLogs: WorkspaceAuditRecord[];
+  totalAuditLogs?: number;
   onboarding: OnboardingState;
 }
 

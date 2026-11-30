@@ -1,5 +1,5 @@
 import { corsHeaders, handleCorsPreflight } from '../_shared/cors.ts';
-import { requireWorkspaceAuth, ResponseError } from '../_shared/supabase.ts';
+import { isSafeWorkspaceStoragePath, requireWorkspaceAuth, ResponseError } from '../_shared/supabase.ts';
 import { buildWarRoomSnapshotFromDb } from '../_shared/warRoomBuilder.ts';
 
 function escapeHtml(str: string): string {
@@ -23,7 +23,7 @@ Deno.serve(async (req: Request) => {
       : 'executive_pdf';
 
     const auth = await requireWorkspaceAuth(req, workspaceId);
-    const snapshot = await buildWarRoomSnapshotFromDb(auth.adminClient, workspaceId);
+    const snapshot = await buildWarRoomSnapshotFromDb(auth.adminClient, auth.workspaceId);
 
     const scopedDecisions =
       rolePack === 'all' || rolePack === 'Executive'
@@ -88,7 +88,11 @@ Deno.serve(async (req: Request) => {
 </html>`;
 
     const safePack = rolePack.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
-    const storagePath = `${workspaceId}/reports/${Date.now()}_${safePack}.html`;
+    const storagePath = `${auth.workspaceId}/reports/${Date.now()}_${safePack}.html`;
+    if (!isSafeWorkspaceStoragePath(auth.workspaceId, storagePath)) {
+      throw new ResponseError('Invalid report storage path.', 400);
+    }
+
     const fileBytes = new TextEncoder().encode(htmlDocument);
 
     const { error: uploadErr } = await auth.adminClient.storage
@@ -100,7 +104,7 @@ Deno.serve(async (req: Request) => {
     const { data: reportRow, error: insErr } = await auth.adminClient
       .from('reports')
       .insert({
-        workspace_id: workspaceId,
+        workspace_id: auth.workspaceId,
         report_type: reportType,
         role_pack: rolePack,
         title: `${snapshot.merchantName} — ${rolePack} Execution Packet (${snapshot.todayDate})`,

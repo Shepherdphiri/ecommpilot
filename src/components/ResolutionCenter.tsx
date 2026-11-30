@@ -39,7 +39,11 @@ interface ResolutionCenterProps {
       issueResolvedConfirmed?: boolean;
     },
   ) => Promise<void>;
+  canWriteOperations?: boolean;
 }
+
+const MAX_EVIDENCE_BYTES = 50 * 1024 * 1024;
+const TABLE_PAGE_SIZE = 50;
 
 export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
   tasks,
@@ -53,6 +57,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
   onSaveProgress,
   onRecommendationFeedback,
   onValidateRecommendation,
+  canWriteOperations = true,
 }) => {
   const activeTasks = tasks.filter((t) => t.status !== 'Resolved' && t.status !== 'Cancelled');
   const selectedTask =
@@ -72,6 +77,8 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
   const [validatingId, setValidatingId] = useState<string | null>(null);
   const [validateAmount, setValidateAmount] = useState<number>(0);
   const [validateNotes, setValidateNotes] = useState('');
+  const [learningPage, setLearningPage] = useState(1);
+  const [ledgerPage, setLedgerPage] = useState(1);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -79,7 +86,8 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
     setNotes(selectedTask.notes || '');
     setEvidenceFileName(selectedTask.evidenceFileName);
     setEvidenceFile(undefined);
-    setRecoveredAmount(selectedTask.recoveredRevenueActual ?? selectedTask.recoverableRevenue);
+    setRecoveredAmount(Math.max(0, selectedTask.recoveredRevenueActual ?? selectedTask.recoverableRevenue));
+    setResolutionHours(6);
     setCompletedSteps(
       selectedTask.playbook.steps.filter((s) => s.completed).map((s) => s.stepNumber),
     );
@@ -108,6 +116,10 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
 
   const handleEvidencePick = (file: File | undefined) => {
     if (!file) return;
+    if (file.size > MAX_EVIDENCE_BYTES) {
+      setErrorMsg('Evidence attachment exceeds the 50 MB size limit.');
+      return;
+    }
     setEvidenceFileName(file.name);
     setEvidenceFile(file);
   };
@@ -118,14 +130,16 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
     setStatusMessage(null);
     setErrorMsg(null);
     try {
+      const safeRecovered = Math.max(0, Number(recoveredAmount) || 0);
+      const safeHours = Math.max(1, Number(resolutionHours) || 1);
       await onResolveTask(selectedTask.taskId, {
         status: 'Resolved',
         notes: notes || `Executed ${selectedTask.playbook.title}`,
         evidenceFileName,
         evidenceFile,
         completedStepNumbers: selectedTask.playbook.steps.map((s) => s.stepNumber),
-        recoveredRevenueActual: recoveredAmount,
-        resolutionHoursOverride: resolutionHours,
+        recoveredRevenueActual: safeRecovered,
+        resolutionHoursOverride: safeHours,
       });
       setEvidenceFile(undefined);
       setStatusMessage(
@@ -287,9 +301,10 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                       >
                         <input
                           type="checkbox"
+                          disabled={!canWriteOperations}
                           checked={checked}
                           onChange={() => handleToggleStep(step.stepNumber)}
-                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700"
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 disabled:opacity-50"
                         />
                         <span className={checked ? 'text-slate-400 line-through' : 'text-slate-900'}>
                           <span className="font-semibold">Step {step.stepNumber}:</span>{' '}
@@ -311,9 +326,11 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                   <input
                     id="res-recovered"
                     type="number"
+                    min={0}
+                    disabled={!canWriteOperations}
                     value={recoveredAmount}
-                    onChange={(e) => setRecoveredAmount(Number(e.target.value) || 0)}
-                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold tabular-nums text-slate-900 focus:border-blue-700 focus:outline-none"
+                    onChange={(e) => setRecoveredAmount(Math.max(0, Number(e.target.value) || 0))}
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold tabular-nums text-slate-900 focus:border-blue-700 focus:outline-none disabled:bg-slate-50"
                   />
                   {selectedTask.recoverableRevenue > 0 && (
                     <div className="mt-1 text-[11px] tabular-nums text-slate-500">
@@ -373,8 +390,9 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                 />
                 <button
                   type="button"
+                  disabled={!canWriteOperations}
                   onClick={() => fileInputRef.current?.click()}
-                  className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                  className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
                 >
                   Upload Evidence
                 </button>
@@ -404,7 +422,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                 <button
                   type="button"
                   onClick={handleSaveNotes}
-                  disabled={saving}
+                  disabled={!canWriteOperations || saving}
                   className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
                 >
                   Save Notes &amp; Progress
@@ -413,7 +431,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                   <button
                     type="button"
                     onClick={handleMarkFixed}
-                    disabled={saving}
+                    disabled={!canWriteOperations || saving}
                     className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
                   >
                     <ShieldCheck className="h-4 w-4" />
@@ -455,8 +473,12 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                     No resolved outcomes recorded yet. Mark an execution task fixed above to record verified recovery in the Historical Learning Engine.
                   </td>
                 </tr>
-              ) : (
-                learningHistory.map((lrn) => (
+              ) : (() => {
+                const totalLrnPages = Math.max(1, Math.ceil(learningHistory.length / TABLE_PAGE_SIZE));
+                const safeLrnPage = Math.min(learningPage, totalLrnPages);
+                return learningHistory
+                  .slice((safeLrnPage - 1) * TABLE_PAGE_SIZE, safeLrnPage * TABLE_PAGE_SIZE)
+                  .map((lrn) => (
                   <tr key={lrn.id} className="align-top hover:bg-slate-50/70">
                     <td className="px-6 py-4">
                       <div className="text-sm font-bold text-slate-900">{lrn.issueType}</div>
@@ -488,11 +510,42 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                       )}
                     </td>
                   </tr>
-                ))
-              )}
+                ));
+              })()}
             </tbody>
           </table>
         </div>
+        {learningHistory.length > TABLE_PAGE_SIZE && (() => {
+          const totalLrnPages = Math.ceil(learningHistory.length / TABLE_PAGE_SIZE);
+          const safeLrnPage = Math.min(learningPage, totalLrnPages);
+          return (
+            <div className="flex items-center justify-between border-t border-slate-200 px-6 py-3 text-xs text-slate-600">
+              <span className="tabular-nums">
+                Showing {(safeLrnPage - 1) * TABLE_PAGE_SIZE + 1}–
+                {Math.min(safeLrnPage * TABLE_PAGE_SIZE, learningHistory.length)} of {learningHistory.length} outcomes
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safeLrnPage <= 1}
+                  onClick={() => setLearningPage((p) => Math.max(1, p - 1))}
+                  className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Previous
+                </button>
+                <span className="tabular-nums">Page {safeLrnPage} / {totalLrnPages}</span>
+                <button
+                  type="button"
+                  disabled={safeLrnPage >= totalLrnPages}
+                  onClick={() => setLearningPage((p) => Math.min(totalLrnPages, p + 1))}
+                  className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </section>
       {/* Recommendation Accuracy, Validation Funnel & Continuous Improvement */}
       <section className="rounded-xl border border-slate-200 bg-white">
@@ -671,7 +724,12 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
-              {recommendationLedger.map((entry) => (
+              {(() => {
+                const totalLedgerPages = Math.max(1, Math.ceil(recommendationLedger.length / TABLE_PAGE_SIZE));
+                const safeLedgerPage = Math.min(ledgerPage, totalLedgerPages);
+                return recommendationLedger
+                  .slice((safeLedgerPage - 1) * TABLE_PAGE_SIZE, safeLedgerPage * TABLE_PAGE_SIZE)
+                  .map((entry) => (
                 <tr key={entry.decisionId} className="align-top hover:bg-slate-50/70">
                   <td className="px-6 py-3.5">
                     <div className="font-bold text-slate-900">{entry.issue}</div>
@@ -737,7 +795,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                     {entry.status === 'rejected' ? (
                       <button
                         type="button"
-                        disabled={validationBusyId === entry.decisionId}
+                        disabled={!canWriteOperations || validationBusyId === entry.decisionId}
                         onClick={async () => {
                           setValidationError(null);
                           setValidationBusyId(entry.decisionId);
@@ -761,8 +819,9 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                       <div className="flex flex-col items-end gap-1.5">
                         <input
                           type="number"
+                          min={0}
                           value={validateAmount}
-                          onChange={(e) => setValidateAmount(Number(e.target.value) || 0)}
+                          onChange={(e) => setValidateAmount(Math.max(0, Number(e.target.value) || 0))}
                           className="w-28 rounded border border-slate-300 px-2 py-1 text-xs tabular-nums"
                         />
                         <input
@@ -775,13 +834,13 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                         <div className="flex gap-1.5">
                           <button
                             type="button"
-                            disabled={validationBusyId === entry.decisionId}
+                            disabled={!canWriteOperations || validationBusyId === entry.decisionId}
                             onClick={async () => {
                               setValidationError(null);
                               setValidationBusyId(entry.decisionId);
                               try {
                                 await onValidateRecommendation(entry.decisionId, {
-                                  verifiedRevenueRecovered: validateAmount,
+                                  verifiedRevenueRecovered: Math.max(0, Number(validateAmount) || 0),
                                   validationNotes: validateNotes,
                                   issueResolvedConfirmed: true,
                                 });
@@ -813,6 +872,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                     ) : (
                       <button
                         type="button"
+                        disabled={!canWriteOperations}
                         onClick={() => {
                           setValidatingId(entry.decisionId);
                           setValidateAmount(
@@ -822,17 +882,49 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                           );
                           setValidateNotes(entry.validationNotes || '');
                         }}
-                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-50"
+                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-50 disabled:opacity-50"
                       >
                         {entry.status === 'verified' ? 'Re-validate' : 'Verify Outcome'}
                       </button>
                     )}
                   </td>
                 </tr>
-              ))}
+              ));
+              })()}
             </tbody>
           </table>
         </div>
+        {recommendationLedger.length > TABLE_PAGE_SIZE && (() => {
+          const totalLedgerPages = Math.ceil(recommendationLedger.length / TABLE_PAGE_SIZE);
+          const safeLedgerPage = Math.min(ledgerPage, totalLedgerPages);
+          return (
+            <div className="flex items-center justify-between border-t border-slate-200 px-6 py-3 text-xs text-slate-600">
+              <span className="tabular-nums">
+                Showing {(safeLedgerPage - 1) * TABLE_PAGE_SIZE + 1}–
+                {Math.min(safeLedgerPage * TABLE_PAGE_SIZE, recommendationLedger.length)} of {recommendationLedger.length} recommendations
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safeLedgerPage <= 1}
+                  onClick={() => setLedgerPage((p) => Math.max(1, p - 1))}
+                  className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Previous
+                </button>
+                <span className="tabular-nums">Page {safeLedgerPage} / {totalLedgerPages}</span>
+                <button
+                  type="button"
+                  disabled={safeLedgerPage >= totalLedgerPages}
+                  onClick={() => setLedgerPage((p) => Math.min(totalLedgerPages, p + 1))}
+                  className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </section>
     </div>
   );

@@ -248,17 +248,36 @@ export const MarketplaceCommandCenter: React.FC<MarketplaceCommandCenterProps> =
       })()}
 
       {/* Channel Decisions & Playbooks */}
-      {filteredDecisions.length === 0 ? (
-        <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
-          <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-600" />
-          <h3 className="mt-3 text-base font-semibold text-slate-900">
-            No open execution blockers in {selectedFocus === 'all' ? meta.name : selectedFocus}
-          </h3>
-          <p className="mt-1 text-xs text-slate-500">
-            Switch focus area or upload missing {meta.shortName} exports in Data Centers to unlock additional diagnostics.
-          </p>
-        </div>
-      ) : (
+      {filteredDecisions.length === 0 ? (() => {
+        const channelDc = snapshot.dataCenters.find((d) => d.channel === selectedChannel);
+        const channelHasNoUploads = !channelDc || channelDc.uploadedCount === 0;
+        return (
+          <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
+            <CheckCircle2
+              className={`mx-auto h-8 w-8 ${channelHasNoUploads ? 'text-blue-700' : 'text-emerald-600'}`}
+            />
+            <h3 className="mt-3 text-base font-semibold text-slate-900">
+              {channelHasNoUploads && channelDecisions.length === 0
+                ? `No ${meta.shortName} exports uploaded yet`
+                : `No open execution blockers in ${selectedFocus === 'all' ? meta.name : selectedFocus}`}
+            </h3>
+            <p className="mt-1 text-xs text-slate-500">
+              {channelHasNoUploads && channelDecisions.length === 0
+                ? `Upload ${meta.shortName} CSV or JSON exports in Data Centers to activate ${meta.shortName} diagnostics.`
+                : `Switch focus area or upload missing ${meta.shortName} exports in Data Centers to unlock additional diagnostics.`}
+            </p>
+            {channelHasNoUploads && channelDecisions.length === 0 && (
+              <button
+                type="button"
+                onClick={onNavigateUpload}
+                className="mt-4 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800"
+              >
+                Upload {meta.shortName} Exports
+              </button>
+            )}
+          </div>
+        );
+      })() : (
         <div className="space-y-4">
           {filteredDecisions.map((dec) => {
             const task = channelTasks.find((t) => t.decisionId === dec.id);

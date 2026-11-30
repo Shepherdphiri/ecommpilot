@@ -449,14 +449,107 @@ export function evaluateDataCenters(
   });
 }
 
-function hasKey(row: Record<string, unknown>, ...keys: string[]): boolean {
-  const norm = Object.keys(row).map((k) => k.trim().toLowerCase().replace(/[\s-]+/g, '_'));
-  return keys.some((k) => norm.includes(k));
+function hasNonEmptyKey(row: Record<string, unknown>, ...keys: string[]): boolean {
+  for (const [rawKey, val] of Object.entries(row)) {
+    const k = rawKey.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (keys.includes(k) && val !== undefined && val !== null && String(val).trim() !== '') {
+      return true;
+    }
+  }
+  return false;
+}
+
+type SlotFieldGroup = 'catalog' | 'inventory' | 'orders' | 'pricing' | 'vendor_edi';
+
+function getOwnedGroupsForSlot(slotId: MarketplaceFeedSlotId): Set<SlotFieldGroup> {
+  switch (slotId) {
+    case 'shopify_products':
+    case 'makro_products':
+      return new Set(['catalog', 'pricing']);
+    case 'takealot_offers':
+      return new Set(['catalog', 'pricing']);
+    case 'amazon_listings':
+    case 'leroy_products':
+      return new Set(['catalog']);
+    case 'shopify_inventory':
+    case 'takealot_inventory':
+    case 'amazon_fba_inventory':
+    case 'makro_inventory':
+      return new Set(['inventory']);
+    case 'leroy_inventory':
+      return new Set(['inventory', 'pricing']);
+    case 'shopify_orders':
+    case 'takealot_sales':
+    case 'amazon_orders':
+    case 'makro_orders':
+    case 'leroy_orders':
+      return new Set(['orders']);
+    case 'amazon_pricing':
+      return new Set(['pricing']);
+    case 'amazon_vendor_edi':
+      return new Set(['catalog', 'inventory', 'orders', 'pricing', 'vendor_edi']);
+  }
+}
+
+function createEmptySlotRecord(
+  sku: string,
+  channel: ChannelId,
+  sourceOrigin: DataSourceOrigin,
+  lastSyncedAt: string,
+): UnifiedSkuRecord {
+  return {
+    sku,
+    title: '',
+    category: '',
+    collection: '',
+    channel,
+    sourceOrigin,
+    stockOnHand: 0,
+    reservedStock: 0,
+    inboundStock: 0,
+    recommendedReorderQty: 0,
+    leadTimeDays: 14,
+    dailyVelocity: 0,
+    velocityChange14dPct: 0,
+    unitsSold30d: 0,
+    sellingPrice: 0,
+    unitCost: 0,
+    marketplaceFeePct: MARKETPLACE_COMMAND_CENTERS[channel].defaultFeePct,
+    fulfillmentCost: 0,
+    shippingCost: 0,
+    vatRatePct: 15,
+    adCostPerUnit: 0,
+    minMarginPct: 10,
+    msrp: 0,
+    buyBoxPrice: null,
+    buyBoxOwned: true,
+    listingStatus: 'active',
+    imageCount: 0,
+    titleLength: 0,
+    hasBrandAttribute: true,
+    hasBarcodeGtin: true,
+    attributeCompletionPct: 100,
+    categoryCompliant: true,
+    descriptionChars: 0,
+    reviewRating: 0,
+    returnRatePct: 0,
+    poFillRatePct: 100,
+    asnComplianceOk: true,
+    chargebackRiskAmount: 0,
+    dispatchSlaBreachPct: 0,
+    syncLatencyMinutes: 0,
+    lastSyncedAt,
+    hasCatalogData: false,
+    hasInventoryData: false,
+    hasOrdersData: false,
+    hasPricingData: false,
+  };
 }
 
 /**
  * Merges a slot-specific export (e.g., Shopify Orders Export, Takealot Offers Export, Amazon Pricing Report)
- * into existing catalog records by SKU + Channel so partial multi-file uploads combine cleanly.
+ * into existing catalog records by SKU + Channel using strict field ownership.
+ * Never overwrites fields belonging to other slots and never injects fake values for absent columns.
  */
 export function mergeSlotPayloadIntoRecords(
   existingRecords: UnifiedSkuRecord[],
@@ -467,6 +560,7 @@ export function mergeSlotPayloadIntoRecords(
   const def = getSlotDefinition(slotId);
   if (!def) return existingRecords;
 
+  const owned = getOwnedGroupsForSlot(slotId);
   const incoming = normalizePayloadToUnifiedRecords(rawRows, sourceOrigin, def.channel);
   const map = new Map<string, UnifiedSkuRecord>();
   for (const rec of existingRecords) {
@@ -478,83 +572,181 @@ export function mergeSlotPayloadIntoRecords(
     const key = `${def.channel}::${inc.sku}`;
     const prev = map.get(key);
 
-    if (!prev) {
-      map.set(key, { ...inc, channel: def.channel });
-      return;
-    }
+    const merged: UnifiedSkuRecord = prev
+      ? { ...prev, sourceOrigin, lastSyncedAt: inc.lastSyncedAt }
+      : createEmptySlotRecord(inc.sku, def.channel, sourceOrigin, inc.lastSyncedAt);
 
-    const merged: UnifiedSkuRecord = { ...prev, sourceOrigin, lastSyncedAt: inc.lastSyncedAt };
-
-    // Product / Listing / Offer / Feed metadata slots
-    if (
-      slotId.endsWith('_products') ||
-      slotId === 'takealot_offers' ||
-      slotId === 'amazon_listings' ||
-      slotId === 'amazon_vendor_edi'
-    ) {
-      if (hasKey(raw, 'title', 'product_title', 'name', 'product_name', 'item_name')) {
+    if (owned.has('catalog')) {
+      merged.hasCatalogData = true;
+      if (hasNonEmptyKey(raw, 'title', 'product_title', 'name', 'product_name', 'item_name')) {
         merged.title = inc.title;
         merged.titleLength = inc.titleLength;
       }
-      if (hasKey(raw, 'category', 'department', 'product_type', 'vertical')) merged.category = inc.category;
-      if (hasKey(raw, 'collection', 'merch_collection', 'storefront_collection')) merged.collection = inc.collection;
-      if (hasKey(raw, 'listing_status', 'offer_status', 'status', 'state')) merged.listingStatus = inc.listingStatus;
-      if (hasKey(raw, 'selling_price', 'price', 'offer_price', 'retail_price')) merged.sellingPrice = inc.sellingPrice;
-      if (hasKey(raw, 'msrp', 'rrp', 'list_price')) merged.msrp = inc.msrp;
-      if (hasKey(raw, 'image_count', 'images', 'num_images')) merged.imageCount = inc.imageCount;
-      if (hasKey(raw, 'has_brand_attribute', 'has_brand', 'brand_ok')) merged.hasBrandAttribute = inc.hasBrandAttribute;
-      if (hasKey(raw, 'has_barcode_gtin', 'has_gtin', 'has_ean', 'barcode_ok')) merged.hasBarcodeGtin = inc.hasBarcodeGtin;
-      if (hasKey(raw, 'attribute_completion_pct', 'completeness_pct')) merged.attributeCompletionPct = inc.attributeCompletionPct;
-      if (hasKey(raw, 'category_compliant', 'compliance_ok')) merged.categoryCompliant = inc.categoryCompliant;
-      if (hasKey(raw, 'buy_box_price', 'buybox_price', 'competitor_price', 'lowest_offer')) merged.buyBoxPrice = inc.buyBoxPrice;
-      if (hasKey(raw, 'buy_box_owned', 'owns_buy_box', 'buybox_won')) merged.buyBoxOwned = inc.buyBoxOwned;
+      if (hasNonEmptyKey(raw, 'category', 'department', 'product_type', 'vertical')) merged.category = inc.category;
+      if (hasNonEmptyKey(raw, 'collection', 'merch_collection', 'storefront_collection')) merged.collection = inc.collection;
+      if (hasNonEmptyKey(raw, 'listing_status', 'offer_status', 'status', 'state')) merged.listingStatus = inc.listingStatus;
+      if (hasNonEmptyKey(raw, 'image_count', 'images', 'num_images')) merged.imageCount = inc.imageCount;
+      if (hasNonEmptyKey(raw, 'description_chars', 'desc_length')) merged.descriptionChars = inc.descriptionChars;
+      if (hasNonEmptyKey(raw, 'has_brand_attribute', 'has_brand', 'brand_ok')) merged.hasBrandAttribute = inc.hasBrandAttribute;
+      if (hasNonEmptyKey(raw, 'has_barcode_gtin', 'has_gtin', 'has_ean', 'barcode_ok')) merged.hasBarcodeGtin = inc.hasBarcodeGtin;
+      if (hasNonEmptyKey(raw, 'attribute_completion_pct', 'completeness_pct')) merged.attributeCompletionPct = inc.attributeCompletionPct;
+      if (hasNonEmptyKey(raw, 'category_compliant', 'compliance_ok')) merged.categoryCompliant = inc.categoryCompliant;
     }
 
-    // Inventory / FBA Inventory slots
-    if (slotId.endsWith('_inventory') || slotId === 'amazon_vendor_edi') {
-      if (hasKey(raw, 'stock_on_hand', 'stock', 'current_stock', 'inventory', 'qty', 'quantity', 'available')) {
+    if (owned.has('inventory')) {
+      merged.hasInventoryData = true;
+      if (hasNonEmptyKey(raw, 'stock_on_hand', 'stock', 'current_stock', 'inventory', 'qty', 'quantity', 'available')) {
         merged.stockOnHand = inc.stockOnHand;
       }
-      if (hasKey(raw, 'reserved_stock', 'reserved')) merged.reservedStock = inc.reservedStock;
-      if (hasKey(raw, 'inbound_stock', 'inbound', 'on_order', 'po_qty')) merged.inboundStock = inc.inboundStock;
-      if (hasKey(raw, 'lead_time_days', 'lead_time', 'replenishment_days')) merged.leadTimeDays = inc.leadTimeDays;
-      if (hasKey(raw, 'recommended_reorder_qty', 'reorder_qty')) merged.recommendedReorderQty = inc.recommendedReorderQty;
-      if (hasKey(raw, 'unit_cost', 'cost', 'cogs', 'landed_cost')) merged.unitCost = inc.unitCost;
-      if (hasKey(raw, 'selling_price', 'price', 'offer_price', 'retail_price')) merged.sellingPrice = inc.sellingPrice;
+      if (hasNonEmptyKey(raw, 'reserved_stock', 'reserved')) merged.reservedStock = inc.reservedStock;
+      if (hasNonEmptyKey(raw, 'inbound_stock', 'inbound', 'on_order', 'po_qty')) merged.inboundStock = inc.inboundStock;
+      if (hasNonEmptyKey(raw, 'lead_time_days', 'lead_time', 'replenishment_days')) merged.leadTimeDays = inc.leadTimeDays;
+      if (hasNonEmptyKey(raw, 'recommended_reorder_qty', 'reorder_qty')) merged.recommendedReorderQty = inc.recommendedReorderQty;
+      if (hasNonEmptyKey(raw, 'unit_cost', 'cost', 'cogs', 'landed_cost')) merged.unitCost = inc.unitCost;
     }
 
-    // Orders / Sales slots
-    if (slotId.endsWith('_orders') || slotId === 'takealot_sales' || slotId === 'amazon_vendor_edi') {
-      if (hasKey(raw, 'daily_velocity', 'velocity', 'avg_daily_sales', 'units_per_day', 'units_sold_30d', 'sales_30d', 'monthly_units', 'orders_30d')) {
+    if (owned.has('orders')) {
+      merged.hasOrdersData = true;
+      if (
+        hasNonEmptyKey(
+          raw,
+          'daily_velocity',
+          'velocity',
+          'avg_daily_sales',
+          'units_per_day',
+          'units_sold_30d',
+          'sales_30d',
+          'monthly_units',
+          'orders_30d',
+        )
+      ) {
         merged.dailyVelocity = inc.dailyVelocity;
         merged.unitsSold30d = inc.unitsSold30d;
       }
-      if (hasKey(raw, 'velocity_change_14d_pct', 'velocity_change')) merged.velocityChange14dPct = inc.velocityChange14dPct;
-      if (hasKey(raw, 'return_rate_pct', 'returns_pct', 'return_rate')) merged.returnRatePct = inc.returnRatePct;
-      if (hasKey(raw, 'review_rating', 'rating')) merged.reviewRating = inc.reviewRating;
-      if (hasKey(raw, 'dispatch_sla_breach_pct', 'late_dispatch_pct')) merged.dispatchSlaBreachPct = inc.dispatchSlaBreachPct;
+      if (hasNonEmptyKey(raw, 'velocity_change_14d_pct', 'velocity_change')) merged.velocityChange14dPct = inc.velocityChange14dPct;
+      if (hasNonEmptyKey(raw, 'return_rate_pct', 'returns_pct', 'return_rate')) merged.returnRatePct = inc.returnRatePct;
+      if (hasNonEmptyKey(raw, 'review_rating', 'rating')) merged.reviewRating = inc.reviewRating;
+      if (hasNonEmptyKey(raw, 'dispatch_sla_breach_pct', 'late_dispatch_pct')) merged.dispatchSlaBreachPct = inc.dispatchSlaBreachPct;
     }
 
-    // Amazon Pricing Report slot
-    if (slotId === 'amazon_pricing') {
-      if (hasKey(raw, 'selling_price', 'price', 'offer_price', 'retail_price')) merged.sellingPrice = inc.sellingPrice;
-      if (hasKey(raw, 'buy_box_price', 'buybox_price', 'competitor_price', 'lowest_offer')) merged.buyBoxPrice = inc.buyBoxPrice;
-      if (hasKey(raw, 'buy_box_owned', 'owns_buy_box', 'buybox_won')) merged.buyBoxOwned = inc.buyBoxOwned;
-      if (hasKey(raw, 'msrp', 'rrp', 'list_price')) merged.msrp = inc.msrp;
-      if (hasKey(raw, 'marketplace_fee_pct', 'fee_pct', 'commission_pct')) merged.marketplaceFeePct = inc.marketplaceFeePct;
+    if (owned.has('pricing')) {
+      if (
+        hasNonEmptyKey(
+          raw,
+          'selling_price',
+          'price',
+          'offer_price',
+          'retail_price',
+          'buy_box_price',
+          'buybox_price',
+          'competitor_price',
+          'lowest_offer',
+          'msrp',
+          'rrp',
+          'list_price',
+          'unit_cost',
+          'cost',
+          'cogs',
+          'landed_cost',
+        )
+      ) {
+        merged.hasPricingData = true;
+      }
+      if (hasNonEmptyKey(raw, 'selling_price', 'price', 'offer_price', 'retail_price')) merged.sellingPrice = inc.sellingPrice;
+      if (hasNonEmptyKey(raw, 'buy_box_price', 'buybox_price', 'competitor_price', 'lowest_offer')) merged.buyBoxPrice = inc.buyBoxPrice;
+      if (hasNonEmptyKey(raw, 'buy_box_owned', 'owns_buy_box', 'buybox_won')) merged.buyBoxOwned = inc.buyBoxOwned;
+      if (hasNonEmptyKey(raw, 'msrp', 'rrp', 'list_price')) merged.msrp = inc.msrp;
+      if (hasNonEmptyKey(raw, 'marketplace_fee_pct', 'fee_pct', 'commission_pct')) merged.marketplaceFeePct = inc.marketplaceFeePct;
+      if (hasNonEmptyKey(raw, 'fulfillment_cost', 'pick_pack_cost')) merged.fulfillmentCost = inc.fulfillmentCost;
+      if (hasNonEmptyKey(raw, 'shipping_cost', 'courier_cost', 'freight_cost')) merged.shippingCost = inc.shippingCost;
+      if (hasNonEmptyKey(raw, 'vat_rate_pct', 'vat_pct', 'tax_pct')) merged.vatRatePct = inc.vatRatePct;
+      if (hasNonEmptyKey(raw, 'ad_cost_per_unit', 'ad_cost', 'cpc_cost')) merged.adCostPerUnit = inc.adCostPerUnit;
+      if (hasNonEmptyKey(raw, 'min_margin_pct', 'margin_floor_pct')) merged.minMarginPct = inc.minMarginPct;
+      if (hasNonEmptyKey(raw, 'unit_cost', 'cost', 'cogs', 'landed_cost')) merged.unitCost = inc.unitCost;
     }
 
-    // Amazon Vendor EDI fields
-    if (slotId === 'amazon_vendor_edi') {
-      if (hasKey(raw, 'po_fill_rate_pct', 'fill_rate_pct')) merged.poFillRatePct = inc.poFillRatePct;
-      if (hasKey(raw, 'asn_compliance_ok', 'asn_ok')) merged.asnComplianceOk = inc.asnComplianceOk;
-      if (hasKey(raw, 'chargeback_risk_amount', 'chargeback_risk')) merged.chargebackRiskAmount = inc.chargebackRiskAmount;
+    if (owned.has('vendor_edi')) {
+      if (hasNonEmptyKey(raw, 'po_fill_rate_pct', 'fill_rate_pct')) merged.poFillRatePct = inc.poFillRatePct;
+      if (hasNonEmptyKey(raw, 'asn_compliance_ok', 'asn_ok')) merged.asnComplianceOk = inc.asnComplianceOk;
+      if (hasNonEmptyKey(raw, 'chargeback_risk_amount', 'chargeback_risk')) merged.chargebackRiskAmount = inc.chargebackRiskAmount;
     }
 
     map.set(key, merged);
   });
 
   return Array.from(map.values());
+}
+
+/**
+ * Clears only the fields owned by a cleared slot (without corrupting sibling slots).
+ * If no slots remain uploaded for that channel, removes all channel records.
+ */
+export function clearSlotFieldsFromRecords(
+  existingRecords: UnifiedSkuRecord[],
+  options: {
+    channel: ChannelId;
+    slotId?: MarketplaceFeedSlotId;
+    remainingUploadedSlots?: MarketplaceFeedSlotId[];
+  },
+): UnifiedSkuRecord[] {
+  const { channel, slotId, remainingUploadedSlots = [] } = options;
+
+  if (!slotId || remainingUploadedSlots.length === 0) {
+    return existingRecords.filter((r) => r.channel !== channel);
+  }
+
+  const remainingGroups = new Set<SlotFieldGroup>();
+  for (const rem of remainingUploadedSlots) {
+    for (const g of getOwnedGroupsForSlot(rem)) {
+      remainingGroups.add(g);
+    }
+  }
+
+  return existingRecords.map((r) => {
+    if (r.channel !== channel) return r;
+    const next = { ...r };
+
+    if (!remainingGroups.has('catalog')) {
+      next.hasCatalogData = false;
+      next.title = '';
+      next.titleLength = 0;
+      next.category = '';
+      next.collection = '';
+      next.listingStatus = 'active';
+      next.imageCount = 0;
+      next.descriptionChars = 0;
+      next.hasBrandAttribute = true;
+      next.hasBarcodeGtin = true;
+      next.attributeCompletionPct = 100;
+      next.categoryCompliant = true;
+    }
+    if (!remainingGroups.has('inventory')) {
+      next.hasInventoryData = false;
+      next.stockOnHand = 0;
+      next.reservedStock = 0;
+      next.inboundStock = 0;
+      next.recommendedReorderQty = 0;
+      next.leadTimeDays = 14;
+    }
+    if (!remainingGroups.has('orders')) {
+      next.hasOrdersData = false;
+      next.dailyVelocity = 0;
+      next.velocityChange14dPct = 0;
+      next.unitsSold30d = 0;
+      next.returnRatePct = 0;
+      next.reviewRating = 0;
+      next.dispatchSlaBreachPct = 0;
+    }
+    if (!remainingGroups.has('pricing')) {
+      next.hasPricingData = false;
+      next.sellingPrice = 0;
+      next.msrp = 0;
+      next.buyBoxPrice = null;
+      next.buyBoxOwned = true;
+    }
+
+    return next;
+  });
 }
 
 export function buildSampleSlotRows(slotId: MarketplaceFeedSlotId): Record<string, unknown>[] {

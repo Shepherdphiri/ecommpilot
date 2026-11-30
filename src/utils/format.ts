@@ -7,12 +7,16 @@ const CURRENCY_CONFIG: Record<CurrencyCode, { symbol: string; locale: string; mu
   GBP: { symbol: '£', locale: 'en-GB', multiplier: 0.043 },
 };
 
+export function getCurrencySymbol(currency: CurrencyCode = 'ZAR'): string {
+  return CURRENCY_CONFIG[currency]?.symbol ?? 'R';
+}
+
 export function formatMoney(
   amountZar: number,
   currency: CurrencyCode = 'ZAR',
   decimals = 0,
 ): string {
-  const cfg = CURRENCY_CONFIG[currency];
+  const cfg = CURRENCY_CONFIG[currency] ?? CURRENCY_CONFIG.ZAR;
   const converted = amountZar * cfg.multiplier;
   const absFormatted = Math.abs(converted).toLocaleString('en-US', {
     minimumFractionDigits: decimals,

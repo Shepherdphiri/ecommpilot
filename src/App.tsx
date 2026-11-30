@@ -64,6 +64,7 @@ import {
   cancelInviteInSupabase,
   changeMemberRoleInSupabase,
   clearSlotInSupabase,
+  EdgeSaasPayload,
   fetchSaasStateFromSupabase,
   fetchSupabaseWarRoomSnapshot,
   generateDailyBriefInSupabase,
@@ -71,6 +72,7 @@ import {
   inviteMemberInSupabase,
   removeMemberInSupabase,
   resendInviteInSupabase,
+  saveOnboardingInSupabase,
   submitRecommendationFeedbackToSupabase,
   toggleMemberSuspensionInSupabase,
   updateProfileNotificationsInSupabase,
@@ -130,8 +132,8 @@ function createFallbackSaasState(snapshot: WarRoomSnapshot): SaaSWorkspaceState 
       name: snapshot.merchantName,
       currency: snapshot.currency,
       createdAt: snapshot.generatedAt,
-      ownerName: 'Shepherd Zisper Phiri',
-      ownerEmail: 'sheperdphiri88@gmail.com',
+      ownerName: 'Workspace Owner',
+      ownerEmail: 'owner@vanguardretail.co.za',
       role: 'Owner',
       hasUploads,
     },
@@ -141,16 +143,16 @@ function createFallbackSaasState(snapshot: WarRoomSnapshot): SaaSWorkspaceState 
         name: snapshot.merchantName,
         currency: snapshot.currency,
         createdAt: snapshot.generatedAt,
-        ownerName: 'Shepherd Zisper Phiri',
-        ownerEmail: 'sheperdphiri88@gmail.com',
+        ownerName: 'Workspace Owner',
+        ownerEmail: 'owner@vanguardretail.co.za',
         role: 'Owner',
         hasUploads,
       },
     ],
     currentUser: {
       id: 'usr-owner-1',
-      name: 'Shepherd Zisper Phiri',
-      email: 'sheperdphiri88@gmail.com',
+      name: 'Workspace Owner',
+      email: 'owner@vanguardretail.co.za',
       role: 'Owner',
       notificationPreferences: {
         dailyBrief: true,
@@ -164,8 +166,8 @@ function createFallbackSaasState(snapshot: WarRoomSnapshot): SaaSWorkspaceState 
       {
         id: 'mem-owner-1',
         userId: 'usr-owner-1',
-        name: 'Shepherd Zisper Phiri',
-        email: 'sheperdphiri88@gmail.com',
+        name: 'Workspace Owner',
+        email: 'owner@vanguardretail.co.za',
         role: 'Owner',
         status: 'active',
         lastActiveAt: snapshot.generatedAt,
@@ -205,8 +207,11 @@ export default function App() {
     activeWorkspaceId,
     activeWorkspaceRole,
     canWriteOperations,
+    pendingInvites,
     setActiveWorkspaceId,
     createWorkspace,
+    acceptInvite,
+    declineInvite,
     refreshMemberships,
     signOut,
   } = useAuth();
@@ -216,6 +221,23 @@ export default function App() {
   const [selectedChannel, setSelectedChannel] = useState<ChannelId>('takealot');
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  // Express local session auth state (in-memory Bearer token only; never stored in localStorage/sessionStorage)
+  const [expressToken, setExpressToken] = useState<string | null>(null);
+  const expressTokenRef = useRef<string | null>(null);
+  expressTokenRef.current = expressToken;
+  const [expressAuthChecked, setExpressAuthChecked] = useState(supabaseEnabled);
+  const [expressAuthInitialized, setExpressAuthInitialized] = useState(false);
+  const [expressAuthenticated, setExpressAuthenticated] = useState(false);
+  const [authName, setAuthName] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authErr, setAuthErr] = useState<string | null>(null);
+
+  // Pending invite banner action feedback
+  const [inviteActionBusyId, setInviteActionBusyId] = useState<string | null>(null);
+  const [inviteActionErr, setInviteActionErr] = useState<string | null>(null);
 
   // Workspace switcher & Create Workspace modal state
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
@@ -248,6 +270,46 @@ export default function App() {
   );
   const [loadingInitial, setLoadingInitial] = useState(true);
 
+  const apiFetch = useCallback(
+    async (input: string, init: RequestInit = {}): Promise<Response> => {
+      const headers = new Headers(init.headers ?? {});
+      if (expressTokenRef.current) {
+        headers.set('Authorization', `Bearer ${expressTokenRef.current}`);
+      }
+      const res = await fetch(input, { ...init, headers });
+      if (!supabaseEnabled && res.status === 401) {
+        expressTokenRef.current = null;
+        setExpressToken(null);
+        setExpressAuthenticated(false);
+        setAuthErr('Your operator session expired or requires sign-in.');
+      }
+      return res;
+    },
+    [supabaseEnabled],
+  );
+
+  useEffect(() => {
+    if (supabaseEnabled) return;
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/saas/auth/status');
+        const data = await res.json().catch(() => ({}));
+        if (!active) return;
+        setExpressAuthInitialized(Boolean((data as { initialized?: boolean }).initialized));
+        setExpressAuthenticated(Boolean((data as { authenticated?: boolean }).authenticated));
+      } catch (err) {
+        if (!active) return;
+        setAuthErr(err instanceof Error ? err.message : 'Unable to reach operations backend.');
+      } finally {
+        if (active) setExpressAuthChecked(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [supabaseEnabled]);
+
   const loadWorkspaceBundle = useCallback(async () => {
     if (supabaseEnabled) {
       if (authLoading || !user || !activeWorkspaceId) {
@@ -273,7 +335,8 @@ export default function App() {
         }
 
         const hasUploads = liveSnapshot.dataCenters.some((dc) => dc.uploadedCount > 0);
-        const existingOnboarding = supabaseOnboardingMapRef.current[activeWorkspaceId] ?? {
+        const persistedOnboarding = edgeSaas?.workspace.onboardingState ?? {};
+        const defaultOnboarding: OnboardingState = {
           workspaceCreated: true,
           selectedMarketplace: null,
           firstExportUploaded: hasUploads,
@@ -281,7 +344,10 @@ export default function App() {
           tasksReviewed: liveSnapshot.completedTasksCount > 0,
           checklistDismissed: hasUploads && liveSnapshot.records.length > 0,
           showMarketplaceSetupModal: !hasUploads && liveSnapshot.records.length === 0,
+          ...persistedOnboarding,
         };
+        const existingOnboarding: OnboardingState =
+          supabaseOnboardingMapRef.current[activeWorkspaceId] ?? defaultOnboarding;
 
         const currentMemberships = membershipsRef.current;
         if (edgeSaas) {
@@ -305,6 +371,7 @@ export default function App() {
             teamMembers: edgeSaas.teamMembers,
             pendingInvites: edgeSaas.pendingInvites,
             auditLogs: edgeSaas.auditLogs,
+            totalAuditLogs: edgeSaas.totalAuditLogs,
             onboarding: {
               ...existingOnboarding,
               firstExportUploaded: existingOnboarding.firstExportUploaded || hasUploads,
@@ -373,11 +440,17 @@ export default function App() {
       return;
     }
 
+    if (!expressAuthChecked || !expressAuthenticated) {
+      if (expressAuthChecked) setLoadingInitial(false);
+      return;
+    }
+
     setWorkspaceError(null);
+    setLoadingInitial(true);
     try {
       const [opsRes, saasRes] = await Promise.all([
-        fetch('/api/ops/state'),
-        fetch('/api/saas/state'),
+        apiFetch('/api/ops/state'),
+        apiFetch('/api/saas/state'),
       ]);
       if (!opsRes.ok) {
         throw new Error(`Failed to load operations state (HTTP ${opsRes.status}).`);
@@ -400,7 +473,15 @@ export default function App() {
     } finally {
       setLoadingInitial(false);
     }
-  }, [supabaseEnabled, authLoading, user?.id, activeWorkspaceId]);
+  }, [
+    supabaseEnabled,
+    authLoading,
+    user?.id,
+    activeWorkspaceId,
+    expressAuthChecked,
+    expressAuthenticated,
+    apiFetch,
+  ]);
 
   useEffect(() => {
     void loadWorkspaceBundle();
@@ -422,6 +503,47 @@ export default function App() {
     }));
   }, [supabaseEnabled, memberships]);
 
+  const handleExpressAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthErr(null);
+    setAuthBusy(true);
+    try {
+      const endpoint = expressAuthInitialized ? '/api/saas/auth/login' : '/api/saas/auth/setup';
+      const bodyPayload = expressAuthInitialized
+        ? { email: authEmail.trim(), password: authPassword }
+        : {
+            email: authEmail.trim(),
+            name: authName.trim() || 'Workspace Owner',
+            password: authPassword,
+          };
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error((data as { error?: string }).error || 'Authentication failed.');
+      }
+      const token = (data as { token?: string }).token;
+      if (!token) {
+        throw new Error('Server did not issue an authentication token.');
+      }
+      expressTokenRef.current = token;
+      setExpressToken(token);
+      setExpressAuthInitialized(true);
+      setExpressAuthenticated(true);
+      setAuthPassword('');
+      if ((data as { saasState?: SaaSWorkspaceState }).saasState) {
+        setSaasState((data as { saasState: SaaSWorkspaceState }).saasState);
+      }
+    } catch (err) {
+      setAuthErr(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   if (supabaseEnabled && authLoading) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center">
@@ -434,12 +556,112 @@ export default function App() {
     return <AuthGate />;
   }
 
+  if (!supabaseEnabled && !expressAuthChecked) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+        <Loader2 className="h-6 w-6 animate-spin text-slate-500" />
+      </div>
+    );
+  }
+
+  if (!supabaseEnabled && !expressAuthenticated) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4 py-10">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-7 shadow-sm space-y-5">
+          <div>
+            <div className="text-lg font-bold tracking-tight text-slate-900">EcomPilot AI</div>
+            <h1 className="mt-2 text-base font-bold text-slate-900">
+              {expressAuthInitialized ? 'Sign In to Workspace' : 'Claim Workspace Operator Access'}
+            </h1>
+            <p className="mt-1 text-xs text-slate-500">
+              {expressAuthInitialized
+                ? 'Authenticate to access marketplace diagnostics, uploads, and team controls.'
+                : 'First-run setup: establish the primary Workspace Owner password (min 8 characters).'}
+            </p>
+          </div>
+
+          {authErr && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+              {authErr}
+            </div>
+          )}
+
+          <form onSubmit={(e) => void handleExpressAuthSubmit(e)} className="space-y-4">
+            {!expressAuthInitialized && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700" htmlFor="express-name">
+                  Full Name
+                </label>
+                <input
+                  id="express-name"
+                  type="text"
+                  value={authName}
+                  onChange={(e) => setAuthName(e.target.value)}
+                  placeholder="Alex Morgan"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  required
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700" htmlFor="express-email">
+                Work Email
+              </label>
+              <input
+                id="express-email"
+                type="email"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                placeholder="owner@yourcompany.com"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                required
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700" htmlFor="express-password">
+                Password
+              </label>
+              <input
+                id="express-password"
+                type="password"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                placeholder="At least 8 characters"
+                minLength={8}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                required
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={authBusy}
+              className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              {authBusy
+                ? 'Authenticating...'
+                : expressAuthInitialized
+                  ? 'Sign In'
+                  : 'Initialize & Sign In'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   // ==================== OPERATIONS HANDLERS ====================
 
+  const effectiveCanWriteOperations = supabaseEnabled
+    ? canWriteOperations
+    : saasState.currentUser.role !== 'Executive';
+
   const assertCanWriteOperations = () => {
-    if (supabaseEnabled && !canWriteOperations) {
+    if (!effectiveCanWriteOperations) {
       throw new Error(
-        `Your role (${activeWorkspaceRole ?? 'Executive'}) has read-only access. Ask a Workspace Owner or Admin for operational write permissions.`,
+        `Your role (${activeWorkspaceRole ?? saasState.currentUser.role ?? 'Executive'}) has read-only access. Ask a Workspace Owner or Admin for operational write permissions.`,
       );
     }
   };
@@ -460,7 +682,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch(`/api/ops/tasks/${encodeURIComponent(taskId)}`, {
+    const res = await apiFetch(`/api/ops/tasks/${encodeURIComponent(taskId)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -503,7 +725,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/ops/recommendations/${encodeURIComponent(decisionId)}/feedback`,
       {
         method: 'POST',
@@ -538,7 +760,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/ops/recommendations/${encodeURIComponent(decisionId)}/validate`,
       {
         method: 'POST',
@@ -603,7 +825,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/ops/data-centers/upload-slot', {
+    const res = await apiFetch('/api/ops/data-centers/upload-slot', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -633,7 +855,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/ops/data-centers/clear-slot', {
+    const res = await apiFetch('/api/ops/data-centers/clear-slot', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -653,7 +875,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/ops/reset', { method: 'POST' });
+    const res = await apiFetch('/api/ops/reset', { method: 'POST' });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error((data as { error?: string }).error || 'Failed to refresh workspace data.');
@@ -672,7 +894,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/ops/currency', {
+    const res = await apiFetch('/api/ops/currency', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ currency }),
@@ -687,13 +909,7 @@ export default function App() {
 
   // ==================== SAAS WORKSPACE, TEAM & ONBOARDING HANDLERS ====================
 
-  const applyEdgeSaasPayload = (payload: {
-    workspace: SaaSWorkspaceState['workspace'];
-    currentUser: SaaSWorkspaceState['currentUser'];
-    teamMembers: SaaSWorkspaceState['teamMembers'];
-    pendingInvites: SaaSWorkspaceState['pendingInvites'];
-    auditLogs: SaaSWorkspaceState['auditLogs'];
-  }) => {
+  const applyEdgeSaasPayload = (payload: EdgeSaasPayload) => {
     setSaasState((prev) => ({
       ...prev,
       workspace: payload.workspace,
@@ -704,6 +920,7 @@ export default function App() {
       teamMembers: payload.teamMembers,
       pendingInvites: payload.pendingInvites,
       auditLogs: payload.auditLogs,
+      totalAuditLogs: payload.totalAuditLogs ?? prev.totalAuditLogs,
     }));
   };
 
@@ -727,7 +944,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/saas/workspaces', {
+    const res = await apiFetch('/api/saas/workspaces', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, currency }),
@@ -751,7 +968,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/saas/workspaces/switch', {
+    const res = await apiFetch('/api/saas/workspaces/switch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspaceId }),
@@ -772,7 +989,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/saas/workspaces/current', {
+    const res = await apiFetch('/api/saas/workspaces/current', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -790,7 +1007,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/saas/team/invite', {
+    const res = await apiFetch('/api/saas/team/invite', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, role }),
@@ -807,7 +1024,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch(`/api/saas/team/invites/${encodeURIComponent(inviteId)}/resend`, {
+    const res = await apiFetch(`/api/saas/team/invites/${encodeURIComponent(inviteId)}/resend`, {
       method: 'POST',
     });
     const data = await res.json();
@@ -822,7 +1039,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch(`/api/saas/team/invites/${encodeURIComponent(inviteId)}`, {
+    const res = await apiFetch(`/api/saas/team/invites/${encodeURIComponent(inviteId)}`, {
       method: 'DELETE',
     });
     const data = await res.json();
@@ -837,7 +1054,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch(`/api/saas/team/members/${encodeURIComponent(memberId)}`, {
+    const res = await apiFetch(`/api/saas/team/members/${encodeURIComponent(memberId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ role }),
@@ -854,7 +1071,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch(`/api/saas/team/members/${encodeURIComponent(memberId)}`, {
+    const res = await apiFetch(`/api/saas/team/members/${encodeURIComponent(memberId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: suspend ? 'suspended' : 'active' }),
@@ -871,7 +1088,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch(`/api/saas/team/members/${encodeURIComponent(memberId)}`, {
+    const res = await apiFetch(`/api/saas/team/members/${encodeURIComponent(memberId)}`, {
       method: 'DELETE',
     });
     const data = await res.json();
@@ -893,7 +1110,7 @@ export default function App() {
       return;
     }
 
-    const res = await fetch('/api/saas/profile', {
+    const res = await apiFetch('/api/saas/profile', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -903,19 +1120,35 @@ export default function App() {
     setSaasState(data.saasState as SaaSWorkspaceState);
   };
 
+  const handleSignOut = async () => {
+    if (supabaseEnabled) {
+      await signOut();
+      return;
+    }
+    await apiFetch('/api/saas/auth/logout', { method: 'POST' }).catch(() => {});
+    expressTokenRef.current = null;
+    setExpressToken(null);
+    setExpressAuthenticated(false);
+    setAuthPassword('');
+  };
+
   const updateOnboarding = async (patch: Partial<OnboardingState>) => {
     if (supabaseEnabled && activeWorkspaceId) {
+      const nextOnboarding: OnboardingState = {
+        ...(supabaseOnboardingMapRef.current[activeWorkspaceId] ?? saasState.onboarding),
+        ...patch,
+      };
       setSupabaseOnboardingMap((prev) => ({
         ...prev,
-        [activeWorkspaceId]: {
-          ...(prev[activeWorkspaceId] ?? saasState.onboarding),
-          ...patch,
-        },
+        [activeWorkspaceId]: nextOnboarding,
       }));
       setSaasState((prev) => ({
         ...prev,
-        onboarding: { ...prev.onboarding, ...patch },
+        onboarding: nextOnboarding,
       }));
+      if (activeWorkspaceRole === 'Owner' || activeWorkspaceRole === 'Admin') {
+        void saveOnboardingInSupabase(activeWorkspaceId, nextOnboarding).catch(() => {});
+      }
       return;
     }
 
@@ -923,7 +1156,7 @@ export default function App() {
       ...prev,
       onboarding: { ...prev.onboarding, ...patch },
     }));
-    const res = await fetch('/api/saas/onboarding', {
+    const res = await apiFetch('/api/saas/onboarding', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -970,8 +1203,8 @@ export default function App() {
   ).length;
 
   const displayName =
-    profile?.fullName || saasState.currentUser.name || 'Shepherd Zisper Phiri';
-  const displayEmail = user?.email || saasState.currentUser.email || 'sheperdphiri88@gmail.com';
+    profile?.fullName || saasState.currentUser.name || 'Workspace Owner';
+  const displayEmail = user?.email || saasState.currentUser.email || '';
   const displayRole = activeWorkspaceRole || saasState.currentUser.role || 'Owner';
   const displayWorkspaceName = saasState.workspace.name || snapshot.merchantName;
 
@@ -1170,10 +1403,10 @@ export default function App() {
             >
               Profile
             </button>
-            {supabaseEnabled && user && (
+            {((supabaseEnabled && user) || (!supabaseEnabled && expressAuthenticated)) && (
               <button
                 type="button"
-                onClick={() => void signOut()}
+                onClick={() => void handleSignOut()}
                 className="inline-flex items-center gap-1 text-[11px] font-medium text-red-600 hover:text-red-800"
               >
                 <LogOut className="h-3 w-3" />
@@ -1307,6 +1540,86 @@ export default function App() {
               </div>
             )}
 
+            {supabaseEnabled && pendingInvites.length > 0 && (
+              <div className="mb-6 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3.5 text-xs text-blue-950 space-y-2.5 print:hidden">
+                <div className="font-semibold">
+                  You have {pendingInvites.length} pending workspace invitation
+                  {pendingInvites.length === 1 ? '' : 's'}
+                </div>
+                {inviteActionErr && (
+                  <div className="rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-red-800">
+                    {inviteActionErr}
+                  </div>
+                )}
+                <div className="space-y-2">
+                  {pendingInvites.map((inv) => {
+                    const busy = inviteActionBusyId === inv.id;
+                    return (
+                      <div
+                        key={inv.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-white px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-semibold text-slate-900">{inv.workspaceName}</span>
+                          <span className="text-slate-500">
+                            {' '}
+                            · Role: <strong className="text-slate-700">{inv.role}</strong> · Invited
+                            by {inv.invitedByEmail || 'Workspace Admin'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setInviteActionErr(null);
+                              setInviteActionBusyId(inv.id);
+                              try {
+                                await acceptInvite(inv.id);
+                              } catch (err) {
+                                setInviteActionErr(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Failed to accept invitation.',
+                                );
+                              } finally {
+                                setInviteActionBusyId(null);
+                              }
+                            }}
+                            className="rounded-md bg-blue-700 px-3 py-1 font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+                          >
+                            Accept
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setInviteActionErr(null);
+                              setInviteActionBusyId(inv.id);
+                              try {
+                                await declineInvite(inv.id);
+                              } catch (err) {
+                                setInviteActionErr(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Failed to decline invitation.',
+                                );
+                              } finally {
+                                setInviteActionBusyId(null);
+                              }
+                            }}
+                            className="rounded-md border border-slate-300 bg-white px-3 py-1 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {showGettingStarted && (
               <GettingStartedChecklist
                 workspaceName={displayWorkspaceName}
@@ -1328,6 +1641,7 @@ export default function App() {
             {activeView === 'warroom' && (
               <OperationsWarRoom
                 snapshot={snapshot}
+                canWriteOperations={effectiveCanWriteOperations}
                 onOpenResolution={handleOpenResolution}
                 onOpenChannelCenter={handleOpenChannelCenter}
                 onNavigate={setActiveView}
@@ -1350,6 +1664,7 @@ export default function App() {
                 tasks={snapshot.tasks}
                 todayDate={snapshot.todayDate}
                 currency={snapshot.currency}
+                canWriteOperations={effectiveCanWriteOperations}
                 onUpdateTask={handleTaskQuickUpdate}
                 onOpenResolution={handleOpenResolution}
               />
@@ -1363,6 +1678,7 @@ export default function App() {
                 recommendationAccuracy={snapshot.recommendationAccuracy}
                 currency={snapshot.currency}
                 focusedTaskId={focusedTaskId}
+                canWriteOperations={effectiveCanWriteOperations}
                 onSelectTask={setFocusedTaskId}
                 onResolveTask={handleUpdateTask}
                 onSaveProgress={handleUpdateTask}
@@ -1379,6 +1695,11 @@ export default function App() {
                     ? (q) => askSupabaseOperationsDirector(activeWorkspaceId, q)
                     : undefined
                 }
+                getAuthHeaders={(): Record<string, string> =>
+                  expressTokenRef.current
+                    ? { Authorization: `Bearer ${expressTokenRef.current}` }
+                    : {}
+                }
               />
             )}
 
@@ -1386,6 +1707,7 @@ export default function App() {
               <DataConnectorsView
                 snapshot={snapshot}
                 selectedChannel={selectedChannel}
+                canWriteOperations={effectiveCanWriteOperations}
                 onSelectChannel={setSelectedChannel}
                 onUploadSlot={handleUploadSlot}
                 onClearSlot={handleClearSlot}
@@ -1399,6 +1721,7 @@ export default function App() {
             {activeView === 'email' && (
               <EmailView
                 snapshot={snapshot}
+                defaultRecipientEmail={displayEmail}
                 onSaveDailyBrief={
                   supabaseEnabled && activeWorkspaceId
                     ? async (pack: RoleActionPackId, email: string) => {
@@ -1438,7 +1761,7 @@ export default function App() {
                 onToggleMemberSuspend={handleToggleMemberSuspendAction}
                 onRemoveMember={handleRemoveMemberAction}
                 onUpdateProfile={handleUpdateProfileAction}
-                onSignOut={signOut}
+                onSignOut={handleSignOut}
               />
             )}
           </div>

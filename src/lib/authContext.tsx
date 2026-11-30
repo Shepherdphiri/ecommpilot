@@ -1,7 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Session, User } from '@supabase/supabase-js';
-import { CurrencyCode } from '../engine/types.ts';
+import { CurrencyCode, PendingUserInvite } from '../engine/types.ts';
 import { getSupabaseClient, isSupabaseConfigured } from './supabase.ts';
+import {
+  acceptWorkspaceInviteInSupabase,
+  declineWorkspaceInviteInSupabase,
+  fetchMyPendingInvitesInSupabase,
+} from './supabaseOpsService.ts';
 
 export type WorkspaceAppRole =
   | 'Owner'
@@ -31,10 +36,12 @@ export interface UserProfileSummary {
 interface AuthContextValue {
   supabaseEnabled: boolean;
   loading: boolean;
+  authError: string | null;
   session: Session | null;
   user: User | null;
   profile: UserProfileSummary | null;
   memberships: WorkspaceMembership[];
+  pendingInvites: PendingUserInvite[];
   activeWorkspaceId: string | null;
   activeWorkspaceRole: WorkspaceAppRole | null;
   canWriteOperations: boolean;
@@ -48,8 +55,11 @@ interface AuthContextValue {
     currency?: CurrencyCode;
   }) => Promise<{ requiresEmailConfirmation: boolean }>;
   createWorkspace: (name: string, currency?: CurrencyCode) => Promise<string>;
+  acceptInvite: (inviteId: string) => Promise<void>;
+  declineInvite: (inviteId: string) => Promise<void>;
   signOut: () => Promise<void>;
   refreshMemberships: () => Promise<void>;
+  retryAuthLoad: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -65,61 +75,87 @@ const WRITE_ROLES: WorkspaceAppRole[] = [
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const supabaseEnabled = isSupabaseConfigured();
   const [loading, setLoading] = useState(supabaseEnabled);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfileSummary | null>(null);
   const [memberships, setMemberships] = useState<WorkspaceMembership[]>([]);
+  const [pendingInvites, setPendingInvites] = useState<PendingUserInvite[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
+  const inFlightLoadRef = useRef<{ userId: string; promise: Promise<void> } | null>(null);
 
   const loadUserWorkspaceData = useCallback(async (userId: string) => {
-    const sb = getSupabaseClient();
-    try {
-      await sb.rpc('accept_pending_workspace_invites');
-    } catch {
-      // Safe no-op if migration not yet applied
+    if (inFlightLoadRef.current?.userId === userId) {
+      return inFlightLoadRef.current.promise;
     }
 
-    const [profRes, memRes] = await Promise.all([
-      sb
-        .from('users_profiles')
-        .select('id, email, full_name, default_workspace_id')
-        .eq('id', userId)
-        .maybeSingle(),
-      sb
-        .from('workspace_members')
-        .select('workspace_id, role, status, workspaces!inner(id, name, default_currency, created_at, owner_user_id)')
-        .eq('user_id', userId)
-        .eq('status', 'active'),
-    ]);
+    const promise = (async () => {
+      const sb = getSupabaseClient();
+      setAuthError(null);
 
-    if (profRes.data) {
-      setProfile({
-        id: profRes.data.id,
-        email: profRes.data.email,
-        fullName: profRes.data.full_name,
-        defaultWorkspaceId: profRes.data.default_workspace_id,
+      try {
+        await sb.rpc('accept_pending_workspace_invites');
+      } catch {
+        // Safe no-op if migration not yet applied or user email not verified yet
+      }
+
+      const [profRes, memRes, pendingInvRes] = await Promise.all([
+        sb
+          .from('users_profiles')
+          .select('id, email, full_name, default_workspace_id')
+          .eq('id', userId)
+          .maybeSingle(),
+        sb
+          .from('workspace_members')
+          .select('workspace_id, role, status, workspaces!inner(id, name, default_currency, created_at, owner_user_id)')
+          .eq('user_id', userId)
+          .eq('status', 'active'),
+        fetchMyPendingInvitesInSupabase().catch(() => [] as PendingUserInvite[]),
+      ]);
+
+      if (profRes.error) throw profRes.error;
+      if (memRes.error) throw memRes.error;
+
+      if (profRes.data) {
+        setProfile({
+          id: profRes.data.id,
+          email: profRes.data.email,
+          fullName: profRes.data.full_name,
+          defaultWorkspaceId: profRes.data.default_workspace_id,
+        });
+      }
+
+      const mapped: WorkspaceMembership[] = (memRes.data ?? []).map((row: Record<string, unknown>) => {
+        const ws = Array.isArray(row.workspaces) ? row.workspaces[0] : (row.workspaces as Record<string, unknown>);
+        return {
+          workspaceId: String(row.workspace_id),
+          workspaceName: String(ws?.name ?? 'Workspace'),
+          defaultCurrency: (ws?.default_currency as CurrencyCode) ?? 'ZAR',
+          role: row.role as WorkspaceAppRole,
+          status: String(row.status),
+          createdAt: ws?.created_at ? String(ws.created_at) : undefined,
+          ownerUserId: ws?.owner_user_id ? String(ws.owner_user_id) : undefined,
+        };
       });
-    }
+      setMemberships(mapped);
+      setPendingInvites(pendingInvRes);
 
-    const mapped: WorkspaceMembership[] = (memRes.data ?? []).map((row: Record<string, unknown>) => {
-      const ws = Array.isArray(row.workspaces) ? row.workspaces[0] : (row.workspaces as Record<string, unknown>);
-      return {
-        workspaceId: String(row.workspace_id),
-        workspaceName: String(ws?.name ?? 'Workspace'),
-        defaultCurrency: (ws?.default_currency as CurrencyCode) ?? 'ZAR',
-        role: row.role as WorkspaceAppRole,
-        status: String(row.status),
-        createdAt: ws?.created_at ? String(ws.created_at) : undefined,
-        ownerUserId: ws?.owner_user_id ? String(ws.owner_user_id) : undefined,
-      };
+      setActiveWorkspaceId((prev) => {
+        if (prev && mapped.some((m) => m.workspaceId === prev)) return prev;
+        const defId = profRes.data?.default_workspace_id;
+        if (defId && mapped.some((m) => m.workspaceId === defId)) return defId;
+        return mapped[0]?.workspaceId ?? null;
+      });
+    })().catch((err) => {
+      setAuthError(err instanceof Error ? err.message : 'Unable to load workspace access.');
+      throw err;
+    }).finally(() => {
+      if (inFlightLoadRef.current?.userId === userId) {
+        inFlightLoadRef.current = null;
+      }
     });
-    setMemberships(mapped);
 
-    setActiveWorkspaceId((prev) => {
-      if (prev && mapped.some((m) => m.workspaceId === prev)) return prev;
-      const defId = profRes.data?.default_workspace_id;
-      if (defId && mapped.some((m) => m.workspaceId === defId)) return defId;
-      return mapped[0]?.workspaceId ?? null;
-    });
+    inFlightLoadRef.current = { userId, promise };
+    return promise;
   }, []);
 
   useEffect(() => {
@@ -131,30 +167,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const sb = getSupabaseClient();
     let mounted = true;
 
-    sb.auth.getSession().then(async ({ data }) => {
-      if (!mounted) return;
-      setSession(data.session ?? null);
-      if (data.session?.user) {
-        try {
+    (async () => {
+      try {
+        const { data, error } = await sb.auth.getSession();
+        if (error) throw error;
+        if (!mounted) return;
+        setSession(data.session ?? null);
+        if (data.session?.user) {
           await loadUserWorkspaceData(data.session.user.id);
-        } catch {
-          // Handled safely in UI state
         }
+      } catch (err) {
+        if (mounted) {
+          setAuthError(err instanceof Error ? err.message : 'Session initialization failed.');
+        }
+      } finally {
+        if (mounted) setLoading(false);
       }
-      if (mounted) setLoading(false);
-    });
+    })();
 
     const { data: sub } = sb.auth.onAuthStateChange(async (_event, nextSession) => {
       if (!mounted) return;
       setSession(nextSession);
-      if (nextSession?.user) {
-        await loadUserWorkspaceData(nextSession.user.id);
-      } else {
-        setProfile(null);
-        setMemberships([]);
-        setActiveWorkspaceId(null);
+      try {
+        if (nextSession?.user) {
+          await loadUserWorkspaceData(nextSession.user.id);
+        } else {
+          setProfile(null);
+          setMemberships([]);
+          setPendingInvites([]);
+          setActiveWorkspaceId(null);
+          setAuthError(null);
+        }
+      } catch {
+        // Error captured in authError state
+      } finally {
+        if (mounted) setLoading(false);
       }
-      setLoading(false);
     });
 
     return () => {
@@ -191,6 +239,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return workspaceId;
   };
 
+  const acceptInvite = async (inviteId: string) => {
+    const wsId = await acceptWorkspaceInviteInSupabase(inviteId);
+    if (session?.user) {
+      await loadUserWorkspaceData(session.user.id);
+    }
+    if (wsId) {
+      setActiveWorkspaceId(wsId);
+    }
+  };
+
+  const declineInvite = async (inviteId: string) => {
+    await declineWorkspaceInviteInSupabase(inviteId);
+    if (session?.user) {
+      await loadUserWorkspaceData(session.user.id);
+    }
+  };
+
   const signUpWithPassword = async (params: {
     email: string;
     password: string;
@@ -203,6 +268,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       email: params.email,
       password: params.password,
       options: {
+        emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
         data: { full_name: params.fullName },
       },
     });
@@ -245,6 +311,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const retryAuthLoad = async () => {
+    if (!supabaseEnabled) return;
+    setLoading(true);
+    setAuthError(null);
+    try {
+      const sb = getSupabaseClient();
+      const { data, error } = await sb.auth.getSession();
+      if (error) throw error;
+      setSession(data.session ?? null);
+      if (data.session?.user) {
+        await loadUserWorkspaceData(data.session.user.id);
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to refresh authentication.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const activeMembership = memberships.find((m) => m.workspaceId === activeWorkspaceId) ?? null;
   const activeWorkspaceRole = activeMembership?.role ?? null;
   const canWriteOperations = !supabaseEnabled || (activeWorkspaceRole !== null && WRITE_ROLES.includes(activeWorkspaceRole));
@@ -254,10 +339,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         supabaseEnabled,
         loading,
+        authError,
         session,
         user: session?.user ?? null,
         profile,
         memberships,
+        pendingInvites,
         activeWorkspaceId,
         activeWorkspaceRole,
         canWriteOperations,
@@ -265,8 +352,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         signInWithPassword,
         signUpWithPassword,
         createWorkspace,
+        acceptInvite,
+        declineInvite,
         signOut,
         refreshMemberships,
+        retryAuthLoad,
       }}
     >
       {children}

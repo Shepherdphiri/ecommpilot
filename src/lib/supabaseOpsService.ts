@@ -3,8 +3,10 @@ import {
   CurrencyCode,
   MarketplaceFeedSlotId,
   NotificationPreferences,
+  OnboardingState,
   OperationsDirectorAnswer,
   PendingInviteRecord,
+  PendingUserInvite,
   RejectionReason,
   RoleActionPackId,
   SaaSWorkspaceState,
@@ -21,6 +23,8 @@ import {
   getSupabaseClient,
   SLOT_TO_CHANNEL,
 } from './supabase.ts';
+
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
 async function invokeEdgeFunction<T>(name: string, body: Record<string, unknown>): Promise<T> {
   const sb = getSupabaseClient();
@@ -55,6 +59,11 @@ export async function uploadSlotToSupabase(params: {
   const fnName = CHANNEL_PROCESSOR_FUNCTIONS[channel];
 
   const textBody = typeof params.payload === 'string' ? params.payload : JSON.stringify(params.payload);
+  const byteLength = new Blob([textBody]).size;
+  if (byteLength > MAX_UPLOAD_BYTES) {
+    throw new Error('Upload file exceeds the 50 MB limit. Please split the export into smaller batches.');
+  }
+
   const effectiveName = (params.fileName || `${params.slotId}.${params.format}`).replace(/[^a-zA-Z0-9._-]/g, '_');
   const storagePath = `${params.workspaceId}/${params.slotId}/${Date.now()}_${effectiveName}`;
   const contentType = params.format === 'json' ? 'application/json' : 'text/csv;charset=utf-8';
@@ -85,6 +94,8 @@ export async function uploadSlotToSupabase(params: {
     .single();
 
   if (logErr || !uploadLog) {
+    // Prevent orphaned objects in Storage if DB insert fails
+    await sb.storage.from(storageBucket).remove([storagePath]).catch(() => {});
     throw new Error(logErr?.message || 'Failed to record upload in marketplace_uploads table.');
   }
 
@@ -151,6 +162,9 @@ export async function updateTaskInSupabase(params: {
   let evidenceFileName: string | undefined = patch.evidenceFileName ?? taskRow.evidence_file_name ?? undefined;
 
   if (patch.evidenceFile) {
+    if (patch.evidenceFile.size > MAX_UPLOAD_BYTES) {
+      throw new Error('Evidence attachment exceeds the 50 MB size limit.');
+    }
     const safeName = patch.evidenceFile.name.replace(/[^a-zA-Z0-9._-]/g, '_');
     evidenceBucket = 'evidence-files';
     evidencePath = `${workspaceId}/tasks/${taskCode}/${Date.now()}_${safeName}`;
@@ -165,82 +179,53 @@ export async function updateTaskInSupabase(params: {
   const nowIso = new Date().toISOString();
   const nextStatus = patch.status ?? taskRow.status;
 
-  const taskUpdate: Record<string, unknown> = {
-    status: nextStatus,
-  };
-  if (patch.assignedTo !== undefined) taskUpdate.assigned_role = patch.assignedTo;
-  if (patch.dueDate !== undefined) taskUpdate.due_date = patch.dueDate;
-  if (patch.notes !== undefined) taskUpdate.notes = patch.notes;
-  if (patch.completedStepNumbers !== undefined) taskUpdate.completed_step_numbers = patch.completedStepNumbers;
-  if (evidenceBucket) taskUpdate.evidence_bucket = evidenceBucket;
-  if (evidencePath) taskUpdate.evidence_path = evidencePath;
-  if (evidenceFileName) taskUpdate.evidence_file_name = evidenceFileName;
+  const taskMetaUpdate: Record<string, unknown> = {};
+  if (patch.assignedTo !== undefined) taskMetaUpdate.assigned_role = patch.assignedTo;
+  if (patch.dueDate !== undefined) taskMetaUpdate.due_date = patch.dueDate;
+  if (patch.notes !== undefined) taskMetaUpdate.notes = patch.notes;
+  if (patch.completedStepNumbers !== undefined) taskMetaUpdate.completed_step_numbers = patch.completedStepNumbers;
+  if (evidenceBucket) taskMetaUpdate.evidence_bucket = evidenceBucket;
+  if (evidencePath) taskMetaUpdate.evidence_path = evidencePath;
+  if (evidenceFileName) taskMetaUpdate.evidence_file_name = evidenceFileName;
 
   if (nextStatus === 'Resolved' && taskRow.status !== 'Resolved') {
+    if (Object.keys(taskMetaUpdate).length > 0) {
+      const { error: metaErr } = await sb
+        .from('tasks')
+        .update(taskMetaUpdate)
+        .eq('id', taskRow.id)
+        .eq('workspace_id', workspaceId);
+      if (metaErr) throw metaErr;
+    }
+
     const recMeta = Array.isArray(taskRow.recommendations) ? taskRow.recommendations[0] : taskRow.recommendations;
-    const issueMeta = Array.isArray(taskRow.issues) ? taskRow.issues[0] : taskRow.issues;
-    const resolvedHours = patch.resolutionHoursOverride ?? 6;
-    const recoveredVal =
-      patch.recoveredRevenueActual ?? Number(recMeta?.estimated_recoverable_margin_14d ?? 0);
+    const resolvedHours = Math.max(0.1, Number(patch.resolutionHoursOverride ?? 6));
+    const recoveredVal = Math.max(
+      0,
+      Number(patch.recoveredRevenueActual ?? recMeta?.estimated_recoverable_margin_14d ?? 0),
+    );
 
-    taskUpdate.resolved_at = nowIso;
-    taskUpdate.resolution_time_hours = resolvedHours;
-    taskUpdate.recovered_revenue_actual = recoveredVal;
-
-    const { error: issErr } = await sb
-      .from('issues')
-      .update({ status: 'resolved', resolved_at: nowIso })
-      .eq('id', taskRow.issue_id)
-      .eq('workspace_id', workspaceId);
-    if (issErr) throw issErr;
-
-    const { error: recUpdErr } = await sb
-      .from('recommendations')
-      .update({
-        lifecycle_status: 'implemented',
-        implemented_at: nowIso,
-        verified_revenue_recovered: recoveredVal,
-      })
-      .eq('id', taskRow.recommendation_id)
-      .eq('workspace_id', workspaceId);
-    if (recUpdErr) throw recUpdErr;
-
-    const { error: fbErr } = await sb.from('recommendation_feedback').insert({
-      workspace_id: workspaceId,
-      recommendation_id: taskRow.recommendation_id,
-      actor_user_id: userId,
-      outcome: 'implemented',
-      verified_revenue_recovered: recoveredVal,
-      issue_validation_status: 'pending_reupload',
-      issue_validation_detail: 'Marked fixed in Resolution Center; awaiting updated marketplace upload to confirm metric resolution.',
+    const { error: rpcErr } = await sb.rpc('resolve_task_and_record_history', {
+      p_workspace_id: workspaceId,
+      p_task_code: taskCode,
+      p_recovered_revenue: recoveredVal,
+      p_resolution_time_hours: resolvedHours,
+      p_notes: patch.notes ?? taskRow.notes ?? '',
+      p_evidence_file_name: evidenceFileName ?? null,
+      p_evidence_path: evidencePath ?? null,
+      p_evidence_bucket: evidenceBucket ?? 'evidence-files',
     });
-    if (fbErr) throw fbErr;
+    if (rpcErr) throw rpcErr;
 
-    const { error: histErr } = await sb.from('resolution_history').insert({
-      workspace_id: workspaceId,
-      task_id: taskRow.id,
-      recommendation_id: taskRow.recommendation_id,
-      resolved_by: userId,
-      channel: taskRow.channel,
-      category: taskRow.category,
-      sku: taskRow.sku,
-      product_title: taskRow.product_title,
-      issue_type: String(issueMeta?.title ?? taskRow.category),
-      root_cause: String(issueMeta?.root_cause ?? ''),
-      action_taken: String(recMeta?.recommended_action ?? ''),
-      assigned_team: patch.assignedTo ?? taskRow.assigned_role,
-      time_to_resolve_hours: resolvedHours,
-      revenue_at_risk: Number(recMeta?.estimated_revenue_at_risk_14d ?? 0),
-      recovered_revenue: recoveredVal,
-      issue_validation_status: 'pending_reupload',
-      issue_validation_detail: 'Awaiting fresh marketplace export confirmation.',
-      notes: patch.notes ?? taskRow.notes ?? '',
-      evidence_file_name: evidenceFileName ?? null,
-      evidence_storage_path: evidencePath ?? null,
-      resolved_at: nowIso,
-    });
-    if (histErr) throw histErr;
-  } else if (nextStatus === 'Cancelled' && taskRow.status !== 'Cancelled') {
+    return fetchSupabaseWarRoomSnapshot(workspaceId);
+  }
+
+  const taskUpdate: Record<string, unknown> = {
+    status: nextStatus,
+    ...taskMetaUpdate,
+  };
+
+  if (nextStatus === 'Cancelled' && taskRow.status !== 'Cancelled') {
     const { error: issErr } = await sb
       .from('issues')
       .update({ status: 'dismissed' })
@@ -277,81 +262,23 @@ export async function submitRecommendationFeedbackToSupabase(params: {
   };
 }): Promise<WarRoomSnapshot> {
   const sb = getSupabaseClient();
-  const { workspaceId, userId, decisionKey, payload } = params;
+  const { workspaceId, decisionKey, payload } = params;
 
-  const { data: rec, error: recErr } = await sb
-    .from('recommendations')
-    .select('id, issue_id, lifecycle_status')
-    .eq('workspace_id', workspaceId)
-    .eq('decision_key', decisionKey)
-    .single();
-  if (recErr || !rec) throw new Error(recErr?.message || `Recommendation ${decisionKey} not found.`);
+  const outcomeMap: Record<'accepted' | 'rejected' | 'implemented' | 'restore', 'accept' | 'reject' | 'implement' | 'restore'> = {
+    accepted: 'accept',
+    rejected: 'reject',
+    implemented: 'implement',
+    restore: 'restore',
+  };
 
-  const nowIso = new Date().toISOString();
-  const nextStatus = payload.outcome === 'restore' ? 'presented' : payload.outcome;
-  const recPatch: Record<string, unknown> = { lifecycle_status: nextStatus };
-  if (payload.outcome === 'accepted') recPatch.accepted_at = nowIso;
-  if (payload.outcome === 'rejected') recPatch.rejected_at = nowIso;
-  if (payload.outcome === 'implemented') recPatch.implemented_at = nowIso;
-  if (payload.outcome === 'restore') recPatch.rejected_at = null;
-
-  const { error: recUpdErr } = await sb
-    .from('recommendations')
-    .update(recPatch)
-    .eq('id', rec.id)
-    .eq('workspace_id', workspaceId);
-  if (recUpdErr) throw recUpdErr;
-
-  if (payload.outcome === 'rejected') {
-    const { error: issErr } = await sb
-      .from('issues')
-      .update({ status: 'dismissed' })
-      .eq('id', rec.issue_id)
-      .eq('workspace_id', workspaceId);
-    if (issErr) throw issErr;
-
-    const { error: tskErr } = await sb
-      .from('tasks')
-      .update({ status: 'Cancelled' })
-      .eq('recommendation_id', rec.id)
-      .eq('workspace_id', workspaceId)
-      .neq('status', 'Resolved');
-    if (tskErr) throw tskErr;
-  } else if (payload.outcome === 'restore') {
-    const { error: issErr } = await sb
-      .from('issues')
-      .update({ status: 'open', resolved_at: null })
-      .eq('id', rec.issue_id)
-      .eq('workspace_id', workspaceId)
-      .eq('status', 'dismissed');
-    if (issErr) throw issErr;
-
-    const { error: tskErr } = await sb
-      .from('tasks')
-      .update({ status: 'Open', resolved_at: null })
-      .eq('recommendation_id', rec.id)
-      .eq('workspace_id', workspaceId)
-      .eq('status', 'Cancelled');
-    if (tskErr) throw tskErr;
-  } else if (payload.outcome === 'accepted' || payload.outcome === 'implemented') {
-    const { error: tskErr } = await sb
-      .from('tasks')
-      .update({ status: 'In Progress' })
-      .eq('recommendation_id', rec.id)
-      .eq('workspace_id', workspaceId)
-      .eq('status', 'Open');
-    if (tskErr) throw tskErr;
-  }
-
-  const { error: fbErr } = await sb.from('recommendation_feedback').insert({
-    workspace_id: workspaceId,
-    recommendation_id: rec.id,
-    actor_user_id: userId,
-    outcome: payload.outcome === 'restore' ? 'restored' : payload.outcome,
-    rejection_reason: payload.outcome === 'rejected' ? payload.rejectionReason ?? 'not_priority' : null,
-    rejection_note: payload.rejectionNote ?? null,
+  const { error } = await sb.rpc('submit_recommendation_feedback_atomic', {
+    p_workspace_id: workspaceId,
+    p_decision_key: decisionKey,
+    p_outcome: outcomeMap[payload.outcome],
+    p_rejection_reason: payload.outcome === 'rejected' ? payload.rejectionReason ?? 'not_priority' : null,
+    p_rejection_note: payload.rejectionNote ?? null,
   });
-  if (fbErr) throw fbErr;
+  if (error) throw error;
 
   return fetchSupabaseWarRoomSnapshot(workspaceId);
 }
@@ -367,7 +294,7 @@ export async function validateRecommendationInSupabase(params: {
   };
 }): Promise<WarRoomSnapshot> {
   const sb = getSupabaseClient();
-  const { workspaceId, userId, decisionKey, payload } = params;
+  const { workspaceId, decisionKey, payload } = params;
 
   if (
     typeof payload.verifiedRevenueRecovered !== 'number' ||
@@ -377,71 +304,15 @@ export async function validateRecommendationInSupabase(params: {
     throw new Error('Verified revenue recovered must be a non-negative number.');
   }
 
-  const { data: rec, error: recErr } = await sb
-    .from('recommendations')
-    .select('id, issue_id')
-    .eq('workspace_id', workspaceId)
-    .eq('decision_key', decisionKey)
-    .single();
-  if (recErr || !rec) throw new Error(recErr?.message || `Recommendation ${decisionKey} not found.`);
-
-  const nowIso = new Date().toISOString();
   const roundedRecovery = Math.round(payload.verifiedRevenueRecovered);
-
-  const { error: recUpdErr } = await sb
-    .from('recommendations')
-    .update({
-      lifecycle_status: 'verified',
-      verified_at: nowIso,
-      verified_revenue_recovered: roundedRecovery,
-    })
-    .eq('id', rec.id)
-    .eq('workspace_id', workspaceId);
-  if (recUpdErr) throw recUpdErr;
-
-  if (payload.issueResolvedConfirmed) {
-    const { error: issErr } = await sb
-      .from('issues')
-      .update({ status: 'resolved', resolved_at: nowIso })
-      .eq('id', rec.issue_id)
-      .eq('workspace_id', workspaceId);
-    if (issErr) throw issErr;
-
-    const { error: tskErr } = await sb
-      .from('tasks')
-      .update({
-        status: 'Resolved',
-        resolved_at: nowIso,
-        recovered_revenue_actual: roundedRecovery,
-      })
-      .eq('recommendation_id', rec.id)
-      .eq('workspace_id', workspaceId)
-      .neq('status', 'Resolved');
-    if (tskErr) throw tskErr;
-  }
-
-  const { error: histErr } = await sb
-    .from('resolution_history')
-    .update({
-      recovered_revenue: roundedRecovery,
-      issue_validation_status: payload.issueResolvedConfirmed ? 'verified_fixed' : 'partial_fix',
-      issue_validation_detail: payload.validationNotes || 'Verified in Resolution Center.',
-    })
-    .eq('recommendation_id', rec.id)
-    .eq('workspace_id', workspaceId);
-  if (histErr) throw histErr;
-
-  const { error: fbErr } = await sb.from('recommendation_feedback').insert({
-    workspace_id: workspaceId,
-    recommendation_id: rec.id,
-    actor_user_id: userId,
-    outcome: 'verified',
-    verified_revenue_recovered: roundedRecovery,
-    rejection_note: payload.validationNotes ?? null,
-    issue_validation_status: payload.issueResolvedConfirmed ? 'verified_fixed' : 'partial_fix',
-    issue_validation_detail: payload.validationNotes || 'Verified in Resolution Center.',
+  const { error } = await sb.rpc('validate_recommendation_atomic', {
+    p_workspace_id: workspaceId,
+    p_decision_key: decisionKey,
+    p_verified_revenue_recovered: roundedRecovery,
+    p_validation_notes: payload.validationNotes ?? '',
+    p_issue_resolved_confirmed: payload.issueResolvedConfirmed ?? true,
   });
-  if (fbErr) throw fbErr;
+  if (error) throw error;
 
   return fetchSupabaseWarRoomSnapshot(workspaceId);
 }
@@ -450,12 +321,7 @@ export async function updateWorkspaceCurrencyInSupabase(
   workspaceId: string,
   currency: CurrencyCode,
 ): Promise<WarRoomSnapshot> {
-  const sb = getSupabaseClient();
-  const { error } = await sb
-    .from('workspaces')
-    .update({ default_currency: currency })
-    .eq('id', workspaceId);
-  if (error) throw error;
+  await invokeTeamAction(workspaceId, 'update_workspace', { currency });
   return fetchSupabaseWarRoomSnapshot(workspaceId);
 }
 
@@ -497,13 +363,14 @@ export async function generatePdfReportInSupabase(
   }>('generate-pdf-report', { workspaceId, rolePack, reportType: 'executive_pdf' });
 }
 
-interface EdgeSaasPayload {
+export interface EdgeSaasPayload {
   ok: boolean;
-  workspace: WorkspaceSummary;
+  workspace: WorkspaceSummary & { onboardingState?: Partial<OnboardingState> };
   currentUser: SaaSWorkspaceState['currentUser'];
   teamMembers: TeamMemberRecord[];
   pendingInvites: PendingInviteRecord[];
   auditLogs: WorkspaceAuditRecord[];
+  totalAuditLogs?: number;
 }
 
 async function invokeTeamAction(
@@ -518,8 +385,11 @@ async function invokeTeamAction(
   });
 }
 
-export function fetchSaasStateFromSupabase(workspaceId: string): Promise<EdgeSaasPayload> {
-  return invokeTeamAction(workspaceId, 'get_saas_state');
+export function fetchSaasStateFromSupabase(
+  workspaceId: string,
+  opts?: { auditLimit?: number; auditOffset?: number },
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'get_saas_state', opts ?? {});
 }
 
 export function updateWorkspaceSettingsInSupabase(
@@ -527,6 +397,13 @@ export function updateWorkspaceSettingsInSupabase(
   patch: { name?: string; currency?: CurrencyCode },
 ): Promise<EdgeSaasPayload> {
   return invokeTeamAction(workspaceId, 'update_workspace', patch);
+}
+
+export function saveOnboardingInSupabase(
+  workspaceId: string,
+  onboardingState: Partial<OnboardingState>,
+): Promise<EdgeSaasPayload> {
+  return invokeTeamAction(workspaceId, 'save_onboarding', { onboardingState });
 }
 
 export function inviteMemberInSupabase(
@@ -583,5 +460,35 @@ export function updateProfileNotificationsInSupabase(
   patch: { fullName?: string; notificationPreferences?: NotificationPreferences },
 ): Promise<EdgeSaasPayload> {
   return invokeTeamAction(workspaceId, 'update_profile_notifications', patch);
+}
+
+export async function fetchMyPendingInvitesInSupabase(): Promise<PendingUserInvite[]> {
+  const sb = getSupabaseClient();
+  const { data, error } = await sb.rpc('get_my_pending_invites');
+  if (error) throw error;
+  return (data ?? []).map((row: Record<string, unknown>) => ({
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    workspaceName: String(row.workspace_name ?? 'Workspace'),
+    workspaceCurrency: (row.workspace_currency as CurrencyCode) ?? 'ZAR',
+    email: String(row.email ?? ''),
+    role: row.role as TeamRole,
+    invitedByEmail: String(row.invited_by_email ?? ''),
+    createdAt: String(row.created_at ?? ''),
+    expiresAt: row.expires_at ? String(row.expires_at) : null,
+  }));
+}
+
+export async function acceptWorkspaceInviteInSupabase(inviteId: string): Promise<string> {
+  const sb = getSupabaseClient();
+  const { data, error } = await sb.rpc('accept_workspace_invite', { p_invite_id: inviteId });
+  if (error) throw error;
+  return String(data ?? '');
+}
+
+export async function declineWorkspaceInviteInSupabase(inviteId: string): Promise<void> {
+  const sb = getSupabaseClient();
+  const { error } = await sb.rpc('decline_workspace_invite', { p_invite_id: inviteId });
+  if (error) throw error;
 }
 

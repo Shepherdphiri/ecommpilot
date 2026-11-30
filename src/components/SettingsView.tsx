@@ -68,13 +68,17 @@ const AUDIT_LABELS: Record<string, string> = {
   invite_resent: 'Invite Resent',
   invite_cancelled: 'Invite Cancelled',
   invite_accepted: 'Invite Accepted',
+  invite_declined: 'Invite Declined',
   role_changed: 'Role Changed',
   access_suspended: 'Access Suspended',
   access_reactivated: 'Access Reactivated',
   access_removed: 'Access Removed',
   workspace_created: 'Workspace Created',
   workspace_updated: 'Workspace Updated',
+  upload_processed: 'Upload Processed',
 };
+
+const SETTINGS_PAGE_SIZE = 50;
 
 function formatDateTimeShort(iso: string): string {
   const d = new Date(iso);
@@ -119,6 +123,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<TeamRole>('Inventory Manager');
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [membersPage, setMembersPage] = useState(1);
+  const [auditPage, setAuditPage] = useState(1);
 
   // Profile & notifications form state
   const [profileName, setProfileName] = useState(saasState.currentUser.name);
@@ -570,7 +576,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {saasState.teamMembers.map((member) => {
+                  {(() => {
+                    const totalMemPages = Math.max(1, Math.ceil(saasState.teamMembers.length / SETTINGS_PAGE_SIZE));
+                    const safeMemPage = Math.min(membersPage, totalMemPages);
+                    return saasState.teamMembers
+                      .slice((safeMemPage - 1) * SETTINGS_PAGE_SIZE, safeMemPage * SETTINGS_PAGE_SIZE)
+                      .map((member) => {
                     const isSelf =
                       member.email.toLowerCase() === saasState.currentUser.email.toLowerCase();
                     const isOwnerRow = member.role === 'Owner';
@@ -722,10 +733,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </td>
                       </tr>
                     );
-                  })}
+                  });
+                  })()}
                 </tbody>
               </table>
             </div>
+            {saasState.teamMembers.length > SETTINGS_PAGE_SIZE && (() => {
+              const totalMemPages = Math.ceil(saasState.teamMembers.length / SETTINGS_PAGE_SIZE);
+              const safeMemPage = Math.min(membersPage, totalMemPages);
+              return (
+                <div className="flex items-center justify-between border-t border-slate-200 px-6 py-3 text-xs text-slate-600">
+                  <span className="tabular-nums">
+                    Showing {(safeMemPage - 1) * SETTINGS_PAGE_SIZE + 1}–
+                    {Math.min(safeMemPage * SETTINGS_PAGE_SIZE, saasState.teamMembers.length)} of {saasState.teamMembers.length} members
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={safeMemPage <= 1}
+                      onClick={() => setMembersPage((p) => Math.max(1, p - 1))}
+                      className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      Previous
+                    </button>
+                    <span className="tabular-nums">Page {safeMemPage} / {totalMemPages}</span>
+                    <button
+                      type="button"
+                      disabled={safeMemPage >= totalMemPages}
+                      onClick={() => setMembersPage((p) => Math.min(totalMemPages, p + 1))}
+                      className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
           </section>
 
           {/* Pending Invitations & Audit Trail */}
@@ -828,24 +871,59 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="px-6 py-8 text-center text-sm text-slate-500">
                   No audit events recorded yet.
                 </div>
-              ) : (
-                <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
-                  {saasState.auditLogs.map((log) => (
-                    <div key={log.id} className="px-6 py-3 text-xs space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900">
-                          {AUDIT_LABELS[log.actionType] ?? log.actionType}
-                        </span>
-                        <span className="text-slate-400 tabular-nums">
-                          {formatDateTimeShort(log.createdAt)}
-                        </span>
-                      </div>
-                      <p className="text-slate-700">{log.details}</p>
-                      <div className="text-[11px] text-slate-400">By {log.actorEmail}</div>
+              ) : (() => {
+                const totalAuditPages = Math.max(1, Math.ceil(saasState.auditLogs.length / SETTINGS_PAGE_SIZE));
+                const safeAuditPage = Math.min(auditPage, totalAuditPages);
+                const pageLogs = saasState.auditLogs.slice(
+                  (safeAuditPage - 1) * SETTINGS_PAGE_SIZE,
+                  safeAuditPage * SETTINGS_PAGE_SIZE,
+                );
+                return (
+                  <>
+                    <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                      {pageLogs.map((log) => (
+                        <div key={log.id} className="px-6 py-3 text-xs space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">
+                              {AUDIT_LABELS[log.actionType] ?? log.actionType}
+                            </span>
+                            <span className="text-slate-400 tabular-nums">
+                              {formatDateTimeShort(log.createdAt)}
+                            </span>
+                          </div>
+                          <p className="text-slate-700">{log.details}</p>
+                          <div className="text-[11px] text-slate-400">By {log.actorEmail}</div>
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              )}
+                    {totalAuditPages > 1 && (
+                      <div className="flex items-center justify-between border-t border-slate-200 px-6 py-2.5 text-xs text-slate-600">
+                        <span className="tabular-nums">
+                          Page {safeAuditPage} / {totalAuditPages}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={safeAuditPage <= 1}
+                            onClick={() => setAuditPage((p) => Math.max(1, p - 1))}
+                            className="rounded border border-slate-200 px-2 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            Previous
+                          </button>
+                          <button
+                            type="button"
+                            disabled={safeAuditPage >= totalAuditPages}
+                            onClick={() => setAuditPage((p) => Math.min(totalAuditPages, p + 1))}
+                            className="rounded border border-slate-200 px-2 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            Next
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </section>
           </div>
         </div>
@@ -1022,20 +1100,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <div className="flex items-center justify-between pt-2">
-              {supabaseEnabled ? (
-                <button
-                  type="button"
-                  onClick={() => void onSignOut()}
-                  className="inline-flex items-center gap-2 rounded-lg border border-red-200 bg-white px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-50"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                  Sign Out
-                </button>
-              ) : (
-                <span className="text-xs text-slate-500">
-                  Signed in to active operations workspace session.
-                </span>
-              )}
+              <button
+                type="button"
+                onClick={() => void onSignOut()}
+                className="inline-flex items-center gap-2 rounded-lg border border-red-200 bg-white px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-50"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
+              </button>
               <button
                 type="submit"
                 disabled={busyKey === 'save-profile'}

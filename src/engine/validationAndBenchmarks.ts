@@ -1,7 +1,9 @@
 import { calculateAvailableInventory, calculateUnitEconomics } from './commercialSafety.ts';
+import { getCurrencySymbol } from '../utils/format.ts';
 import {
   ActionType,
   ChannelId,
+  CurrencyCode,
   ExecutionDecision,
   HistoricalCategoryPerformance,
   IndustryBenchmarkMetric,
@@ -44,7 +46,9 @@ export function validateIssueResolution(
   record: UnifiedSkuRecord | undefined,
   category: IssueCategory,
   actionType: ActionType,
+  currency: CurrencyCode = 'ZAR',
 ): { status: IssueValidationStatus; detail: string } {
+  const curSym = getCurrencySymbol(currency);
   if (!record) {
     return {
       status: 'pending_reupload',
@@ -98,7 +102,7 @@ export function validateIssueResolution(
       if (!econ.isLossMaking && !econ.belowMinMargin && (category !== 'buy_box' || record.buyBoxOwned || actionType === 'bundle_or_pause_ads')) {
         return {
           status: 'verified_fixed',
-          detail: `Verified: Net unit profit is R${econ.netUnitProfit} (${econ.netMarginPct}% margin ≥ ${record.minMarginPct}% floor).`,
+          detail: `Verified: Net unit profit is ${curSym}${econ.netUnitProfit} (${econ.netMarginPct}% margin ≥ ${record.minMarginPct}% floor).`,
         };
       }
       return {
@@ -359,35 +363,47 @@ export function buildIndustryBenchmarks(
   const totalSkus = Math.max(1, records.length);
 
   // 1. Stockout Exposure Rate
-  const stockoutSkus = records.filter((r) => {
+  const stockoutEligible = records.filter((r) => r.hasInventoryData !== false && r.hasOrdersData !== false);
+  const stockoutSkus = stockoutEligible.filter((r) => {
     if (r.dailyVelocity <= 0) return false;
     const { daysCover } = calculateAvailableInventory(r);
     return daysCover < r.leadTimeDays;
   }).length;
-  const stockoutRate = Number(((stockoutSkus / totalSkus) * 100).toFixed(1));
+  const stockoutRate =
+    stockoutEligible.length > 0 ? Number(((stockoutSkus / stockoutEligible.length) * 100).toFixed(1)) : 0;
 
   // 2. Average Return Rate
-  const avgReturnRate = Number(
-    (records.reduce((s, r) => s + r.returnRatePct, 0) / totalSkus).toFixed(1),
-  );
+  const ordersRecords = records.filter((r) => r.hasOrdersData !== false);
+  const avgReturnRate =
+    ordersRecords.length > 0
+      ? Number((ordersRecords.reduce((s, r) => s + r.returnRatePct, 0) / ordersRecords.length).toFixed(1))
+      : 0;
 
   // 3. Dispatch SLA Breach Rate
-  const avgSlaBreach = Number(
-    (records.reduce((s, r) => s + r.dispatchSlaBreachPct, 0) / totalSkus).toFixed(1),
-  );
+  const avgSlaBreach =
+    ordersRecords.length > 0
+      ? Number((ordersRecords.reduce((s, r) => s + r.dispatchSlaBreachPct, 0) / ordersRecords.length).toFixed(1))
+      : 0;
 
   // 4. Buy Box Win Rate (across competitive marketplace SKUs)
-  const buyBoxEligible = records.filter((r) => r.channel !== 'shopify' && r.buyBoxPrice !== null);
+  const buyBoxEligible = records.filter(
+    (r) => r.channel !== 'shopify' && r.buyBoxPrice !== null && r.hasPricingData !== false,
+  );
   const buyBoxWins = buyBoxEligible.filter((r) => r.buyBoxOwned).length;
   const buyBoxWinRate =
     buyBoxEligible.length > 0 ? Number(((buyBoxWins / buyBoxEligible.length) * 100).toFixed(1)) : 100;
 
   // 5. Net Contribution Margin %
-  const avgNetMargin = Number(
-    (
-      records.reduce((s, r) => s + calculateUnitEconomics(r).netMarginPct, 0) / totalSkus
-    ).toFixed(1),
-  );
+  const pricingRecords = records.filter((r) => r.hasPricingData !== false && r.sellingPrice > 0);
+  const avgNetMargin =
+    pricingRecords.length > 0
+      ? Number(
+          (
+            pricingRecords.reduce((s, r) => s + calculateUnitEconomics(r).netMarginPct, 0) /
+            pricingRecords.length
+          ).toFixed(1),
+        )
+      : 0;
 
   const mkStatusLowerBetter = (val: number, bench: number): 'ahead' | 'on_track' | 'lagging' => {
     if (val <= bench * 0.9) return 'ahead';

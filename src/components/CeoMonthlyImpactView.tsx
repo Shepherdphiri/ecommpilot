@@ -6,6 +6,7 @@ import { formatMoney } from '../utils/format.ts';
 interface CeoMonthlyImpactViewProps {
   snapshot: WarRoomSnapshot;
   onAskDirector?: (question: string) => Promise<OperationsDirectorAnswer>;
+  getAuthHeaders?: () => Record<string, string>;
 }
 
 const DIRECTOR_QUESTIONS = [
@@ -19,6 +20,7 @@ const DIRECTOR_QUESTIONS = [
 export const CeoMonthlyImpactView: React.FC<CeoMonthlyImpactViewProps> = ({
   snapshot,
   onAskDirector,
+  getAuthHeaders,
 }) => {
   const { ceoSummary, monthlyImpact, currency } = snapshot;
 
@@ -39,14 +41,19 @@ export const CeoMonthlyImpactView: React.FC<CeoMonthlyImpactViewProps> = ({
       }
       const res = await fetch('/api/director/ask', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(getAuthHeaders ? getAuthHeaders() : {}),
+        },
         body: JSON.stringify({ question: q }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || 'Operations Director could not process request.');
+        throw new Error(
+          (data as { error?: string }).error || 'Operations Director could not process request.',
+        );
       }
-      setAnswer(data.answer as OperationsDirectorAnswer);
+      setAnswer((data as { answer: OperationsDirectorAnswer }).answer);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach Operations Director.');
     } finally {

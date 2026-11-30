@@ -1,9 +1,11 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { NextFunction, Request, Response } from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { formatMoney } from './src/utils/format.ts';
 import {
   DEFAULT_MERCHANT_RECORDS,
   MARKETPLACE_COMMAND_CENTERS,
@@ -11,6 +13,7 @@ import {
   parseCsvText,
 } from './src/engine/connectors.ts';
 import {
+  clearSlotFieldsFromRecords,
   createDefaultFeedSlotStates,
   getSlotDefinition,
   MARKETPLACE_FEED_SLOTS,
@@ -54,7 +57,17 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.resolve(__dirname, 'data');
-const DB_PATH = path.join(DATA_DIR, 'ecompilot_ops_db.json');
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+const revokedTokenIds = new Set<string>();
+
+function getDbPath(): string {
+  if (process.env.ECOMPILOT_DB_PATH) {
+    return path.resolve(process.env.ECOMPILOT_DB_PATH);
+  }
+  return path.join(DATA_DIR, 'ecompilot_ops_db.json');
+}
 
 const VALID_TEAM_ROLES: TeamRole[] = [
   'Owner',
@@ -90,6 +103,9 @@ interface WorkspaceBucket {
 
 interface PersistedOpsDatabase {
   activeWorkspaceId: string;
+  authPasswordHash?: string;
+  authSalt?: string;
+  sessionSecret?: string;
   currentUser: {
     id: string;
     name: string;
@@ -108,16 +124,93 @@ interface PersistedOpsDatabase {
   recommendationLedger: Record<string, RecommendationLifecycleRecord>;
 }
 
+function hashPassword(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function verifyPassword(password: string, salt: string, storedHash: string): boolean {
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const target = Buffer.from(storedHash, 'hex');
+    if (derived.length !== target.length) return false;
+    return crypto.timingSafeEqual(derived, target);
+  } catch {
+    return false;
+  }
+}
+
+function getSessionSecret(db: PersistedOpsDatabase): string {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
+    return process.env.SESSION_SECRET;
+  }
+  if (!db.sessionSecret) {
+    db.sessionSecret = crypto.randomBytes(32).toString('hex');
+    saveDb(db);
+  }
+  return db.sessionSecret || EPHEMERAL_FALLBACK_SECRET;
+}
+
+interface ExpressTokenPayload {
+  sub: string;
+  email: string;
+  name: string;
+  jti: string;
+  exp: number;
+}
+
+function issueSessionToken(
+  user: { id: string; email: string; name: string },
+  secret: string,
+): string {
+  const payload: ExpressTokenPayload = {
+    sub: user.id,
+    email: user.email.toLowerCase(),
+    name: user.name,
+    jti: crypto.randomUUID(),
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifySessionToken(token: string, secret: string): ExpressTokenPayload | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [encoded, providedSig] = parts;
+    const expectedSig = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
+    const bufA = Buffer.from(providedSig, 'utf-8');
+    const bufB = Buffer.from(expectedSig, 'utf-8');
+    if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+      return null;
+    }
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as ExpressTokenPayload;
+    if (!payload?.jti || !payload?.email || typeof payload.exp !== 'number') return null;
+    if (payload.exp <= Date.now()) return null;
+    if (revokedTokenIds.has(payload.jti)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+interface AuthenticatedRequest extends Request {
+  authUser?: ExpressTokenPayload;
+}
+
 function createSeededWorkspaceBucket(nowIso: string): WorkspaceBucket {
   const defaultId = 'ws-vanguard-primary';
+  const defaultOwnerEmail = 'owner@vanguardretail.co.za';
+  const defaultOwnerName = 'Workspace Owner';
   return {
     id: defaultId,
     name: 'Vanguard Omnichannel Retail',
     currency: 'ZAR',
     sourceLabel: 'Marketplace Data Centers (Synced)',
     createdAt: '2026-09-12T08:00:00.000Z',
-    ownerName: 'Shepherd Zisper Phiri',
-    ownerEmail: 'sheperdphiri88@gmail.com',
+    ownerName: defaultOwnerName,
+    ownerEmail: defaultOwnerEmail,
     records: DEFAULT_MERCHANT_RECORDS,
     taskOverrides: {},
     learningHistory: INITIAL_LEARNING_HISTORY,
@@ -127,8 +220,8 @@ function createSeededWorkspaceBucket(nowIso: string): WorkspaceBucket {
       {
         id: 'mem-owner-1',
         userId: 'usr-owner-1',
-        name: 'Shepherd Zisper Phiri',
-        email: 'sheperdphiri88@gmail.com',
+        name: defaultOwnerName,
+        email: defaultOwnerEmail,
         role: 'Owner',
         status: 'active',
         lastActiveAt: nowIso,
@@ -171,14 +264,14 @@ function createSeededWorkspaceBucket(nowIso: string): WorkspaceBucket {
         email: 'finance.director@vanguardretail.co.za',
         role: 'Executive',
         status: 'pending',
-        invitedByEmail: 'sheperdphiri88@gmail.com',
+        invitedByEmail: defaultOwnerEmail,
         invitedAt: new Date(Date.now() - 2 * 86400000).toISOString(),
       },
     ],
     auditLogs: [
       {
         id: 'aud-1',
-        actorEmail: 'sheperdphiri88@gmail.com',
+        actorEmail: defaultOwnerEmail,
         actionType: 'user_invited',
         targetEmail: 'finance.director@vanguardretail.co.za',
         details: 'Invited finance.director@vanguardretail.co.za with role Executive',
@@ -186,7 +279,7 @@ function createSeededWorkspaceBucket(nowIso: string): WorkspaceBucket {
       },
       {
         id: 'aud-2',
-        actorEmail: 'sheperdphiri88@gmail.com',
+        actorEmail: defaultOwnerEmail,
         actionType: 'role_changed',
         targetEmail: 'anika.channels@vanguardretail.co.za',
         details: 'Changed anika.channels@vanguardretail.co.za role from Content Manager to Marketplace Manager',
@@ -194,7 +287,7 @@ function createSeededWorkspaceBucket(nowIso: string): WorkspaceBucket {
       },
       {
         id: 'aud-3',
-        actorEmail: 'sheperdphiri88@gmail.com',
+        actorEmail: defaultOwnerEmail,
         actionType: 'workspace_created',
         details: 'Initialized workspace Vanguard Omnichannel Retail (ZAR)',
         createdAt: '2026-09-12T08:00:00.000Z',
@@ -248,10 +341,11 @@ function createInitialDb(): PersistedOpsDatabase {
   const primary = createSeededWorkspaceBucket(nowIso);
   return {
     activeWorkspaceId: primary.id,
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
     currentUser: {
       id: 'usr-owner-1',
-      name: 'Shepherd Zisper Phiri',
-      email: 'sheperdphiri88@gmail.com',
+      name: primary.ownerName,
+      email: primary.ownerEmail,
       notificationPreferences: {
         dailyBrief: true,
         criticalAlerts: true,
@@ -285,9 +379,10 @@ function normalizeRecords(records: UnifiedSkuRecord[]): UnifiedSkuRecord[] {
 }
 
 function loadDb(): PersistedOpsDatabase {
+  const dbPath = getDbPath();
   try {
-    if (fs.existsSync(DB_PATH)) {
-      const raw = fs.readFileSync(DB_PATH, 'utf-8');
+    if (fs.existsSync(dbPath)) {
+      const raw = fs.readFileSync(dbPath, 'utf-8');
       const parsed = JSON.parse(raw) as PersistedOpsDatabase;
       if (parsed && Array.isArray(parsed.records)) {
         const nowIso = new Date().toISOString();
@@ -302,8 +397,8 @@ function loadDb(): PersistedOpsDatabase {
         if (!parsed.currentUser) {
           parsed.currentUser = {
             id: 'usr-owner-1',
-            name: 'Shepherd Zisper Phiri',
-            email: 'sheperdphiri88@gmail.com',
+            name: 'Workspace Owner',
+            email: 'owner@vanguardretail.co.za',
             notificationPreferences: {
               dailyBrief: true,
               criticalAlerts: true,
@@ -350,23 +445,45 @@ function loadDb(): PersistedOpsDatabase {
 function saveDb(db: PersistedOpsDatabase): void {
   try {
     syncWorkspaceFromRoot(db);
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+    const dbPath = getDbPath();
+    const dir = path.dirname(dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
     }
-    fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), 'utf-8');
+    const tmpPath = `${dbPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, dbPath);
   } catch (err) {
     console.warn('Failed to persist ops DB:', err);
   }
 }
 
-function buildSaaSState(db: PersistedOpsDatabase): SaaSWorkspaceState {
+function getCallerMembership(
+  workspace: WorkspaceBucket,
+  callerEmail?: string,
+): TeamMemberRecord | undefined {
+  if (!callerEmail) return undefined;
+  return workspace.teamMembers.find(
+    (m) => m.email.toLowerCase() === callerEmail.toLowerCase() && m.status === 'active',
+  );
+}
+
+function buildSaaSState(
+  db: PersistedOpsDatabase,
+  callerEmail?: string,
+  auditLimit = 50,
+  auditOffset = 0,
+): SaaSWorkspaceState {
   const active = getActiveWorkspace(db);
+  const effectiveEmail = callerEmail || db.currentUser.email;
   const currentUserMember =
     active.teamMembers.find(
-      (m) => m.email.toLowerCase() === db.currentUser.email.toLowerCase(),
+      (m) => m.email.toLowerCase() === effectiveEmail.toLowerCase(),
     ) ?? active.teamMembers[0];
-  const currentRole: TeamRole = currentUserMember?.role ?? 'Owner';
+  const currentRole: TeamRole = currentUserMember?.role ?? 'Executive';
   const hasUploads = Object.values(active.feedSlots).some((s) => s.status === 'uploaded');
+  const safeLimit = Math.min(200, Math.max(1, auditLimit));
+  const safeOffset = Math.max(0, auditOffset);
 
   return {
     workspace: {
@@ -379,31 +496,38 @@ function buildSaaSState(db: PersistedOpsDatabase): SaaSWorkspaceState {
       role: currentRole,
       hasUploads,
     },
-    workspaces: db.workspaces.map((ws) => {
-      const mem = ws.teamMembers.find(
-        (m) => m.email.toLowerCase() === db.currentUser.email.toLowerCase(),
-      );
-      return {
-        id: ws.id,
-        name: ws.name,
-        currency: ws.currency,
-        createdAt: ws.createdAt,
-        ownerName: ws.ownerName,
-        ownerEmail: ws.ownerEmail,
-        role: mem?.role ?? 'Owner',
-        hasUploads: Object.values(ws.feedSlots).some((s) => s.status === 'uploaded'),
-      };
-    }),
+    workspaces: db.workspaces
+      .filter((ws) =>
+        ws.teamMembers.some(
+          (m) => m.email.toLowerCase() === effectiveEmail.toLowerCase() && m.status === 'active',
+        ),
+      )
+      .map((ws) => {
+        const mem = ws.teamMembers.find(
+          (m) => m.email.toLowerCase() === effectiveEmail.toLowerCase(),
+        );
+        return {
+          id: ws.id,
+          name: ws.name,
+          currency: ws.currency,
+          createdAt: ws.createdAt,
+          ownerName: ws.ownerName,
+          ownerEmail: ws.ownerEmail,
+          role: mem?.role ?? 'Executive',
+          hasUploads: Object.values(ws.feedSlots).some((s) => s.status === 'uploaded'),
+        };
+      }),
     currentUser: {
-      id: db.currentUser.id,
-      name: db.currentUser.name,
-      email: db.currentUser.email,
+      id: currentUserMember?.userId ?? db.currentUser.id,
+      name: currentUserMember?.name ?? db.currentUser.name,
+      email: effectiveEmail,
       role: currentRole,
       notificationPreferences: db.currentUser.notificationPreferences,
     },
     teamMembers: active.teamMembers,
     pendingInvites: active.pendingInvites.filter((i) => i.status === 'pending'),
-    auditLogs: active.auditLogs.slice(0, 50),
+    auditLogs: active.auditLogs.slice(safeOffset, safeOffset + safeLimit),
+    totalAuditLogs: active.auditLogs.length,
     onboarding: {
       ...active.onboarding,
       firstExportUploaded: active.onboarding.firstExportUploaded || hasUploads,
@@ -412,8 +536,59 @@ function buildSaaSState(db: PersistedOpsDatabase): SaaSWorkspaceState {
   };
 }
 
-function buildAndPersistSnapshot(db: PersistedOpsDatabase, autoVerify = false): WarRoomSnapshot {
+function buildAndPersistSnapshot(
+  db: PersistedOpsDatabase,
+  options: { autoVerify?: boolean; reopenRegressions?: boolean } = {},
+): WarRoomSnapshot {
+  const { autoVerify = false, reopenRegressions = false } = options;
   const nowIso = new Date().toISOString();
+
+  // If fresh exports were uploaded, reopen any previously resolved/verified issues whose underlying condition still exists in live export
+  if (reopenRegressions) {
+    const rawSnapshot = buildWarRoomSnapshot(db.records, {
+      merchantName: db.merchantName,
+      currency: db.currency,
+      sourceLabel: db.sourceLabel,
+      taskOverrides: {},
+      learningHistory: db.learningHistory,
+      feedSlots: db.feedSlots,
+      recommendationLedger: {},
+    });
+
+    let reopenedAny = false;
+    for (const dec of rawSnapshot.decisions) {
+      const taskId = `TSK-${dec.id.replace(/^DEC-/, '')}`;
+      const existingTask = db.taskOverrides[taskId];
+      if (existingTask?.status === 'Resolved') {
+        db.taskOverrides[taskId] = {
+          ...existingTask,
+          status: 'Open',
+          resolvedAt: undefined,
+        };
+        reopenedAny = true;
+      }
+      const existingLedger = db.recommendationLedger[dec.id];
+      if (
+        existingLedger &&
+        (existingLedger.status === 'verified' || existingLedger.status === 'implemented')
+      ) {
+        db.recommendationLedger[dec.id] = {
+          ...existingLedger,
+          status: 'presented',
+          implementedAt: undefined,
+          verifiedAt: undefined,
+          lastUpdatedAt: nowIso,
+          issueValidationStatus: undefined,
+          issueValidationDetail: 'Reopened: condition still active in newly uploaded marketplace export.',
+        };
+        reopenedAny = true;
+      }
+    }
+    if (reopenedAny) {
+      saveDb(db);
+    }
+  }
+
   let snapshot = buildWarRoomSnapshot(db.records, {
     merchantName: db.merchantName,
     currency: db.currency,
@@ -473,9 +648,9 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-async function startServer() {
+export function createApp() {
   const app = express();
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json({ limit: '52mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -487,15 +662,204 @@ async function startServer() {
   });
 
   // ============================================================================
-  // SAAS WORKSPACE, TEAM COLLABORATION & ONBOARDING ROUTES (PREVIEW ENGINE)
+  // EXPRESS LOCAL SESSION AUTHENTICATION (FAIL-CLOSED BEARER TOKEN)
   // ============================================================================
 
-  app.get('/api/saas/state', (_req, res) => {
+  app.get('/api/saas/auth/status', (req: AuthenticatedRequest, res: Response) => {
     const db = loadDb();
-    res.json({ saasState: buildSaaSState(db) });
+    const secret = getSessionSecret(db);
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const payload = token ? verifySessionToken(token, secret) : null;
+    res.json({
+      initialized: Boolean(db.authPasswordHash),
+      authenticated: Boolean(payload),
+      currentUser: payload
+        ? { id: payload.sub, name: payload.name, email: payload.email }
+        : undefined,
+    });
   });
 
-  app.post('/api/saas/workspaces', (req, res) => {
+  app.post('/api/saas/auth/setup', (req, res) => {
+    const db = loadDb();
+    if (db.authPasswordHash) {
+      res.status(409).json({ error: 'Workspace operator credentials are already initialized. Please sign in.' });
+      return;
+    }
+
+    const { email, name, password } = req.body as {
+      email?: string;
+      name?: string;
+      password?: string;
+    };
+    const cleanEmail = String(email ?? '').trim().toLowerCase();
+    const cleanPassword = String(password ?? '');
+    const cleanName = String(name ?? 'Workspace Owner').trim().slice(0, 120) || 'Workspace Owner';
+
+    if (!isValidEmail(cleanEmail)) {
+      res.status(400).json({ error: 'Please provide a valid email address.' });
+      return;
+    }
+    if (cleanPassword.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    db.authSalt = salt;
+    db.authPasswordHash = hashPassword(cleanPassword, salt);
+    db.currentUser.email = cleanEmail;
+    db.currentUser.name = cleanName;
+
+    const active = getActiveWorkspace(db);
+    const ownerMem = active.teamMembers.find((m) => m.role === 'Owner');
+    if (ownerMem) {
+      ownerMem.email = cleanEmail;
+      ownerMem.name = cleanName;
+      ownerMem.lastActiveAt = new Date().toISOString();
+    }
+    active.ownerEmail = cleanEmail;
+    active.ownerName = cleanName;
+
+    const secret = getSessionSecret(db);
+    saveDb(db);
+    const token = issueSessionToken({ id: db.currentUser.id, email: cleanEmail, name: cleanName }, secret);
+    res.json({
+      token,
+      user: { id: db.currentUser.id, name: cleanName, email: cleanEmail },
+      saasState: buildSaaSState(db, cleanEmail),
+    });
+  });
+
+  app.post('/api/saas/auth/login', (req, res) => {
+    const db = loadDb();
+    if (!db.authPasswordHash || !db.authSalt) {
+      res.status(400).json({ error: 'Account credentials have not been initialized yet.' });
+      return;
+    }
+
+    const { email, password } = req.body as { email?: string; password?: string };
+    const cleanEmail = String(email ?? '').trim().toLowerCase();
+    const cleanPassword = String(password ?? '');
+
+    if (!isValidEmail(cleanEmail) || !cleanPassword) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+
+    if (!verifyPassword(cleanPassword, db.authSalt, db.authPasswordHash)) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    const active = getActiveWorkspace(db);
+    const matchingMember =
+      active.teamMembers.find((m) => m.email.toLowerCase() === cleanEmail) ??
+      db.workspaces.flatMap((w) => w.teamMembers).find((m) => m.email.toLowerCase() === cleanEmail);
+
+    const isPrimaryUser = db.currentUser.email.toLowerCase() === cleanEmail;
+    if (!isPrimaryUser && !matchingMember) {
+      res.status(403).json({ error: 'Access denied: user is not a member of this workspace.' });
+      return;
+    }
+    if (matchingMember && matchingMember.status === 'suspended') {
+      res.status(403).json({ error: 'Your workspace access has been suspended.' });
+      return;
+    }
+
+    const userId = matchingMember?.userId ?? db.currentUser.id;
+    const userName = matchingMember?.name ?? db.currentUser.name;
+    if (matchingMember) {
+      matchingMember.lastActiveAt = new Date().toISOString();
+      saveDb(db);
+    }
+
+    const secret = getSessionSecret(db);
+    const token = issueSessionToken({ id: userId, email: cleanEmail, name: userName }, secret);
+    res.json({
+      token,
+      user: { id: userId, name: userName, email: cleanEmail },
+      saasState: buildSaaSState(db, cleanEmail),
+    });
+  });
+
+  app.post('/api/saas/auth/logout', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (token) {
+      const db = loadDb();
+      const payload = verifySessionToken(token, getSessionSecret(db));
+      if (payload?.jti) {
+        revokedTokenIds.add(payload.jti);
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required. Missing Bearer token.' });
+      return;
+    }
+
+    const db = loadDb();
+    const payload = verifySessionToken(token, getSessionSecret(db));
+    if (!payload) {
+      res.status(401).json({ error: 'Session invalid or expired. Please sign in again.' });
+      return;
+    }
+
+    req.authUser = payload;
+    next();
+  };
+
+  const requireActiveWorkspaceMember = (allowedRoles?: TeamRole[]) => {
+    return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const callerEmail = req.authUser?.email;
+      if (!callerEmail) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const db = loadDb();
+      const active = getActiveWorkspace(db);
+      const member = getCallerMembership(active, callerEmail);
+      if (!member) {
+        res.status(403).json({ error: 'Forbidden: active workspace membership required.' });
+        return;
+      }
+      if (allowedRoles && !allowedRoles.includes(member.role)) {
+        res.status(403).json({
+          error: `Forbidden: requires role ${allowedRoles.join(' or ')} (your role: ${member.role}).`,
+        });
+        return;
+      }
+      next();
+    };
+  };
+
+  app.use('/api/saas', (req, res, next) => {
+    if (req.path.startsWith('/auth/')) return next();
+    return requireAuth(req as AuthenticatedRequest, res, next);
+  });
+  app.use('/api/ops', requireAuth);
+  app.use('/api/director', requireAuth);
+
+  // ============================================================================
+  // SAAS WORKSPACE, TEAM COLLABORATION & ONBOARDING ROUTES (AUTHENTICATED + RBAC)
+  // ============================================================================
+
+  app.get('/api/saas/state', requireActiveWorkspaceMember(), (req: AuthenticatedRequest, res) => {
+    const db = loadDb();
+    const auditLimit = Number(req.query.auditLimit ?? 50);
+    const auditOffset = Number(req.query.auditOffset ?? 0);
+    res.json({ saasState: buildSaaSState(db, req.authUser?.email, auditLimit, auditOffset) });
+  });
+
+  app.post('/api/saas/workspaces', (req: AuthenticatedRequest, res) => {
+    const callerEmail = req.authUser!.email;
+    const callerName = req.authUser!.name;
     const { name, currency = 'ZAR' } = req.body as {
       name?: string;
       currency?: CurrencyCode;
@@ -518,8 +882,8 @@ async function startServer() {
       currency: validCurrency,
       sourceLabel: 'New Workspace (Awaiting Marketplace Exports)',
       createdAt: nowIso,
-      ownerName: db.currentUser.name,
-      ownerEmail: db.currentUser.email,
+      ownerName: callerName,
+      ownerEmail: callerEmail,
       records: [],
       taskOverrides: {},
       learningHistory: [],
@@ -528,9 +892,9 @@ async function startServer() {
       teamMembers: [
         {
           id: `mem-owner-${Date.now()}`,
-          userId: db.currentUser.id,
-          name: db.currentUser.name,
-          email: db.currentUser.email,
+          userId: req.authUser!.sub,
+          name: callerName,
+          email: callerEmail,
           role: 'Owner',
           status: 'active',
           lastActiveAt: nowIso,
@@ -541,7 +905,7 @@ async function startServer() {
       auditLogs: [
         {
           id: `aud-${Date.now()}`,
-          actorEmail: db.currentUser.email,
+          actorEmail: callerEmail,
           actionType: 'workspace_created',
           details: `Created workspace ${cleanName} (${validCurrency})`,
           createdAt: nowIso,
@@ -564,10 +928,11 @@ async function startServer() {
     saveDb(db);
 
     const snapshot = buildAndPersistSnapshot(db);
-    res.json({ saasState: buildSaaSState(db), snapshot });
+    res.json({ saasState: buildSaaSState(db, callerEmail), snapshot });
   });
 
-  app.post('/api/saas/workspaces/switch', (req, res) => {
+  app.post('/api/saas/workspaces/switch', (req: AuthenticatedRequest, res) => {
+    const callerEmail = req.authUser!.email;
     const { workspaceId } = req.body as { workspaceId?: string };
     const db = loadDb();
     const target = db.workspaces.find((w) => w.id === workspaceId);
@@ -575,256 +940,319 @@ async function startServer() {
       res.status(404).json({ error: 'Workspace not found.' });
       return;
     }
+    if (!getCallerMembership(target, callerEmail)) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this workspace.' });
+      return;
+    }
     db.activeWorkspaceId = target.id;
     syncRootFromWorkspace(db);
     saveDb(db);
 
     const snapshot = buildAndPersistSnapshot(db);
-    res.json({ saasState: buildSaaSState(db), snapshot });
+    res.json({ saasState: buildSaaSState(db, callerEmail), snapshot });
   });
 
-  app.patch('/api/saas/workspaces/current', (req, res) => {
-    const { name, currency } = req.body as { name?: string; currency?: CurrencyCode };
-    const db = loadDb();
-    const active = getActiveWorkspace(db);
-    const changes: string[] = [];
+  app.patch(
+    '/api/saas/workspaces/current',
+    requireActiveWorkspaceMember(['Owner', 'Admin']),
+    (req: AuthenticatedRequest, res) => {
+      const callerEmail = req.authUser!.email;
+      const { name, currency } = req.body as { name?: string; currency?: CurrencyCode };
+      const db = loadDb();
+      const active = getActiveWorkspace(db);
+      const changes: string[] = [];
 
-    if (typeof name === 'string') {
-      const cleanName = name.trim();
-      if (cleanName.length < 2) {
-        res.status(400).json({ error: 'Workspace name must be at least 2 characters.' });
+      if (typeof name === 'string') {
+        const cleanName = name.trim();
+        if (cleanName.length < 2) {
+          res.status(400).json({ error: 'Workspace name must be at least 2 characters.' });
+          return;
+        }
+        if (cleanName !== active.name) {
+          active.name = cleanName;
+          db.merchantName = cleanName;
+          changes.push(`name to "${cleanName}"`);
+        }
+      }
+
+      if (currency && ['ZAR', 'USD', 'EUR', 'GBP'].includes(currency) && currency !== active.currency) {
+        active.currency = currency;
+        db.currency = currency;
+        changes.push(`currency to ${currency}`);
+      }
+
+      if (changes.length > 0) {
+        active.auditLogs.unshift({
+          id: `aud-${Date.now()}`,
+          actorEmail: callerEmail,
+          actionType: 'workspace_updated',
+          details: `Updated workspace ${changes.join(' and ')}`,
+          createdAt: new Date().toISOString(),
+        });
+      }
+
+      saveDb(db);
+      const snapshot = buildAndPersistSnapshot(db);
+      res.json({ saasState: buildSaaSState(db, callerEmail), snapshot });
+    },
+  );
+
+  app.post(
+    '/api/saas/team/invite',
+    requireActiveWorkspaceMember(['Owner', 'Admin']),
+    (req: AuthenticatedRequest, res) => {
+      const callerEmail = req.authUser!.email;
+      const { email, role } = req.body as { email?: string; role?: TeamRole };
+      const cleanEmail = String(email ?? '').trim().toLowerCase();
+      if (!isValidEmail(cleanEmail)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
         return;
       }
-      if (cleanName !== active.name) {
-        active.name = cleanName;
-        db.merchantName = cleanName;
-        changes.push(`name to "${cleanName}"`);
+      if (!role || !VALID_TEAM_ROLES.includes(role)) {
+        res.status(400).json({ error: 'Please select a valid team role.' });
+        return;
       }
-    }
 
-    if (currency && ['ZAR', 'USD', 'EUR', 'GBP'].includes(currency) && currency !== active.currency) {
-      active.currency = currency;
-      db.currency = currency;
-      changes.push(`currency to ${currency}`);
-    }
+      const db = loadDb();
+      const active = getActiveWorkspace(db);
+      const caller = getCallerMembership(active, callerEmail);
+      if (role === 'Owner' && caller?.role !== 'Owner') {
+        res.status(403).json({ error: 'Forbidden: only a Workspace Owner can invite another Owner.' });
+        return;
+      }
 
-    if (changes.length > 0) {
+      if (active.teamMembers.some((m) => m.email.toLowerCase() === cleanEmail)) {
+        res.status(409).json({ error: `${cleanEmail} is already a member of this workspace.` });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      active.pendingInvites = active.pendingInvites.filter(
+        (inv) => !(inv.email.toLowerCase() === cleanEmail && inv.status === 'pending'),
+      );
+
+      active.pendingInvites.unshift({
+        id: `inv-${Date.now()}`,
+        email: cleanEmail,
+        role,
+        status: 'pending',
+        invitedByEmail: callerEmail,
+        invitedAt: nowIso,
+      });
+
       active.auditLogs.unshift({
         id: `aud-${Date.now()}`,
-        actorEmail: db.currentUser.email,
-        actionType: 'workspace_updated',
-        details: `Updated workspace ${changes.join(' and ')}`,
-        createdAt: new Date().toISOString(),
+        actorEmail: callerEmail,
+        actionType: 'user_invited',
+        targetEmail: cleanEmail,
+        details: `Invited ${cleanEmail} with role ${role}`,
+        createdAt: nowIso,
       });
-    }
 
-    saveDb(db);
-    const snapshot = buildAndPersistSnapshot(db);
-    res.json({ saasState: buildSaaSState(db), snapshot });
-  });
+      saveDb(db);
+      res.json({ saasState: buildSaaSState(db, callerEmail) });
+    },
+  );
 
-  app.post('/api/saas/team/invite', (req, res) => {
-    const { email, role } = req.body as { email?: string; role?: TeamRole };
-    const cleanEmail = String(email ?? '').trim().toLowerCase();
-    if (!isValidEmail(cleanEmail)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
-    }
-    if (!role || !VALID_TEAM_ROLES.includes(role)) {
-      res.status(400).json({ error: 'Please select a valid team role.' });
-      return;
-    }
-
-    const db = loadDb();
-    const active = getActiveWorkspace(db);
-
-    if (active.teamMembers.some((m) => m.email.toLowerCase() === cleanEmail)) {
-      res.status(409).json({ error: `${cleanEmail} is already a member of this workspace.` });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    active.pendingInvites = active.pendingInvites.filter(
-      (inv) => !(inv.email.toLowerCase() === cleanEmail && inv.status === 'pending'),
-    );
-
-    active.pendingInvites.unshift({
-      id: `inv-${Date.now()}`,
-      email: cleanEmail,
-      role,
-      status: 'pending',
-      invitedByEmail: db.currentUser.email,
-      invitedAt: nowIso,
-    });
-
-    active.auditLogs.unshift({
-      id: `aud-${Date.now()}`,
-      actorEmail: db.currentUser.email,
-      actionType: 'user_invited',
-      targetEmail: cleanEmail,
-      details: `Invited ${cleanEmail} with role ${role}`,
-      createdAt: nowIso,
-    });
-
-    saveDb(db);
-    res.json({ saasState: buildSaaSState(db) });
-  });
-
-  app.post('/api/saas/team/invites/:inviteId/resend', (req, res) => {
-    const { inviteId } = req.params;
-    const db = loadDb();
-    const active = getActiveWorkspace(db);
-    const invite = active.pendingInvites.find((i) => i.id === inviteId && i.status === 'pending');
-    if (!invite) {
-      res.status(404).json({ error: 'Pending invitation not found.' });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    invite.invitedAt = nowIso;
-    active.auditLogs.unshift({
-      id: `aud-${Date.now()}`,
-      actorEmail: db.currentUser.email,
-      actionType: 'invite_resent',
-      targetEmail: invite.email,
-      details: `Resent ${invite.role} invitation to ${invite.email}`,
-      createdAt: nowIso,
-    });
-
-    saveDb(db);
-    res.json({ saasState: buildSaaSState(db) });
-  });
-
-  app.delete('/api/saas/team/invites/:inviteId', (req, res) => {
-    const { inviteId } = req.params;
-    const db = loadDb();
-    const active = getActiveWorkspace(db);
-    const invite = active.pendingInvites.find((i) => i.id === inviteId);
-    if (!invite) {
-      res.status(404).json({ error: 'Invitation not found.' });
-      return;
-    }
-
-    invite.status = 'cancelled';
-    active.auditLogs.unshift({
-      id: `aud-${Date.now()}`,
-      actorEmail: db.currentUser.email,
-      actionType: 'invite_cancelled',
-      targetEmail: invite.email,
-      details: `Cancelled pending invitation for ${invite.email}`,
-      createdAt: new Date().toISOString(),
-    });
-
-    saveDb(db);
-    res.json({ saasState: buildSaaSState(db) });
-  });
-
-  app.patch('/api/saas/team/members/:memberId', (req, res) => {
-    const { memberId } = req.params;
-    const { role, status } = req.body as {
-      role?: TeamRole;
-      status?: 'active' | 'suspended';
-    };
-
-    const db = loadDb();
-    const active = getActiveWorkspace(db);
-    const member = active.teamMembers.find((m) => m.id === memberId);
-    if (!member) {
-      res.status(404).json({ error: 'Team member not found.' });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    if (role) {
-      if (!VALID_TEAM_ROLES.includes(role)) {
-        res.status(400).json({ error: 'Invalid role selected.' });
+  app.post(
+    '/api/saas/team/invites/:inviteId/resend',
+    requireActiveWorkspaceMember(['Owner', 'Admin']),
+    (req: AuthenticatedRequest, res) => {
+      const callerEmail = req.authUser!.email;
+      const { inviteId } = req.params;
+      const db = loadDb();
+      const active = getActiveWorkspace(db);
+      const invite = active.pendingInvites.find((i) => i.id === inviteId && i.status === 'pending');
+      if (!invite) {
+        res.status(404).json({ error: 'Pending invitation not found.' });
         return;
       }
-      if (member.role === 'Owner' && role !== 'Owner') {
-        const ownerCount = active.teamMembers.filter(
-          (m) => m.role === 'Owner' && m.status === 'active',
-        ).length;
-        if (ownerCount <= 1) {
-          res.status(400).json({ error: 'Workspace must retain at least one active Owner.' });
+
+      const nowIso = new Date().toISOString();
+      invite.invitedAt = nowIso;
+      active.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        actorEmail: callerEmail,
+        actionType: 'invite_resent',
+        targetEmail: invite.email,
+        details: `Resent ${invite.role} invitation to ${invite.email}`,
+        createdAt: nowIso,
+      });
+
+      saveDb(db);
+      res.json({ saasState: buildSaaSState(db, callerEmail) });
+    },
+  );
+
+  app.delete(
+    '/api/saas/team/invites/:inviteId',
+    requireActiveWorkspaceMember(['Owner', 'Admin']),
+    (req: AuthenticatedRequest, res) => {
+      const callerEmail = req.authUser!.email;
+      const { inviteId } = req.params;
+      const db = loadDb();
+      const active = getActiveWorkspace(db);
+      const invite = active.pendingInvites.find((i) => i.id === inviteId);
+      if (!invite) {
+        res.status(404).json({ error: 'Invitation not found.' });
+        return;
+      }
+
+      invite.status = 'cancelled';
+      active.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        actorEmail: callerEmail,
+        actionType: 'invite_cancelled',
+        targetEmail: invite.email,
+        details: `Cancelled pending invitation for ${invite.email}`,
+        createdAt: new Date().toISOString(),
+      });
+
+      saveDb(db);
+      res.json({ saasState: buildSaaSState(db, callerEmail) });
+    },
+  );
+
+  app.patch(
+    '/api/saas/team/members/:memberId',
+    requireActiveWorkspaceMember(['Owner', 'Admin']),
+    (req: AuthenticatedRequest, res) => {
+      const callerEmail = req.authUser!.email;
+      const { memberId } = req.params;
+      const { role, status } = req.body as {
+        role?: TeamRole;
+        status?: 'active' | 'suspended';
+      };
+
+      const db = loadDb();
+      const active = getActiveWorkspace(db);
+      const caller = getCallerMembership(active, callerEmail);
+      const member = active.teamMembers.find((m) => m.id === memberId);
+      if (!member) {
+        res.status(404).json({ error: 'Team member not found.' });
+        return;
+      }
+
+      // Admin cannot modify or privilege-escalate Owner accounts
+      if (caller?.role !== 'Owner') {
+        if (member.role === 'Owner') {
+          res.status(403).json({ error: 'Forbidden: Admins cannot modify a Workspace Owner.' });
+          return;
+        }
+        if (role === 'Owner') {
+          res.status(403).json({ error: 'Forbidden: Admins cannot promote members to Owner.' });
           return;
         }
       }
-      if (member.role !== role) {
-        const prevRole = member.role;
-        member.role = role;
-        active.auditLogs.unshift({
-          id: `aud-${Date.now()}`,
-          actorEmail: db.currentUser.email,
-          actionType: 'role_changed',
-          targetEmail: member.email,
-          details: `Changed ${member.email} role from ${prevRole} to ${role}`,
-          createdAt: nowIso,
-        });
-      }
-    }
 
-    if (status && (status === 'active' || status === 'suspended')) {
-      if (member.role === 'Owner' && status === 'suspended') {
-        res.status(400).json({ error: 'Workspace Owner access cannot be suspended.' });
+      const nowIso = new Date().toISOString();
+      if (role) {
+        if (!VALID_TEAM_ROLES.includes(role)) {
+          res.status(400).json({ error: 'Invalid role selected.' });
+          return;
+        }
+        if (member.role === 'Owner' && role !== 'Owner') {
+          const ownerCount = active.teamMembers.filter(
+            (m) => m.role === 'Owner' && m.status === 'active',
+          ).length;
+          if (ownerCount <= 1) {
+            res.status(400).json({ error: 'Workspace must retain at least one active Owner.' });
+            return;
+          }
+        }
+        if (member.role !== role) {
+          const prevRole = member.role;
+          member.role = role;
+          active.auditLogs.unshift({
+            id: `aud-${Date.now()}`,
+            actorEmail: callerEmail,
+            actionType: 'role_changed',
+            targetEmail: member.email,
+            details: `Changed ${member.email} role from ${prevRole} to ${role}`,
+            createdAt: nowIso,
+          });
+        }
+      }
+
+      if (status && (status === 'active' || status === 'suspended')) {
+        if (member.role === 'Owner' && status === 'suspended') {
+          res.status(400).json({ error: 'Workspace Owner access cannot be suspended.' });
+          return;
+        }
+        if (member.email.toLowerCase() === callerEmail.toLowerCase() && status === 'suspended') {
+          res.status(400).json({ error: 'You cannot suspend your own account.' });
+          return;
+        }
+        if (member.status !== status) {
+          member.status = status;
+          active.auditLogs.unshift({
+            id: `aud-${Date.now() + 1}`,
+            actorEmail: callerEmail,
+            actionType: status === 'suspended' ? 'access_suspended' : 'access_reactivated',
+            targetEmail: member.email,
+            details:
+              status === 'suspended'
+                ? `Suspended workspace access for ${member.email}`
+                : `Reactivated workspace access for ${member.email}`,
+            createdAt: nowIso,
+          });
+        }
+      }
+
+      saveDb(db);
+      res.json({ saasState: buildSaaSState(db, callerEmail) });
+    },
+  );
+
+  app.delete(
+    '/api/saas/team/members/:memberId',
+    requireActiveWorkspaceMember(['Owner', 'Admin']),
+    (req: AuthenticatedRequest, res) => {
+      const callerEmail = req.authUser!.email;
+      const { memberId } = req.params;
+      const db = loadDb();
+      const active = getActiveWorkspace(db);
+      const caller = getCallerMembership(active, callerEmail);
+      const member = active.teamMembers.find((m) => m.id === memberId);
+      if (!member) {
+        res.status(404).json({ error: 'Team member not found.' });
         return;
       }
-      if (member.email.toLowerCase() === db.currentUser.email.toLowerCase() && status === 'suspended') {
-        res.status(400).json({ error: 'You cannot suspend your own account.' });
+      if (member.role === 'Owner') {
+        if (caller?.role !== 'Owner') {
+          res.status(403).json({ error: 'Forbidden: Admins cannot remove a Workspace Owner.' });
+          return;
+        }
+        const activeOwners = active.teamMembers.filter(
+          (m) => m.role === 'Owner' && m.status === 'active',
+        ).length;
+        if (activeOwners <= 1) {
+          res.status(400).json({ error: 'The final active Workspace Owner cannot be removed.' });
+          return;
+        }
+      }
+      if (member.email.toLowerCase() === callerEmail.toLowerCase()) {
+        res.status(400).json({ error: 'You cannot remove your own membership from here.' });
         return;
       }
-      if (member.status !== status) {
-        member.status = status;
-        active.auditLogs.unshift({
-          id: `aud-${Date.now() + 1}`,
-          actorEmail: db.currentUser.email,
-          actionType: status === 'suspended' ? 'access_suspended' : 'access_reactivated',
-          targetEmail: member.email,
-          details:
-            status === 'suspended'
-              ? `Suspended workspace access for ${member.email}`
-              : `Reactivated workspace access for ${member.email}`,
-          createdAt: nowIso,
-        });
-      }
-    }
 
-    saveDb(db);
-    res.json({ saasState: buildSaaSState(db) });
-  });
+      active.teamMembers = active.teamMembers.filter((m) => m.id !== memberId);
+      active.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        actorEmail: callerEmail,
+        actionType: 'access_removed',
+        targetEmail: member.email,
+        details: `Removed ${member.email} (${member.role}) from workspace`,
+        createdAt: new Date().toISOString(),
+      });
 
-  app.delete('/api/saas/team/members/:memberId', (req, res) => {
-    const { memberId } = req.params;
-    const db = loadDb();
-    const active = getActiveWorkspace(db);
-    const member = active.teamMembers.find((m) => m.id === memberId);
-    if (!member) {
-      res.status(404).json({ error: 'Team member not found.' });
-      return;
-    }
-    if (member.role === 'Owner') {
-      res.status(400).json({ error: 'The Workspace Owner cannot be removed.' });
-      return;
-    }
-    if (member.email.toLowerCase() === db.currentUser.email.toLowerCase()) {
-      res.status(400).json({ error: 'You cannot remove your own membership from here.' });
-      return;
-    }
+      saveDb(db);
+      res.json({ saasState: buildSaaSState(db, callerEmail) });
+    },
+  );
 
-    active.teamMembers = active.teamMembers.filter((m) => m.id !== memberId);
-    active.auditLogs.unshift({
-      id: `aud-${Date.now()}`,
-      actorEmail: db.currentUser.email,
-      actionType: 'access_removed',
-      targetEmail: member.email,
-      details: `Removed ${member.email} (${member.role}) from workspace`,
-      createdAt: new Date().toISOString(),
-    });
-
-    saveDb(db);
-    res.json({ saasState: buildSaaSState(db) });
-  });
-
-  app.patch('/api/saas/profile', (req, res) => {
+  app.patch('/api/saas/profile', requireActiveWorkspaceMember(), (req: AuthenticatedRequest, res) => {
+    const callerEmail = req.authUser!.email;
     const { name, notificationPreferences } = req.body as {
       name?: string;
       notificationPreferences?: Partial<NotificationPreferences>;
@@ -832,14 +1260,16 @@ async function startServer() {
     const db = loadDb();
     if (typeof name === 'string' && name.trim().length >= 2) {
       const cleanName = name.trim().slice(0, 120);
-      db.currentUser.name = cleanName;
+      if (db.currentUser.email.toLowerCase() === callerEmail.toLowerCase()) {
+        db.currentUser.name = cleanName;
+      }
       for (const ws of db.workspaces) {
         for (const m of ws.teamMembers) {
-          if (m.email.toLowerCase() === db.currentUser.email.toLowerCase()) {
+          if (m.email.toLowerCase() === callerEmail.toLowerCase()) {
             m.name = cleanName;
           }
         }
-        if (ws.ownerEmail.toLowerCase() === db.currentUser.email.toLowerCase()) {
+        if (ws.ownerEmail.toLowerCase() === callerEmail.toLowerCase()) {
           ws.ownerName = cleanName;
         }
       }
@@ -852,33 +1282,45 @@ async function startServer() {
     }
 
     saveDb(db);
-    res.json({ saasState: buildSaaSState(db) });
+    res.json({ saasState: buildSaaSState(db, callerEmail) });
   });
 
-  app.post('/api/saas/onboarding', (req, res) => {
-    const patch = req.body as Partial<OnboardingState>;
-    const db = loadDb();
-    const active = getActiveWorkspace(db);
-    active.onboarding = {
-      ...active.onboarding,
-      ...patch,
-    };
-    saveDb(db);
-    res.json({ saasState: buildSaaSState(db) });
-  });
+  app.post(
+    '/api/saas/onboarding',
+    requireActiveWorkspaceMember(['Owner', 'Admin', 'Inventory Manager', 'Content Manager', 'Marketplace Manager']),
+    (req: AuthenticatedRequest, res) => {
+      const patch = req.body as Partial<OnboardingState>;
+      const db = loadDb();
+      const active = getActiveWorkspace(db);
+      active.onboarding = {
+        ...active.onboarding,
+        ...patch,
+      };
+      saveDb(db);
+      res.json({ saasState: buildSaaSState(db, req.authUser?.email) });
+    },
+  );
 
   // ============================================================================
-  // EXISTING OPERATIONS EXECUTION ROUTES (ACTIVE WORKSPACE SCOPED)
+  // EXISTING OPERATIONS EXECUTION ROUTES (ACTIVE WORKSPACE SCOPED + RBAC)
   // ============================================================================
 
-  app.get('/api/ops/state', (_req, res) => {
+  const WRITE_OPS_ROLES: TeamRole[] = [
+    'Owner',
+    'Admin',
+    'Inventory Manager',
+    'Content Manager',
+    'Marketplace Manager',
+  ];
+
+  app.get('/api/ops/state', requireActiveWorkspaceMember(), (_req, res) => {
     const db = loadDb();
     const snapshot = buildAndPersistSnapshot(db);
     res.json({ snapshot });
   });
 
   // Merchant Feedback Loop: Accept, Reject (with reason), Mark Implemented, or Restore a recommendation
-  app.post('/api/ops/recommendations/:decisionId/feedback', (req, res) => {
+  app.post('/api/ops/recommendations/:decisionId/feedback', requireActiveWorkspaceMember(WRITE_OPS_ROLES), (req, res) => {
     const { decisionId } = req.params;
     const { outcome, rejectionReason, rejectionNote } = req.body as {
       outcome: 'accepted' | 'rejected' | 'implemented' | 'restore';
@@ -991,7 +1433,7 @@ async function startServer() {
   });
 
   // Revenue Recovered & Issue Resolution Validation endpoint
-  app.post('/api/ops/recommendations/:decisionId/validate', (req, res) => {
+  app.post('/api/ops/recommendations/:decisionId/validate', requireActiveWorkspaceMember(WRITE_OPS_ROLES), (req, res) => {
     const { decisionId } = req.params;
     const { verifiedRevenueRecovered, validationNotes, issueResolvedConfirmed } = req.body as {
       verifiedRevenueRecovered: number;
@@ -1019,6 +1461,7 @@ async function startServer() {
       rec,
       existingEntry.category,
       existingEntry.actionType,
+      db.currency,
     );
 
     db.recommendationLedger[decisionId] = {
@@ -1053,7 +1496,7 @@ async function startServer() {
   });
 
   // Update Task status, owner, playbook steps, notes, evidence, or resolve into Historical Learning Engine
-  app.post('/api/ops/tasks/:taskId', (req, res) => {
+  app.post('/api/ops/tasks/:taskId', requireActiveWorkspaceMember(WRITE_OPS_ROLES), (req, res) => {
     const { taskId } = req.params;
     const patch = req.body as TaskOverride & {
       resolutionHoursOverride?: number;
@@ -1143,6 +1586,7 @@ async function startServer() {
         updatedSkuRecord,
         targetTask.category,
         targetTask.actionType ?? 'replenish_stock',
+        db.currency,
       );
 
       if (db.recommendationLedger[decisionId]) {
@@ -1189,8 +1633,13 @@ async function startServer() {
   });
 
   // Ingest CSV or JSON from Upload or Marketplace API Connector
-  app.post('/api/ops/ingest', (req, res) => {
+  app.post('/api/ops/ingest', requireActiveWorkspaceMember(WRITE_OPS_ROLES), (req: AuthenticatedRequest, res) => {
     try {
+      const payloadByteLength = Buffer.byteLength(JSON.stringify(req.body ?? {}), 'utf-8');
+      if (payloadByteLength > MAX_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Upload payload exceeds the 50MB limit.' });
+        return;
+      }
       const {
         format,
         payload,
@@ -1269,9 +1718,16 @@ async function startServer() {
       active.onboarding.showMarketplaceSetupModal = false;
 
       saveDb(db);
-      const snapshot = buildAndPersistSnapshot(db, true);
+      const snapshot = buildAndPersistSnapshot(db, {
+        autoVerify: true,
+        reopenRegressions: true,
+      });
 
-      res.json({ snapshot, ingestedCount: unified.length, saasState: buildSaaSState(db) });
+      res.json({
+        snapshot,
+        ingestedCount: unified.length,
+        saasState: buildSaaSState(db, req.authUser?.email),
+      });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to process uploaded merchant data.',
@@ -1280,8 +1736,14 @@ async function startServer() {
   });
 
   // Upload a specific export into a Marketplace Data Center slot
-  app.post('/api/ops/data-centers/upload-slot', (req, res) => {
+  app.post('/api/ops/data-centers/upload-slot', requireActiveWorkspaceMember(WRITE_OPS_ROLES), (req: AuthenticatedRequest, res) => {
     try {
+      const payloadByteLength = Buffer.byteLength(JSON.stringify(req.body ?? {}), 'utf-8');
+      if (payloadByteLength > MAX_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Upload file exceeds the 50MB limit.' });
+        return;
+      }
+
       const {
         slotId,
         format,
@@ -1346,9 +1808,16 @@ async function startServer() {
       active.onboarding.showMarketplaceSetupModal = false;
 
       saveDb(db);
-      const snapshot = buildAndPersistSnapshot(db, true);
+      const snapshot = buildAndPersistSnapshot(db, {
+        autoVerify: true,
+        reopenRegressions: true,
+      });
 
-      res.json({ snapshot, ingestedCount: rawRows.length, saasState: buildSaaSState(db) });
+      res.json({
+        snapshot,
+        ingestedCount: rawRows.length,
+        saasState: buildSaaSState(db, req.authUser?.email),
+      });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to process marketplace export.',
@@ -1356,8 +1825,8 @@ async function startServer() {
     }
   });
 
-  // Clear a single upload slot or all slots for a marketplace
-  app.post('/api/ops/data-centers/clear-slot', (req, res) => {
+  // Clear a single upload slot or all slots for a marketplace (cleanly preserving sibling slot fields)
+  app.post('/api/ops/data-centers/clear-slot', requireActiveWorkspaceMember(WRITE_OPS_ROLES), (req, res) => {
     const { slotId, channel } = req.body as {
       slotId?: MarketplaceFeedSlotId;
       channel?: ChannelId;
@@ -1374,6 +1843,14 @@ async function startServer() {
           lastUploadedAt: null,
           recordsImported: 0,
         };
+        const remainingUploadedSlots = MARKETPLACE_FEED_SLOTS
+          .filter((s) => s.channel === def.channel && s.slotId !== slotId && db.feedSlots[s.slotId]?.status === 'uploaded')
+          .map((s) => s.slotId);
+        db.records = clearSlotFieldsFromRecords(db.records, {
+          channel: def.channel,
+          slotId,
+          remainingUploadedSlots,
+        });
       }
     } else if (channel) {
       for (const def of MARKETPLACE_FEED_SLOTS) {
@@ -1387,6 +1864,7 @@ async function startServer() {
           };
         }
       }
+      db.records = clearSlotFieldsFromRecords(db.records, { channel });
     }
 
     saveDb(db);
@@ -1395,7 +1873,7 @@ async function startServer() {
   });
 
   // Update currency preference
-  app.post('/api/ops/currency', (req, res) => {
+  app.post('/api/ops/currency', requireActiveWorkspaceMember(['Owner', 'Admin']), (req: AuthenticatedRequest, res) => {
     const { currency } = req.body as { currency: CurrencyCode };
     if (!['ZAR', 'USD', 'EUR', 'GBP'].includes(currency)) {
       res.status(400).json({ error: 'Unsupported currency.' });
@@ -1406,11 +1884,11 @@ async function startServer() {
     saveDb(db);
 
     const snapshot = buildAndPersistSnapshot(db);
-    res.json({ snapshot, saasState: buildSaaSState(db) });
+    res.json({ snapshot, saasState: buildSaaSState(db, req.authUser?.email) });
   });
 
   // Reset active workspace data cleanly (loads sample seed for primary or clears slots)
-  app.post('/api/ops/reset', (_req, res) => {
+  app.post('/api/ops/reset', requireActiveWorkspaceMember(['Owner', 'Admin']), (req: AuthenticatedRequest, res) => {
     const db = loadDb();
     const active = getActiveWorkspace(db);
     if (active.id === 'ws-vanguard-primary') {
@@ -1434,11 +1912,11 @@ async function startServer() {
     }
     saveDb(db);
     const snapshot = buildAndPersistSnapshot(db);
-    res.json({ snapshot, saasState: buildSaaSState(db) });
+    res.json({ snapshot, saasState: buildSaaSState(db, req.authUser?.email) });
   });
 
   // Operations Director Q&A endpoint
-  app.post('/api/director/ask', async (req, res) => {
+  app.post('/api/director/ask', requireActiveWorkspaceMember(), async (req, res) => {
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -1447,6 +1925,8 @@ async function startServer() {
       return;
     }
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
       const { question } = req.body as { question: string };
       if (!question || !question.trim()) {
@@ -1456,19 +1936,20 @@ async function startServer() {
 
       const db = loadDb();
       const snapshot = buildAndPersistSnapshot(db);
+      const cur = snapshot.currency;
 
       const prompt = `You are employed as the Head of Ecommerce, Operations Director, Inventory Planner, Marketplace Specialist, and Commercial Manager for ${snapshot.merchantName}.
 
-Live War Room State (Commercial Safety & Trust Engine — Never Combine Distinct Metrics):
-- 14-Day Revenue At Risk (SKU-deduplicated): R${snapshot.revenueAtRisk.toLocaleString()}
-- 14-Day Net Margin Risk (SKU-deduplicated): R${snapshot.netMarginRisk14d.toLocaleString()}
-- 14-Day Recoverable Margin: R${snapshot.revenueRecoverable.toLocaleString()}
-- Working Capital Trapped (>90d stock): R${snapshot.workingCapitalTrapped.toLocaleString()}
-- Monthly Storage Fee Exposure (>150d stock): R${snapshot.storageFeeExposure.toLocaleString()}
-- 14-Day Return Cost Exposure (>6% returns): R${snapshot.returnCostExposure.toLocaleString()}
+Live War Room State (Commercial Safety & Trust Engine — Reporting Currency: ${cur}):
+- 14-Day Revenue At Risk (SKU-deduplicated): ${formatMoney(snapshot.revenueAtRisk, cur)}
+- 14-Day Net Margin Risk (SKU-deduplicated): ${formatMoney(snapshot.netMarginRisk14d, cur)}
+- 14-Day Recoverable Margin: ${formatMoney(snapshot.revenueRecoverable, cur)}
+- Working Capital Trapped (>90d stock): ${formatMoney(snapshot.workingCapitalTrapped, cur)}
+- Monthly Storage Fee Exposure (>150d stock): ${formatMoney(snapshot.storageFeeExposure, cur)}
+- 14-Day Return Cost Exposure (>6% returns): ${formatMoney(snapshot.returnCostExposure, cur)}
 - Critical Issues: ${snapshot.criticalIssuesCount} | High Issues: ${snapshot.highIssuesCount}
 - Tasks Due Today: ${snapshot.tasksDueTodayCount} | Overdue Tasks: ${snapshot.overdueTasksCount}
-- Verified Revenue Recovered This Month: R${snapshot.revenueRecoveredThisMonth.toLocaleString()}
+- Verified Revenue Recovered This Month: ${formatMoney(snapshot.revenueRecoveredThisMonth, cur)}
 
 Merchant Validation & Recommendation Accuracy:
 - Presented: ${snapshot.recommendationAccuracy.totalPresented} | Accepted: ${snapshot.recommendationAccuracy.acceptedCount} | Rejected: ${snapshot.recommendationAccuracy.rejectedCount} | Implemented: ${snapshot.recommendationAccuracy.implementedCount} | Verified: ${snapshot.recommendationAccuracy.verifiedCount}
@@ -1511,14 +1992,15 @@ ${JSON.stringify(
   2,
 )}
 
-Merchant Question: "${question}"
+Merchant Question: "${question.trim().slice(0, 500)}"
 
-Respond with commercially safe operational decisions, exact calculations, assigned owners, and ZAR recovery targets—never recommend below-cost pricing, and warn if any analyses are blocked due to missing exports.`;
+Respond with commercially safe operational decisions, exact calculations, assigned owners, and ${cur} recovery targets—never recommend below-cost pricing, and warn if any analyses are blocked due to missing exports.`;
 
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: prompt,
         config: {
+          abortSignal: controller.signal,
           systemInstruction:
             'You are an internal Ecommerce Operations Director. Answer strictly with concrete decisions, owners, and expected revenue recovery grounded in the live data.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -1561,11 +2043,24 @@ Respond with commercially safe operational decisions, exact calculations, assign
         } satisfies OperationsDirectorAnswer,
       });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Operations Director request failed.',
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      res.status(isTimeout ? 504 : 502).json({
+        error: isTimeout
+          ? 'Operations Director request timed out after 12 seconds.'
+          : err instanceof Error
+            ? err.message
+            : 'Operations Director request failed.',
       });
+    } finally {
+      clearTimeout(timeoutId);
     }
   });
+
+  return app;
+}
+
+async function startServer() {
+  const app = createApp();
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -1587,4 +2082,6 @@ Respond with commercially safe operational decisions, exact calculations, assign
   });
 }
 
-startServer();
+if (process.env.NODE_ENV !== 'test') {
+  startServer();
+}

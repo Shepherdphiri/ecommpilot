@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import {
   filterDecisionsForRolePack,
@@ -10,14 +10,26 @@ import { formatCompactDate, formatMoney } from '../utils/format.ts';
 
 interface EmailViewProps {
   snapshot: WarRoomSnapshot;
+  defaultRecipientEmail?: string;
   onSaveDailyBrief?: (rolePack: RoleActionPackId, recipientEmail: string) => Promise<void>;
 }
 
-export const EmailView: React.FC<EmailViewProps> = ({ snapshot, onSaveDailyBrief }) => {
-  const [recipientEmail, setRecipientEmail] = useState('sheperdphiri88@gmail.com');
+export const EmailView: React.FC<EmailViewProps> = ({
+  snapshot,
+  defaultRecipientEmail = '',
+  onSaveDailyBrief,
+}) => {
+  const [recipientEmail, setRecipientEmail] = useState(defaultRecipientEmail);
   const [sendSchedule, setSendSchedule] = useState('06:30 Local Time');
   const [selectedPack, setSelectedPack] = useState<RoleActionPackId>('all');
   const [copiedMode, setCopiedMode] = useState<'html' | 'text' | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!recipientEmail && defaultRecipientEmail) {
+      setRecipientEmail(defaultRecipientEmail);
+    }
+  }, [defaultRecipientEmail, recipientEmail]);
 
   const {
     currency,
@@ -116,19 +128,35 @@ export const EmailView: React.FC<EmailViewProps> = ({ snapshot, onSaveDailyBrief
   ]);
 
   const handleCopyPlain = async () => {
-    await navigator.clipboard.writeText(plainTextEmail);
-    setCopiedMode('text');
-    setTimeout(() => setCopiedMode(null), 1800);
-    if (onSaveDailyBrief) void onSaveDailyBrief(selectedPack, recipientEmail).catch(() => {});
+    setCopyError(null);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard access is unavailable in this browser context.');
+      }
+      await navigator.clipboard.writeText(plainTextEmail);
+      setCopiedMode('text');
+      setTimeout(() => setCopiedMode(null), 1800);
+      if (onSaveDailyBrief) void onSaveDailyBrief(selectedPack, recipientEmail).catch(() => {});
+    } catch (err) {
+      setCopyError(err instanceof Error ? err.message : 'Unable to copy brief to clipboard.');
+    }
   };
 
   const handleCopyHtml = async () => {
+    setCopyError(null);
     const el = document.getElementById('ecompilot-ops-email-body');
     if (!el) return;
-    await navigator.clipboard.writeText(el.innerHTML);
-    setCopiedMode('html');
-    setTimeout(() => setCopiedMode(null), 1800);
-    if (onSaveDailyBrief) void onSaveDailyBrief(selectedPack, recipientEmail).catch(() => {});
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard access is unavailable in this browser context.');
+      }
+      await navigator.clipboard.writeText(el.innerHTML);
+      setCopiedMode('html');
+      setTimeout(() => setCopiedMode(null), 1800);
+      if (onSaveDailyBrief) void onSaveDailyBrief(selectedPack, recipientEmail).catch(() => {});
+    } catch (err) {
+      setCopyError(err instanceof Error ? err.message : 'Unable to copy HTML brief to clipboard.');
+    }
   };
 
   return (
@@ -143,6 +171,7 @@ export const EmailView: React.FC<EmailViewProps> = ({ snapshot, onSaveDailyBrief
               <input
                 id="email-recipient"
                 type="email"
+                placeholder="ops@yourcompany.com"
                 value={recipientEmail}
                 onChange={(e) => setRecipientEmail(e.target.value)}
                 className="mt-0.5 w-60 rounded-md border border-slate-200 px-2.5 py-1 text-xs text-slate-900 focus:border-blue-700 focus:outline-none"
@@ -203,6 +232,11 @@ export const EmailView: React.FC<EmailViewProps> = ({ snapshot, onSaveDailyBrief
             </button>
           ))}
         </div>
+        {copyError && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            {copyError}
+          </div>
+        )}
       </div>
 
       <div className="mx-auto max-w-3xl overflow-hidden rounded-xl border border-slate-200 bg-white">

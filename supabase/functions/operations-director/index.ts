@@ -2,6 +2,18 @@ import { GoogleGenAI, Type } from 'npm:@google/genai@1.30.0';
 import { corsHeaders, handleCorsPreflight } from '../_shared/cors.ts';
 import { requireWorkspaceAuth, ResponseError } from '../_shared/supabase.ts';
 
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  ZAR: 'R',
+  USD: '$',
+  EUR: '€',
+  GBP: '£',
+};
+
+function fmtMoney(amount: number, currency: string): string {
+  const sym = CURRENCY_SYMBOLS[currency] ?? `${currency} `;
+  return `${sym}${Math.round(amount).toLocaleString()}`;
+}
+
 Deno.serve(async (req: Request) => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
@@ -9,71 +21,77 @@ Deno.serve(async (req: Request) => {
   try {
     const body = await req.json();
     const workspaceId = String(body.workspaceId ?? '');
-    const question = String(body.question ?? 'What should I focus on today?').trim();
+    const question = String(body.question ?? 'What should I focus on today?')
+      .trim()
+      .slice(0, 500);
+
+    if (!question) {
+      throw new ResponseError('Question cannot be empty.', 400);
+    }
 
     const auth = await requireWorkspaceAuth(req, workspaceId);
 
-    // Query live Supabase PostgreSQL tables exclusively (never local demo data)
-    const [
-      wsRes,
-      productsRes,
-      channelsRes,
-      inventoryRes,
-      ordersRes,
-      issuesRes,
-      tasksRes,
-      recsRes,
-    ] = await Promise.all([
-      auth.adminClient.from('workspaces').select('name, default_currency').eq('id', workspaceId).single(),
-      auth.adminClient.from('products').select('id, master_sku, title, category').eq('workspace_id', workspaceId).limit(100),
-      auth.adminClient.from('product_channels').select('id, channel, channel_sku, selling_price, unit_cost, listing_status, buy_box_owned, return_rate_pct').eq('workspace_id', workspaceId).limit(100),
-      auth.adminClient.from('inventory_snapshots').select('product_channel_id, available_inventory, days_cover, lead_time_days, daily_velocity, dispatch_sla_breach_pct').eq('workspace_id', workspaceId).eq('is_current', true).limit(100),
-      auth.adminClient.from('orders').select('channel, order_status, gross_amount, sla_breached, ordered_at').eq('workspace_id', workspaceId).order('ordered_at', { ascending: false }).limit(50),
-      auth.adminClient.from('issues').select('decision_key, channel, sku, product_title, category, severity, title, root_cause, status').eq('workspace_id', workspaceId).in('status', ['open', 'in_progress']).limit(40),
-      auth.adminClient.from('tasks').select('task_code, channel, sku, product_title, priority, assigned_role, status, due_date').eq('workspace_id', workspaceId).neq('status', 'Resolved').neq('status', 'Cancelled').limit(40),
-      auth.adminClient.from('recommendations').select('decision_key, channel, sku, recommended_action, expected_result, owner_role, estimated_revenue_at_risk_14d, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, confidence_score, lifecycle_status').eq('workspace_id', workspaceId).in('lifecycle_status', ['presented', 'accepted']).order('priority_score', { ascending: false }).limit(25),
-    ]);
+    // Execute workspace-wide SQL aggregate RPC so 1,000 - 10,000+ SKU workspaces never silently truncate
+    const { data: summary, error: rpcErr } = await auth.adminClient.rpc(
+      'get_workspace_director_summary',
+      { p_workspace_id: auth.workspaceId },
+    );
 
-    if (wsRes.error) throw wsRes.error;
-    if (productsRes.error) throw productsRes.error;
-    if (channelsRes.error) throw channelsRes.error;
-    if (inventoryRes.error) throw inventoryRes.error;
-    if (ordersRes.error) throw ordersRes.error;
-    if (issuesRes.error) throw issuesRes.error;
-    if (tasksRes.error) throw tasksRes.error;
-    if (recsRes.error) throw recsRes.error;
+    if (rpcErr) throw rpcErr;
+    const agg = (summary ?? {}) as {
+      workspaceName?: string;
+      currency?: string;
+      totalChannelSkus?: number;
+      revenueAtRisk14d?: number;
+      netMarginRisk14d?: number;
+      recoverableMargin14d?: number;
+      openIssuesCount?: number;
+      criticalIssuesCount?: number;
+      openTasksCount?: number;
+      overdueTasksCount?: number;
+      verifiedRecoveredThisMonth?: number;
+      channelBreakdown?: Array<Record<string, unknown>>;
+      topDecisions?: Array<{
+        decisionId: string;
+        taskId?: string;
+        channel: string;
+        sku: string;
+        productTitle: string;
+        issue: string;
+        severity: string;
+        ownerRole: string;
+        recommendedAction: string;
+        recoverableMargin14d: number;
+      }>;
+      topTasks?: Array<Record<string, unknown>>;
+    };
 
-    const workspace = wsRes.data;
-    const currency = workspace?.default_currency ?? 'ZAR';
-    const recs = recsRes.data ?? [];
-    const issues = issuesRes.data ?? [];
-    const tasks = tasksRes.data ?? [];
-    const channels = channelsRes.data ?? [];
-    const inventory = inventoryRes.data ?? [];
-    const orders = ordersRes.data ?? [];
-    const products = productsRes.data ?? [];
-
-    const total14dMarginRisk = recs.reduce((s, r) => s + Number(r.estimated_net_margin_risk_14d ?? 0), 0);
-    const total14dRecMargin = recs.reduce((s, r) => s + Number(r.estimated_recoverable_margin_14d ?? 0), 0);
+    const currency = String(agg.currency ?? 'ZAR');
+    const topDecisions = agg.topDecisions ?? [];
+    const total14dMarginRisk = Number(agg.netMarginRisk14d ?? 0);
+    const total14dRecMargin = Number(agg.recoverableMargin14d ?? 0);
+    const openIssuesCount = Number(agg.openIssuesCount ?? 0);
+    const openTasksCount = Number(agg.openTasksCount ?? 0);
+    const totalChannelSkus = Number(agg.totalChannelSkus ?? 0);
 
     const buildDeterministicLiveAnswer = () => {
-      const topRecs = recs.slice(0, 4);
+      const topRecs = topDecisions.slice(0, 4);
       return {
         question,
         headlineDecision:
           topRecs.length > 0
-            ? `${topRecs[0].recommended_action} (${topRecs[0].channel} · ${topRecs[0].sku})`
+            ? `${topRecs[0].recommendedAction} (${topRecs[0].channel} · ${topRecs[0].sku})`
             : 'No open critical decisions found in workspace database.',
         directAnswer:
           topRecs.length > 0
-            ? `Across ${products.length} catalog SKUs (${channels.length} channel listings, ${inventory.length} active inventory snapshots, ${orders.length} recent orders), Supabase tracks ${issues.length} open issues and ${tasks.length} active tasks representing ${currency} ${Math.round(total14dMarginRisk).toLocaleString()} in 14d net margin risk and ${currency} ${Math.round(total14dRecMargin).toLocaleString()} in recoverable margin.`
-            : `Your workspace (${workspace?.name ?? 'Merchant'}) has zero open critical alerts across ${products.length} SKUs. Upload fresh marketplace exports in Data Centers to run diagnostics.`,
+            ? `Across ${totalChannelSkus} live channel SKUs in ${agg.workspaceName ?? 'your workspace'}, Supabase tracks ${openIssuesCount} open issues (${Number(agg.criticalIssuesCount ?? 0)} critical) and ${openTasksCount} open tasks representing ${fmtMoney(total14dMarginRisk, currency)} in 14d net margin risk and ${fmtMoney(total14dRecMargin, currency)} in recoverable margin. Verified recovery this month totals ${fmtMoney(Number(agg.verifiedRecoveredThisMonth ?? 0), currency)}.`
+            : `Your workspace (${agg.workspaceName ?? 'Merchant'}) has zero open critical alerts across ${totalChannelSkus} channel SKUs. Upload fresh marketplace exports in Data Centers to run diagnostics.`,
         actionPlan: topRecs.map((r, idx) => ({
           step: idx + 1,
           marketplace: r.channel,
-          action: r.recommended_action,
-          owner: r.owner_role,
-          expectedRecovery: `${currency} ${Math.round(Number(r.estimated_recoverable_margin_14d ?? 0)).toLocaleString()}`,
+          action: r.recommendedAction,
+          owner: r.ownerRole,
+          expectedRecovery: fmtMoney(Number(r.recoverableMargin14d ?? 0), currency),
         })),
         generatedAt: new Date().toISOString(),
       };
@@ -87,36 +105,26 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const ai = new GoogleGenAI({ apiKey });
-    const liveContext = {
-      workspace: workspace?.name ?? 'Merchant',
-      currency,
-      counts: {
-        products: products.length,
-        productChannels: channels.length,
-        inventorySnapshots: inventory.length,
-        recentOrders: orders.length,
-        openIssues: issues.length,
-        openTasks: tasks.length,
-      },
-      total14dNetMarginRisk: Math.round(total14dMarginRisk),
-      total14dRecoverableMargin: Math.round(total14dRecMargin),
-      topRecommendations: recs.slice(0, 10),
-      openIssues: issues.slice(0, 12),
-      activeTasks: tasks.slice(0, 12),
-    };
-
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
     let answer = buildDeterministicLiveAnswer();
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
       const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-4-hydrogen',
         contents: [
           'You are the Head of Ecommerce Operations Director for EcomPilot AI.',
-          'Base your answer STRICTLY on the live Supabase PostgreSQL records below. Never invent SKUs or numbers.',
-          `Live Database State:\n${JSON.stringify(liveContext)}`,
+          `Reporting currency is ${currency}. Format all amounts strictly in ${currency}.`,
+          'Base your answer STRICTLY on the live workspace PostgreSQL aggregate metrics below. Never invent SKUs or numbers.',
+          `Live Database Summary:\n${JSON.stringify(agg)}`,
           `Merchant Question: ${question}`,
         ].join('\n\n'),
         config: {
+          abortSignal: controller.signal,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -155,6 +163,8 @@ Deno.serve(async (req: Request) => {
       };
     } catch (aiErr) {
       console.warn('Operations Director Gemini fallback triggered:', aiErr instanceof Error ? aiErr.message : aiErr);
+    } finally {
+      clearTimeout(timeoutId);
     }
 
     return new Response(JSON.stringify({ ok: true, answer }), {

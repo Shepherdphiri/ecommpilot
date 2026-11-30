@@ -20,17 +20,24 @@ Deno.serve(async (req: Request) => {
     const body = await req.json();
     const workspaceId = String(body.workspaceId ?? '');
     const rolePack = (VALID_PACKS.includes(body.rolePack) ? body.rolePack : 'all') as string;
-    const recipientEmail = body.recipientEmail ? String(body.recipientEmail) : undefined;
+    const recipientEmail =
+      typeof body.recipientEmail === 'string' && body.recipientEmail.trim()
+        ? body.recipientEmail.trim().slice(0, 254)
+        : undefined;
 
     const auth = await requireWorkspaceAuth(req, workspaceId);
-    const snapshot = await buildWarRoomSnapshotFromDb(auth.adminClient, workspaceId);
+    const snapshot = await buildWarRoomSnapshotFromDb(auth.adminClient, auth.workspaceId);
 
     const scopedDecisions =
       rolePack === 'all' || rolePack === 'Executive'
         ? snapshot.decisions
         : snapshot.decisions.filter((d) => {
             if (rolePack === 'Marketplace Manager') {
-              return d.whoShouldDoIt === 'Marketplace Manager' || d.whoShouldDoIt === 'Vendor Operations Manager' || d.whoShouldDoIt === 'Ecommerce Manager';
+              return (
+                d.whoShouldDoIt === 'Marketplace Manager' ||
+                d.whoShouldDoIt === 'Vendor Operations Manager' ||
+                d.whoShouldDoIt === 'Ecommerce Manager'
+              );
             }
             return d.whoShouldDoIt === rolePack;
           });
@@ -88,7 +95,7 @@ Deno.serve(async (req: Request) => {
     const { data: savedBrief, error: briefErr } = await auth.adminClient
       .from('daily_briefs')
       .insert({
-        workspace_id: workspaceId,
+        workspace_id: auth.workspaceId,
         brief_date: snapshot.todayDate,
         role_pack: rolePack,
         subject,

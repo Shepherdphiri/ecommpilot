@@ -1,4 +1,14 @@
 import { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+import {
+  assertValidUuid,
+  chunkArray,
+  fetchAllPaged,
+  isSafeWorkspaceStoragePath,
+  logSecurityViolation,
+  MAX_UPLOAD_BYTES,
+  requireWorkspaceAuth,
+  ResponseError,
+} from './supabase.ts';
 
 export type MarketplaceChannel =
   | 'shopify'
@@ -28,16 +38,33 @@ export const CHANNEL_DEFAULT_FEE: Record<MarketplaceChannel, number> = {
 
 export const CHANNEL_SLOT_WEIGHTS: Record<MarketplaceChannel, Record<string, number>> = {
   shopify: { shopify_products: 34, shopify_inventory: 33, shopify_orders: 33 },
-  takealot: { takealot_offers: 34, takealot_sales: 33, takealot_inventory: 33 },
+  takealot: { takealot_offers: 35, takealot_sales: 35, takealot_inventory: 30 },
   amazon_sp: { amazon_listings: 25, amazon_orders: 25, amazon_fba_inventory: 25, amazon_pricing: 25 },
   amazon_vendor: { amazon_vendor_edi: 100 },
-  makro: { makro_products: 34, makro_inventory: 33, makro_orders: 33 },
-  leroy_merlin: { leroy_products: 34, leroy_inventory: 33, leroy_orders: 33 },
+  makro: { makro_products: 35, makro_inventory: 32, makro_orders: 33 },
+  leroy_merlin: { leroy_products: 35, leroy_inventory: 32, leroy_orders: 33 },
 };
+
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  ZAR: 'R',
+  USD: '$',
+  EUR: '€',
+  GBP: '£',
+};
+
+export function getCurrencySymbol(currency?: string | null): string {
+  const code = String(currency ?? 'ZAR').toUpperCase();
+  return CURRENCY_SYMBOLS[code] ?? 'R';
+}
+
+export function fmtCurr(amount: number, sym: string): string {
+  const rounded = Math.round(amount * 100) / 100;
+  return Number.isInteger(rounded) ? `${sym}${rounded}` : `${sym}${rounded.toFixed(2)}`;
+}
 
 type SlotOwnershipKind = 'products' | 'inventory' | 'orders' | 'pricing' | 'vendor_edi';
 
-function getSlotOwnershipKind(slotId: string): SlotOwnershipKind {
+export function getSlotOwnershipKind(slotId: string): SlotOwnershipKind {
   if (
     slotId.endsWith('_products') ||
     slotId === 'takealot_offers' ||
@@ -227,11 +254,11 @@ interface ExistingProductRow {
   master_sku: string;
   normalized_match_key: string;
   title: string;
-  category: string;
-  collection: string;
+  category: string | null;
+  collection: string | null;
   brand: string | null;
   gtin_barcode: string | null;
-  base_unit_cost: number;
+  base_unit_cost: number | null;
 }
 
 interface ExistingProductChannelRow {
@@ -239,45 +266,58 @@ interface ExistingProductChannelRow {
   product_id: string;
   channel: MarketplaceChannel;
   channel_sku: string;
-  selling_price: number;
-  unit_cost: number;
+  channel_title: string | null;
+  category: string | null;
+  collection: string | null;
+  brand: string | null;
+  gtin_barcode: string | null;
+  selling_price: number | null;
+  unit_cost: number | null;
   marketplace_fee_pct: number;
   fulfillment_cost: number;
   shipping_cost: number;
   vat_rate_pct: number;
   ad_cost_per_unit: number;
   min_margin_pct: number;
-  msrp: number;
+  msrp: number | null;
   buy_box_price: number | null;
-  buy_box_owned: boolean;
-  listing_status: string;
-  image_count: number;
-  title_length: number;
-  has_brand_attribute: boolean;
-  has_barcode_gtin: boolean;
-  attribute_completion_pct: number;
-  category_compliant: boolean;
-  description_chars: number;
-  review_rating: number;
-  return_rate_pct: number;
+  buy_box_owned: boolean | null;
+  listing_status: string | null;
+  image_count: number | null;
+  title_length: number | null;
+  has_brand_attribute: boolean | null;
+  has_barcode_gtin: boolean | null;
+  attribute_completion_pct: number | null;
+  category_compliant: boolean | null;
+  description_chars: number | null;
+  review_rating: number | null;
+  return_rate_pct: number | null;
 }
 
 interface ExistingSnapshotRow {
   id: string;
   product_channel_id: string;
-  stock_on_hand: number;
-  reserved_stock: number;
-  inbound_stock: number;
-  recommended_reorder_qty: number;
-  lead_time_days: number;
-  daily_velocity: number;
-  velocity_change_14d_pct: number;
-  units_sold_30d: number;
-  po_fill_rate_pct: number;
-  asn_compliance_ok: boolean;
-  chargeback_risk_amount: number;
-  dispatch_sla_breach_pct: number;
+  stock_on_hand: number | null;
+  reserved_stock: number | null;
+  inbound_stock: number | null;
+  available_inventory: number | null;
+  recommended_reorder_qty: number | null;
+  lead_time_days: number | null;
+  daily_velocity: number | null;
+  velocity_change_14d_pct: number | null;
+  units_sold_30d: number | null;
+  days_cover: number | null;
+  po_fill_rate_pct: number | null;
+  asn_compliance_ok: boolean | null;
+  chargeback_risk_amount: number | null;
+  dispatch_sla_breach_pct: number | null;
 }
+
+const PC_SELECT_COLUMNS =
+  'id, product_id, channel, channel_sku, channel_title, category, collection, brand, gtin_barcode, selling_price, unit_cost, marketplace_fee_pct, fulfillment_cost, shipping_cost, vat_rate_pct, ad_cost_per_unit, min_margin_pct, msrp, buy_box_price, buy_box_owned, listing_status, image_count, title_length, has_brand_attribute, has_barcode_gtin, attribute_completion_pct, category_compliant, description_chars, review_rating, return_rate_pct';
+
+const SNAP_SELECT_COLUMNS =
+  'id, product_channel_id, stock_on_hand, reserved_stock, inbound_stock, available_inventory, recommended_reorder_qty, lead_time_days, daily_velocity, velocity_change_14d_pct, units_sold_30d, days_cover, po_fill_rate_pct, asn_compliance_ok, chargeback_risk_amount, dispatch_sla_breach_pct';
 
 export async function processMarketplaceUpload(params: {
   adminClient: SupabaseClient;
@@ -290,11 +330,11 @@ export async function processMarketplaceUpload(params: {
   storagePath: string;
   fileFormat: 'csv' | 'json';
 }) {
-  const { adminClient, workspaceId, channel, slotId, uploadId, storageBucket, storagePath, fileFormat } = params;
+  const { adminClient, workspaceId, userId, channel, slotId, uploadId, storageBucket, storagePath, fileFormat } = params;
 
   const { error: procStartErr } = await adminClient
     .from('marketplace_uploads')
-    .update({ processing_status: 'processing' })
+    .update({ processing_status: 'processing', error_message: null })
     .eq('id', uploadId)
     .eq('workspace_id', workspaceId);
   if (procStartErr) throw procStartErr;
@@ -322,74 +362,110 @@ export async function processMarketplaceUpload(params: {
     const todayDate = nowIso.slice(0, 10);
     const slotKind = getSlotOwnershipKind(slotId);
 
-    // Preload existing workspace catalog and snapshots so unowned/absent fields are preserved cleanly
-    const [existingProdsRes, existingChannelsRes, existingSnapsRes] = await Promise.all([
-      adminClient
-        .from('products')
-        .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
-        .eq('workspace_id', workspaceId),
-      adminClient
-        .from('product_channels')
-        .select(
-          'id, product_id, channel, channel_sku, selling_price, unit_cost, marketplace_fee_pct, fulfillment_cost, shipping_cost, vat_rate_pct, ad_cost_per_unit, min_margin_pct, msrp, buy_box_price, buy_box_owned, listing_status, image_count, title_length, has_brand_attribute, has_barcode_gtin, attribute_completion_pct, category_compliant, description_chars, review_rating, return_rate_pct',
-        )
-        .eq('workspace_id', workspaceId)
-        .eq('channel', channel),
-      adminClient
-        .from('inventory_snapshots')
-        .select(
-          'id, product_channel_id, stock_on_hand, reserved_stock, inbound_stock, recommended_reorder_qty, lead_time_days, daily_velocity, velocity_change_14d_pct, units_sold_30d, po_fill_rate_pct, asn_compliance_ok, chargeback_risk_amount, dispatch_sla_breach_pct',
-        )
-        .eq('workspace_id', workspaceId)
-        .eq('is_current', true),
+    // Paginated preload so 1,000 - 10,000+ SKU workspaces never silently truncate at 1,000 rows
+    const [existingProds, existingChannels, existingSnaps] = await Promise.all([
+      fetchAllPaged<ExistingProductRow>((from, to) =>
+        adminClient
+          .from('products')
+          .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
+          .eq('workspace_id', workspaceId)
+          .range(from, to),
+      ),
+      fetchAllPaged<ExistingProductChannelRow>((from, to) =>
+        adminClient
+          .from('product_channels')
+          .select(PC_SELECT_COLUMNS)
+          .eq('workspace_id', workspaceId)
+          .eq('channel', channel)
+          .range(from, to),
+      ),
+      fetchAllPaged<ExistingSnapshotRow>((from, to) =>
+        adminClient
+          .from('inventory_snapshots')
+          .select(SNAP_SELECT_COLUMNS)
+          .eq('workspace_id', workspaceId)
+          .eq('is_current', true)
+          .range(from, to),
+      ),
     ]);
 
-    if (existingProdsRes.error) throw existingProdsRes.error;
-    if (existingChannelsRes.error) throw existingChannelsRes.error;
-    if (existingSnapsRes.error) throw existingSnapsRes.error;
-
     const productBySku = new Map<string, ExistingProductRow>();
-    for (const p of existingProdsRes.data ?? []) {
-      productBySku.set(String(p.master_sku), p as ExistingProductRow);
+    for (const p of existingProds) {
+      productBySku.set(String(p.master_sku), p);
     }
 
     const channelBySku = new Map<string, ExistingProductChannelRow>();
-    for (const pc of existingChannelsRes.data ?? []) {
-      channelBySku.set(String(pc.channel_sku), pc as ExistingProductChannelRow);
+    for (const pc of existingChannels) {
+      channelBySku.set(String(pc.channel_sku), pc);
     }
 
     const snapByChannelId = new Map<string, ExistingSnapshotRow>();
-    for (const s of existingSnapsRes.data ?? []) {
-      snapByChannelId.set(String(s.product_channel_id), s as ExistingSnapshotRow);
+    for (const s of existingSnaps) {
+      snapByChannelId.set(String(s.product_channel_id), s);
     }
 
-    // Track aggregated daily sales per (product_channel_id, sale_date) for Orders/Sales slots
-    const salesAggMap = new Map<
-      string,
-      { product_channel_id: string; sale_date: string; units_sold: number; gross_revenue: number; returned_units: number }
-    >();
-    const orderVelocityAgg = new Map<
-      string,
-      { unitsFromLines: number; hasLineQty: boolean }
-    >();
+    const ownsCatalogMetadata = slotKind === 'products' || slotKind === 'vendor_edi';
+    const ownsPricing = slotKind === 'products' || slotKind === 'pricing' || slotKind === 'vendor_edi';
+    const ownsInventory = slotKind === 'inventory' || slotKind === 'vendor_edi';
+    const ownsOrders = slotKind === 'orders' || slotKind === 'vendor_edi';
+    const inventoryAllowsExplicitPrice = slotId === 'leroy_inventory';
 
-    // First pass for line-level order aggregation if order_id + quantity rows appear multiple times
-    if (slotKind === 'orders') {
-      for (const raw of rawRows) {
-        const norm = buildNormalizedRow(raw);
-        const skuVal = pickFromNorm(norm, 'sku', 'seller_sku', 'tsin', 'asin', 'variant_sku', 'product_id');
-        if (!skuVal) continue;
-        const sku = String(skuVal).trim();
-        const orderIdRaw = pickFromNorm(norm, 'order_id', 'external_order_id');
-        const lineQty = parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units'));
-        if (orderIdRaw && lineQty !== undefined) {
-          const prev = orderVelocityAgg.get(sku) ?? { unitsFromLines: 0, hasLineQty: false };
-          prev.unitsFromLines += Math.max(0, Math.round(lineQty));
-          prev.hasLineQty = true;
-          orderVelocityAgg.set(sku, prev);
-        }
-      }
+    interface ParsedSkuEntry {
+      sku: string;
+      rawTitle?: string;
+      rawCategory?: string;
+      rawCollection?: string;
+      rawBrand?: string;
+      rawGtin?: string;
+      descriptionChars?: number;
+      sellingPrice?: number;
+      msrpRaw?: number;
+      unitCostRaw?: number;
+      feePctRaw?: number;
+      fulfillmentCostRaw?: number;
+      shippingCostRaw?: number;
+      vatRatePctRaw?: number;
+      adCostRaw?: number;
+      minMarginPctRaw?: number;
+      buyBoxRaw?: number;
+      buyBoxOwnedRaw?: boolean;
+      listingStatus?: string;
+      imageCount?: number;
+      hasBrandRaw?: boolean;
+      hasBarcodeRaw?: boolean;
+      attrPctRaw?: number;
+      categoryCompliantRaw?: boolean;
+      stockOnHandRaw?: number;
+      reservedStockRaw?: number;
+      inboundStockRaw?: number;
+      leadTimeDaysRaw?: number;
+      reorderQtyRaw?: number;
+      dailyVelocityRaw?: number;
+      unitsSold30dRaw?: number;
+      velocityChangeRaw?: number;
+      returnRateRaw?: number;
+      reviewRatingRaw?: number;
+      dispatchSlaRaw?: number;
+      poFillRateRaw?: number;
+      asnCompliantRaw?: boolean;
+      chargebackRiskRaw?: number;
     }
+
+    const orderVelocityAgg = new Map<string, { unitsFromLines: number; hasLineQty: boolean }>();
+    const parsedBySku = new Map<string, ParsedSkuEntry>();
+    const rawOrderLines: Array<{
+      sku: string;
+      saleDate: string;
+      orderId?: string;
+      orderQty: number;
+      unitPrice?: number;
+      grossAmount?: number;
+      orderedAtIso: string;
+      slaBreached: boolean;
+      rowRev?: number;
+      rowRetUnits?: number;
+      unitsForHistory: number;
+    }> = [];
 
     let importedCount = 0;
 
@@ -405,7 +481,6 @@ export async function processMarketplaceUpload(params: {
       }
       importedCount++;
 
-      // Extract strictly optional parsed values (undefined when absent in CSV)
       const rawTitle = pickFromNorm(norm, 'title', 'product_title', 'name', 'product_name', 'item_name');
       const rawCategory = pickFromNorm(norm, 'category', 'department', 'product_type', 'vertical');
       const rawCollection = pickFromNorm(norm, 'collection', 'merch_collection', 'storefront_collection');
@@ -457,402 +532,76 @@ export async function processMarketplaceUpload(params: {
       const asnCompliantRaw = parseOptionalBool(pickFromNorm(norm, 'asn_compliance_ok', 'asn_ok'));
       const chargebackRiskRaw = parseOptionalNum(pickFromNorm(norm, 'chargeback_risk_amount', 'chargeback_risk'));
 
-      // Ownership flags per slot type
-      const ownsCatalogMetadata = slotKind === 'products' || slotKind === 'vendor_edi';
-      const ownsPricing = slotKind === 'products' || slotKind === 'pricing' || slotKind === 'vendor_edi';
-      const ownsInventory = slotKind === 'inventory' || slotKind === 'vendor_edi';
-      const ownsOrders = slotKind === 'orders' || slotKind === 'vendor_edi';
-
-      // 1. Upsert or selectively update `products`
-      let existingProd = productBySku.get(sku);
-      if (!existingProd) {
-        const initTitle = ownsCatalogMetadata && rawTitle ? String(rawTitle).trim() : sku;
-        const initCategory = ownsCatalogMetadata && rawCategory ? String(rawCategory).trim() : 'General';
-        const initCollection = ownsCatalogMetadata && rawCollection ? String(rawCollection).trim() : 'Catalog';
-        const initBrand = ownsCatalogMetadata && rawBrand ? String(rawBrand).trim() : null;
-        const initGtin = ownsCatalogMetadata && rawGtin ? String(rawGtin).trim() : null;
-        const initCost = (ownsInventory || ownsPricing) && unitCostRaw !== undefined ? Math.max(0, unitCostRaw) : 0;
-
-        const { data: insertedProd, error: prodInsErr } = await adminClient
-          .from('products')
-          .insert({
-            workspace_id: workspaceId,
-            master_sku: sku,
-            normalized_match_key: normalizeMatchKey(initTitle),
-            title: initTitle,
-            category: initCategory,
-            collection: initCollection,
-            brand: initBrand,
-            gtin_barcode: initGtin,
-            base_unit_cost: initCost,
-          })
-          .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
-          .single();
-        if (prodInsErr || !insertedProd) throw prodInsErr ?? new Error(`Failed to insert product ${sku}`);
-        existingProd = insertedProd as ExistingProductRow;
-        productBySku.set(sku, existingProd);
-      } else {
-        const prodPatch: Record<string, unknown> = {};
-        if (ownsCatalogMetadata) {
-          if (rawTitle !== undefined) {
-            const nextTitle = String(rawTitle).trim();
-            if (nextTitle) {
-              prodPatch.title = nextTitle;
-              prodPatch.normalized_match_key = normalizeMatchKey(nextTitle);
-            }
-          }
-          if (rawCategory !== undefined) prodPatch.category = String(rawCategory).trim();
-          if (rawCollection !== undefined) prodPatch.collection = String(rawCollection).trim();
-          if (rawBrand !== undefined) prodPatch.brand = String(rawBrand).trim();
-          if (rawGtin !== undefined) prodPatch.gtin_barcode = String(rawGtin).trim();
-        }
-        if ((ownsInventory || ownsPricing) && unitCostRaw !== undefined) {
-          prodPatch.base_unit_cost = Math.max(0, unitCostRaw);
-        }
-        if (Object.keys(prodPatch).length > 0) {
-          const { data: updatedProd, error: prodUpdErr } = await adminClient
-            .from('products')
-            .update(prodPatch)
-            .eq('id', existingProd.id)
-            .eq('workspace_id', workspaceId)
-            .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
-            .single();
-          if (prodUpdErr || !updatedProd) throw prodUpdErr ?? new Error(`Failed to update product ${sku}`);
-          existingProd = updatedProd as ExistingProductRow;
-          productBySku.set(sku, existingProd);
+      if (slotKind === 'orders') {
+        const orderIdRaw = pickFromNorm(norm, 'order_id', 'external_order_id');
+        const lineQty = parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units'));
+        if (orderIdRaw && lineQty !== undefined) {
+          const prev = orderVelocityAgg.get(sku) ?? { unitsFromLines: 0, hasLineQty: false };
+          prev.unitsFromLines += Math.max(0, Math.round(lineQty));
+          prev.hasLineQty = true;
+          orderVelocityAgg.set(sku, prev);
         }
       }
 
-      // 2. Insert or selectively update `product_channels`
-      let existingPc = channelBySku.get(sku);
-      if (!existingPc) {
-        // DB requires selling_price > 0. Use 1 with msrp = 0 only as unpriced placeholder when price was absent.
-        const hasExplicitPrice =
-          (ownsPricing || (slotKind === 'inventory' && sellingPrice !== undefined)) && sellingPrice !== undefined;
-        const initPrice = hasExplicitPrice ? sellingPrice! : 1;
-        const initMsrp =
-          hasExplicitPrice
-            ? Math.max(initPrice, msrpRaw ?? initPrice)
-            : msrpRaw !== undefined && ownsPricing
-              ? Math.max(0, msrpRaw)
-              : 0;
-        const initUnitCost =
-          (ownsInventory || ownsPricing) && unitCostRaw !== undefined ? Math.max(0, unitCostRaw) : 0;
-        const initTitleLen = ownsCatalogMetadata && rawTitle ? String(rawTitle).trim().length : sku.length;
-        const initBuyBoxPrice = ownsPricing && buyBoxRaw !== undefined ? Math.max(0.01, buyBoxRaw) : null;
-        const initBuyBoxOwned =
-          ownsPricing && buyBoxOwnedRaw !== undefined
-            ? buyBoxOwnedRaw
-            : initBuyBoxPrice !== null && hasExplicitPrice
-              ? initPrice <= initBuyBoxPrice * 1.01
-              : true;
+      parsedBySku.set(sku, {
+        sku,
+        rawTitle: rawTitle !== undefined ? String(rawTitle).trim() : undefined,
+        rawCategory: rawCategory !== undefined ? String(rawCategory).trim() : undefined,
+        rawCollection: rawCollection !== undefined ? String(rawCollection).trim() : undefined,
+        rawBrand: rawBrand !== undefined ? String(rawBrand).trim() : undefined,
+        rawGtin: rawGtin !== undefined ? String(rawGtin).trim() : undefined,
+        descriptionChars,
+        sellingPrice,
+        msrpRaw,
+        unitCostRaw,
+        feePctRaw,
+        fulfillmentCostRaw,
+        shippingCostRaw,
+        vatRatePctRaw,
+        adCostRaw,
+        minMarginPctRaw,
+        buyBoxRaw,
+        buyBoxOwnedRaw,
+        listingStatus,
+        imageCount,
+        hasBrandRaw,
+        hasBarcodeRaw,
+        attrPctRaw,
+        categoryCompliantRaw,
+        stockOnHandRaw,
+        reservedStockRaw,
+        inboundStockRaw,
+        leadTimeDaysRaw,
+        reorderQtyRaw,
+        dailyVelocityRaw,
+        unitsSold30dRaw,
+        velocityChangeRaw,
+        returnRateRaw,
+        reviewRatingRaw,
+        dispatchSlaRaw,
+        poFillRateRaw,
+        asnCompliantRaw,
+        chargebackRiskRaw,
+      });
 
-        const { data: insertedPc, error: pcInsErr } = await adminClient
-          .from('product_channels')
-          .insert({
-            workspace_id: workspaceId,
-            product_id: existingProd.id,
-            channel,
-            channel_sku: sku,
-            source_origin: fileFormat === 'json' ? 'json_upload' : 'csv_upload',
-            selling_price: initPrice,
-            unit_cost: initUnitCost,
-            marketplace_fee_pct:
-              ownsPricing && feePctRaw !== undefined ? Math.min(100, Math.max(0, feePctRaw)) : CHANNEL_DEFAULT_FEE[channel],
-            fulfillment_cost: ownsPricing && fulfillmentCostRaw !== undefined ? Math.max(0, fulfillmentCostRaw) : 0,
-            shipping_cost: ownsPricing && shippingCostRaw !== undefined ? Math.max(0, shippingCostRaw) : 0,
-            vat_rate_pct: ownsPricing && vatRatePctRaw !== undefined ? Math.min(50, Math.max(0, vatRatePctRaw)) : 15,
-            ad_cost_per_unit: ownsPricing && adCostRaw !== undefined ? Math.max(0, adCostRaw) : 0,
-            min_margin_pct: ownsPricing && minMarginPctRaw !== undefined ? Math.min(90, Math.max(0, minMarginPctRaw)) : 10,
-            msrp: initMsrp,
-            buy_box_price: initBuyBoxPrice,
-            buy_box_owned: initBuyBoxOwned,
-            listing_status: ownsCatalogMetadata && listingStatus ? listingStatus : 'active',
-            image_count: ownsCatalogMetadata && imageCount !== undefined ? imageCount : 5,
-            title_length: initTitleLen,
-            has_brand_attribute:
-              ownsCatalogMetadata && hasBrandRaw !== undefined
-                ? hasBrandRaw
-                : ownsCatalogMetadata && rawBrand !== undefined
-                  ? true
-                  : true,
-            has_barcode_gtin:
-              ownsCatalogMetadata && hasBarcodeRaw !== undefined
-                ? hasBarcodeRaw
-                : ownsCatalogMetadata && rawGtin !== undefined
-                  ? true
-                  : true,
-            attribute_completion_pct:
-              ownsCatalogMetadata && attrPctRaw !== undefined ? Math.min(100, Math.max(0, Math.round(attrPctRaw))) : 100,
-            category_compliant:
-              ownsCatalogMetadata && categoryCompliantRaw !== undefined ? categoryCompliantRaw : true,
-            description_chars: ownsCatalogMetadata && descriptionChars !== undefined ? descriptionChars : 400,
-            review_rating:
-              ownsOrders && reviewRatingRaw !== undefined ? Math.min(5, Math.max(1, reviewRatingRaw)) : 4.5,
-            return_rate_pct:
-              ownsOrders && returnRateRaw !== undefined ? Math.min(100, Math.max(0, returnRateRaw)) : 0,
-            last_upload_id: uploadId,
-            last_synced_at: nowIso,
-          })
-          .select(
-            'id, product_id, channel, channel_sku, selling_price, unit_cost, marketplace_fee_pct, fulfillment_cost, shipping_cost, vat_rate_pct, ad_cost_per_unit, min_margin_pct, msrp, buy_box_price, buy_box_owned, listing_status, image_count, title_length, has_brand_attribute, has_barcode_gtin, attribute_completion_pct, category_compliant, description_chars, review_rating, return_rate_pct',
-          )
-          .single();
-        if (pcInsErr || !insertedPc) throw pcInsErr ?? new Error(`Failed to insert product_channel ${sku}`);
-        existingPc = insertedPc as ExistingProductChannelRow;
-        channelBySku.set(sku, existingPc);
-      } else {
-        const pcPatch: Record<string, unknown> = {
-          source_origin: fileFormat === 'json' ? 'json_upload' : 'csv_upload',
-          last_upload_id: uploadId,
-          last_synced_at: nowIso,
-        };
-
-        if (ownsCatalogMetadata) {
-          if (rawTitle !== undefined) pcPatch.title_length = String(rawTitle).trim().length;
-          if (listingStatus !== undefined) pcPatch.listing_status = listingStatus;
-          if (imageCount !== undefined) pcPatch.image_count = imageCount;
-          if (descriptionChars !== undefined) pcPatch.description_chars = descriptionChars;
-          if (hasBrandRaw !== undefined) pcPatch.has_brand_attribute = hasBrandRaw;
-          else if (rawBrand !== undefined) pcPatch.has_brand_attribute = true;
-          if (hasBarcodeRaw !== undefined) pcPatch.has_barcode_gtin = hasBarcodeRaw;
-          else if (rawGtin !== undefined) pcPatch.has_barcode_gtin = true;
-          if (attrPctRaw !== undefined) {
-            pcPatch.attribute_completion_pct = Math.min(100, Math.max(0, Math.round(attrPctRaw)));
-          }
-          if (categoryCompliantRaw !== undefined) pcPatch.category_compliant = categoryCompliantRaw;
-        }
-
-        if (ownsPricing || (slotKind === 'inventory' && sellingPrice !== undefined)) {
-          if (sellingPrice !== undefined) {
-            pcPatch.selling_price = sellingPrice;
-            if (msrpRaw === undefined && Number(existingPc.msrp) === 0) {
-              pcPatch.msrp = sellingPrice;
-            }
-          }
-        }
-
-        if (ownsPricing) {
-          if (msrpRaw !== undefined) {
-            const effPrice = sellingPrice ?? Number(existingPc.selling_price);
-            pcPatch.msrp = Math.max(effPrice, msrpRaw);
-          }
-          if (buyBoxRaw !== undefined) pcPatch.buy_box_price = Math.max(0.01, buyBoxRaw);
-          if (buyBoxOwnedRaw !== undefined) {
-            pcPatch.buy_box_owned = buyBoxOwnedRaw;
-          } else if (buyBoxRaw !== undefined) {
-            const effPrice = sellingPrice ?? Number(existingPc.selling_price);
-            if (effPrice > 1 || Number(existingPc.msrp) > 0) {
-              pcPatch.buy_box_owned = effPrice <= buyBoxRaw * 1.01;
-            }
-          }
-          if (feePctRaw !== undefined) pcPatch.marketplace_fee_pct = Math.min(100, Math.max(0, feePctRaw));
-          if (fulfillmentCostRaw !== undefined) pcPatch.fulfillment_cost = Math.max(0, fulfillmentCostRaw);
-          if (shippingCostRaw !== undefined) pcPatch.shipping_cost = Math.max(0, shippingCostRaw);
-          if (vatRatePctRaw !== undefined) pcPatch.vat_rate_pct = Math.min(50, Math.max(0, vatRatePctRaw));
-          if (adCostRaw !== undefined) pcPatch.ad_cost_per_unit = Math.max(0, adCostRaw);
-          if (minMarginPctRaw !== undefined) pcPatch.min_margin_pct = Math.min(90, Math.max(0, minMarginPctRaw));
-        }
-
-        if ((ownsInventory || ownsPricing) && unitCostRaw !== undefined) {
-          pcPatch.unit_cost = Math.max(0, unitCostRaw);
-        }
-
-        if (ownsOrders) {
-          if (returnRateRaw !== undefined) pcPatch.return_rate_pct = Math.min(100, Math.max(0, returnRateRaw));
-          if (reviewRatingRaw !== undefined) pcPatch.review_rating = Math.min(5, Math.max(1, reviewRatingRaw));
-        }
-
-        const { data: updatedPc, error: pcUpdErr } = await adminClient
-          .from('product_channels')
-          .update(pcPatch)
-          .eq('id', existingPc.id)
-          .eq('workspace_id', workspaceId)
-          .select(
-            'id, product_id, channel, channel_sku, selling_price, unit_cost, marketplace_fee_pct, fulfillment_cost, shipping_cost, vat_rate_pct, ad_cost_per_unit, min_margin_pct, msrp, buy_box_price, buy_box_owned, listing_status, image_count, title_length, has_brand_attribute, has_barcode_gtin, attribute_completion_pct, category_compliant, description_chars, review_rating, return_rate_pct',
-          )
-          .single();
-        if (pcUpdErr || !updatedPc) throw pcUpdErr ?? new Error(`Failed to update product_channel ${sku}`);
-        existingPc = updatedPc as ExistingProductChannelRow;
-        channelBySku.set(sku, existingPc);
-      }
-
-      // 3. Preserve or selectively update `inventory_snapshots`
-      const existingSnap = snapByChannelId.get(existingPc.id);
-      const shouldWriteSnapshot = !existingSnap || ownsInventory || ownsOrders;
-
-      if (shouldWriteSnapshot) {
-        const nextSnap = {
-          stock_on_hand: existingSnap ? Number(existingSnap.stock_on_hand) : 0,
-          reserved_stock: existingSnap ? Number(existingSnap.reserved_stock) : 0,
-          inbound_stock: existingSnap ? Number(existingSnap.inbound_stock) : 0,
-          recommended_reorder_qty: existingSnap ? Number(existingSnap.recommended_reorder_qty) : 0,
-          lead_time_days: existingSnap ? Math.max(1, Number(existingSnap.lead_time_days)) : 14,
-          daily_velocity: existingSnap ? Number(existingSnap.daily_velocity) : 0,
-          velocity_change_14d_pct: existingSnap ? Number(existingSnap.velocity_change_14d_pct) : 0,
-          units_sold_30d: existingSnap ? Number(existingSnap.units_sold_30d) : 0,
-          po_fill_rate_pct: existingSnap ? Number(existingSnap.po_fill_rate_pct) : 96,
-          asn_compliance_ok: existingSnap ? Boolean(existingSnap.asn_compliance_ok) : true,
-          chargeback_risk_amount: existingSnap ? Number(existingSnap.chargeback_risk_amount) : 0,
-          dispatch_sla_breach_pct: existingSnap ? Number(existingSnap.dispatch_sla_breach_pct) : 0,
-        };
-
-        if (ownsInventory) {
-          if (stockOnHandRaw !== undefined) nextSnap.stock_on_hand = Math.max(0, Math.round(stockOnHandRaw));
-          if (reservedStockRaw !== undefined) nextSnap.reserved_stock = Math.max(0, Math.round(reservedStockRaw));
-          if (inboundStockRaw !== undefined) nextSnap.inbound_stock = Math.max(0, Math.round(inboundStockRaw));
-          if (leadTimeDaysRaw !== undefined) nextSnap.lead_time_days = Math.max(1, Math.round(leadTimeDaysRaw));
-          if (reorderQtyRaw !== undefined) {
-            nextSnap.recommended_reorder_qty = Math.max(0, Math.round(reorderQtyRaw));
-          }
-        }
-
-        if (ownsOrders) {
-          const lineAgg = orderVelocityAgg.get(sku);
-          if (dailyVelocityRaw !== undefined) {
-            nextSnap.daily_velocity = Math.max(0, Number(dailyVelocityRaw.toFixed(2)));
-            nextSnap.units_sold_30d =
-              unitsSold30dRaw !== undefined
-                ? Math.max(0, Math.round(unitsSold30dRaw))
-                : Math.round(nextSnap.daily_velocity * 30);
-          } else if (unitsSold30dRaw !== undefined) {
-            nextSnap.units_sold_30d = Math.max(0, Math.round(unitsSold30dRaw));
-            nextSnap.daily_velocity = Number((nextSnap.units_sold_30d / 30).toFixed(2));
-          } else if (lineAgg?.hasLineQty && lineAgg.unitsFromLines > 0) {
-            nextSnap.units_sold_30d = lineAgg.unitsFromLines;
-            nextSnap.daily_velocity = Number((lineAgg.unitsFromLines / 30).toFixed(2));
-          }
-          if (velocityChangeRaw !== undefined) {
-            nextSnap.velocity_change_14d_pct = Number(velocityChangeRaw.toFixed(2));
-          }
-          if (dispatchSlaRaw !== undefined) {
-            nextSnap.dispatch_sla_breach_pct = Math.min(100, Math.max(0, Number(dispatchSlaRaw.toFixed(2))));
-          }
-        }
-
-        if (slotKind === 'vendor_edi') {
-          if (poFillRateRaw !== undefined) nextSnap.po_fill_rate_pct = Math.min(100, Math.max(0, poFillRateRaw));
-          if (asnCompliantRaw !== undefined) nextSnap.asn_compliance_ok = asnCompliantRaw;
-          if (chargebackRiskRaw !== undefined) nextSnap.chargeback_risk_amount = Math.max(0, chargebackRiskRaw);
-        }
-
-        // Only replace snapshot row if we didn't have one yet or owned values actually changed
-        const changed =
-          !existingSnap ||
-          nextSnap.stock_on_hand !== Number(existingSnap.stock_on_hand) ||
-          nextSnap.reserved_stock !== Number(existingSnap.reserved_stock) ||
-          nextSnap.inbound_stock !== Number(existingSnap.inbound_stock) ||
-          nextSnap.recommended_reorder_qty !== Number(existingSnap.recommended_reorder_qty) ||
-          nextSnap.lead_time_days !== Number(existingSnap.lead_time_days) ||
-          nextSnap.daily_velocity !== Number(existingSnap.daily_velocity) ||
-          nextSnap.velocity_change_14d_pct !== Number(existingSnap.velocity_change_14d_pct) ||
-          nextSnap.units_sold_30d !== Number(existingSnap.units_sold_30d) ||
-          nextSnap.po_fill_rate_pct !== Number(existingSnap.po_fill_rate_pct) ||
-          nextSnap.asn_compliance_ok !== Boolean(existingSnap.asn_compliance_ok) ||
-          nextSnap.chargeback_risk_amount !== Number(existingSnap.chargeback_risk_amount) ||
-          nextSnap.dispatch_sla_breach_pct !== Number(existingSnap.dispatch_sla_breach_pct);
-
-        if (changed) {
-          if (existingSnap) {
-            const { error: deactErr } = await adminClient
-              .from('inventory_snapshots')
-              .update({ is_current: false })
-              .eq('workspace_id', workspaceId)
-              .eq('product_channel_id', existingPc.id)
-              .eq('is_current', true);
-            if (deactErr) throw deactErr;
-          }
-
-          const { data: insertedSnap, error: snapInsErr } = await adminClient
-            .from('inventory_snapshots')
-            .insert({
-              workspace_id: workspaceId,
-              product_channel_id: existingPc.id,
-              upload_id: uploadId,
-              ...nextSnap,
-              is_current: true,
-              snapshot_at: nowIso,
-            })
-            .select(
-              'id, product_channel_id, stock_on_hand, reserved_stock, inbound_stock, recommended_reorder_qty, lead_time_days, daily_velocity, velocity_change_14d_pct, units_sold_30d, po_fill_rate_pct, asn_compliance_ok, chargeback_risk_amount, dispatch_sla_breach_pct',
-            )
-            .single();
-          if (snapInsErr || !insertedSnap) throw snapInsErr ?? new Error(`Failed to insert snapshot for ${sku}`);
-          snapByChannelId.set(existingPc.id, insertedSnap as ExistingSnapshotRow);
-        }
-      }
-
-      // 4. Orders & sales_history (ONLY owned by Orders/Sales or Vendor EDI slots)
       if (ownsOrders) {
         const saleDateRaw = pickFromNorm(norm, 'sale_date', 'order_date', 'ordered_at', 'date');
         let saleDate = todayDate;
+        let orderedAtIso = nowIso;
         if (saleDateRaw) {
           const parsedDate = new Date(String(saleDateRaw));
           if (!Number.isNaN(parsedDate.getTime())) {
             saleDate = parsedDate.toISOString().slice(0, 10);
+            orderedAtIso = parsedDate.toISOString();
           }
         }
-
         const orderIdRaw = pickFromNorm(norm, 'order_id', 'external_order_id');
         const orderQty = Math.max(1, Math.round(parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units')) ?? 1));
-        const effectiveSellingPrice =
-          Number(existingPc.selling_price) > 1 || Number(existingPc.msrp) > 0
-            ? Number(existingPc.selling_price)
-            : 0;
-        const unitPriceForOrder =
-          parseOptionalNum(pickFromNorm(norm, 'unit_price', 'item_price')) ?? effectiveSellingPrice;
-
-        if (orderIdRaw) {
-          const grossAmt =
-            parseOptionalNum(pickFromNorm(norm, 'gross_amount', 'order_total', 'total_amount', 'revenue')) ??
-            Number((orderQty * unitPriceForOrder).toFixed(2));
-          const orderedAtIso =
-            saleDateRaw && !Number.isNaN(new Date(String(saleDateRaw)).getTime())
-              ? new Date(String(saleDateRaw)).toISOString()
-              : nowIso;
-          const slaBreached =
-            parseOptionalBool(pickFromNorm(norm, 'sla_breached', 'late_dispatch')) ??
-            (dispatchSlaRaw !== undefined ? dispatchSlaRaw > 4 : false);
-
-          const { data: ord, error: ordErr } = await adminClient
-            .from('orders')
-            .upsert(
-              {
-                workspace_id: workspaceId,
-                channel,
-                external_order_id: String(orderIdRaw).trim(),
-                order_status: 'fulfilled',
-                gross_amount: Math.max(0, grossAmt),
-                ordered_at: orderedAtIso,
-                sla_breached: slaBreached,
-                upload_id: uploadId,
-              },
-              { onConflict: 'workspace_id,channel,external_order_id' },
-            )
-            .select('id')
-            .single();
-          if (ordErr || !ord) throw ordErr ?? new Error(`Failed to upsert order ${orderIdRaw}`);
-
-          // Prevent duplicate order_items when re-uploading the same order export
-          const { error: delItemErr } = await adminClient
-            .from('order_items')
-            .delete()
-            .eq('workspace_id', workspaceId)
-            .eq('order_id', ord.id)
-            .eq('channel_sku', sku);
-          if (delItemErr) throw delItemErr;
-
-          const { error: itemInsErr } = await adminClient.from('order_items').insert({
-            workspace_id: workspaceId,
-            order_id: ord.id,
-            product_channel_id: existingPc.id,
-            channel_sku: sku,
-            quantity: orderQty,
-            unit_price: Math.max(0, unitPriceForOrder),
-          });
-          if (itemInsErr) throw itemInsErr;
-        }
-
+        const unitPrice = parseOptionalNum(pickFromNorm(norm, 'unit_price', 'item_price'));
+        const grossAmount = parseOptionalNum(pickFromNorm(norm, 'gross_amount', 'order_total', 'total_amount', 'revenue'));
+        const slaBreached =
+          parseOptionalBool(pickFromNorm(norm, 'sla_breached', 'late_dispatch')) ??
+          (dispatchSlaRaw !== undefined ? dispatchSlaRaw > 4 : false);
         const unitsForHistory = orderIdRaw
           ? orderQty
           : unitsSold30dRaw !== undefined
@@ -860,46 +609,549 @@ export async function processMarketplaceUpload(params: {
             : dailyVelocityRaw !== undefined
               ? Math.max(0, Math.round(dailyVelocityRaw))
               : 0;
+        const rowRev = parseOptionalNum(pickFromNorm(norm, 'gross_revenue', 'revenue', 'gross_amount'));
+        const rowRetUnits =
+          parseOptionalNum(pickFromNorm(norm, 'returned_units', 'returns')) ??
+          (returnRateRaw !== undefined ? Math.round(unitsForHistory * (returnRateRaw / 100)) : 0);
 
-        if (unitsForHistory > 0 || parseOptionalNum(pickFromNorm(norm, 'gross_revenue', 'revenue')) !== undefined) {
-          const histKey = `${existingPc.id}::${saleDate}`;
-          const prevHist = salesAggMap.get(histKey) ?? {
-            product_channel_id: existingPc.id,
-            sale_date: saleDate,
-            units_sold: 0,
-            gross_revenue: 0,
-            returned_units: 0,
-          };
-          const rowRev =
-            parseOptionalNum(pickFromNorm(norm, 'gross_revenue', 'revenue', 'gross_amount')) ??
-            Number((unitsForHistory * effectiveSellingPrice).toFixed(2));
-          const rowRetUnits =
-            parseOptionalNum(pickFromNorm(norm, 'returned_units', 'returns')) ??
-            (returnRateRaw !== undefined ? Math.round(unitsForHistory * (returnRateRaw / 100)) : 0);
+        rawOrderLines.push({
+          sku,
+          saleDate,
+          orderId: orderIdRaw ? String(orderIdRaw).trim() : undefined,
+          orderQty,
+          unitPrice,
+          grossAmount,
+          orderedAtIso,
+          slaBreached,
+          rowRev,
+          rowRetUnits,
+          unitsForHistory,
+        });
+      }
+    }
 
-          prevHist.units_sold += unitsForHistory;
-          prevHist.gross_revenue = Number((prevHist.gross_revenue + Math.max(0, rowRev)).toFixed(2));
-          prevHist.returned_units += Math.max(0, Math.round(rowRetUnits));
-          salesAggMap.set(histKey, prevHist);
+    // ------------------------------------------------------------------------
+    // STEP 1: BULK UPSERT `products` (NON-DESTRUCTIVE CROSS-CHANNEL PROTECTION)
+    // ------------------------------------------------------------------------
+    // Channel B must NEVER overwrite Channel A's master product metadata; only insert missing SKUs or fill NULL master fields.
+    const productUpserts: Record<string, unknown>[] = [];
+    for (const entry of parsedBySku.values()) {
+      const existingProd = productBySku.get(entry.sku);
+      if (!existingProd) {
+        const initTitle = ownsCatalogMetadata && entry.rawTitle ? entry.rawTitle : entry.sku;
+        productUpserts.push({
+          workspace_id: workspaceId,
+          master_sku: entry.sku,
+          normalized_match_key: normalizeMatchKey(initTitle),
+          title: initTitle,
+          category: ownsCatalogMetadata && entry.rawCategory ? entry.rawCategory : null,
+          collection: ownsCatalogMetadata && entry.rawCollection ? entry.rawCollection : null,
+          brand: ownsCatalogMetadata && entry.rawBrand ? entry.rawBrand : null,
+          gtin_barcode: ownsCatalogMetadata && entry.rawGtin ? entry.rawGtin : null,
+          base_unit_cost:
+            (ownsInventory || ownsPricing) && entry.unitCostRaw !== undefined
+              ? Math.max(0, entry.unitCostRaw)
+              : null,
+        });
+      } else {
+        const patch: Record<string, unknown> = {
+          workspace_id: workspaceId,
+          master_sku: existingProd.master_sku,
+          normalized_match_key: existingProd.normalized_match_key,
+          title: existingProd.title,
+          category: existingProd.category,
+          collection: existingProd.collection,
+          brand: existingProd.brand,
+          gtin_barcode: existingProd.gtin_barcode,
+          base_unit_cost: existingProd.base_unit_cost,
+        };
+        let dirty = false;
+        if (ownsCatalogMetadata) {
+          if (entry.rawTitle && existingProd.title === existingProd.master_sku) {
+            patch.title = entry.rawTitle;
+            patch.normalized_match_key = normalizeMatchKey(entry.rawTitle);
+            dirty = true;
+          }
+          if (entry.rawCategory && !existingProd.category) {
+            patch.category = entry.rawCategory;
+            dirty = true;
+          }
+          if (entry.rawCollection && !existingProd.collection) {
+            patch.collection = entry.rawCollection;
+            dirty = true;
+          }
+          if (entry.rawBrand && !existingProd.brand) {
+            patch.brand = entry.rawBrand;
+            dirty = true;
+          }
+          if (entry.rawGtin && !existingProd.gtin_barcode) {
+            patch.gtin_barcode = entry.rawGtin;
+            dirty = true;
+          }
+        }
+        if ((ownsInventory || ownsPricing) && entry.unitCostRaw !== undefined && existingProd.base_unit_cost === null) {
+          patch.base_unit_cost = Math.max(0, entry.unitCostRaw);
+          dirty = true;
+        }
+        if (dirty) {
+          productUpserts.push(patch);
         }
       }
     }
 
-    // Persist aggregated sales_history rows
-    if (salesAggMap.size > 0) {
-      const salesRows = Array.from(salesAggMap.values()).map((s) => ({
-        workspace_id: workspaceId,
-        product_channel_id: s.product_channel_id,
-        sale_date: s.sale_date,
-        units_sold: s.units_sold,
-        gross_revenue: s.gross_revenue,
-        returned_units: s.returned_units,
-        upload_id: uploadId,
-      }));
-      const { error: salesErr } = await adminClient
-        .from('sales_history')
-        .upsert(salesRows, { onConflict: 'workspace_id,product_channel_id,sale_date' });
-      if (salesErr) throw salesErr;
+    for (const chunk of chunkArray(productUpserts, 250)) {
+      const { data: upsertedProds, error: pErr } = await adminClient
+        .from('products')
+        .upsert(chunk, { onConflict: 'workspace_id,master_sku' })
+        .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost');
+      if (pErr) throw pErr;
+      for (const p of upsertedProds ?? []) {
+        productBySku.set(String(p.master_sku), p as ExistingProductRow);
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // STEP 2: BULK UPSERT `product_channels` WITH STRICT FIELD OWNERSHIP
+    // ------------------------------------------------------------------------
+    const pcUpserts: Record<string, unknown>[] = [];
+
+    for (const entry of parsedBySku.values()) {
+      const prod = productBySku.get(entry.sku);
+      if (!prod) continue;
+      const existingPc = channelBySku.get(entry.sku);
+
+      if (!existingPc) {
+        const hasExplicitPrice =
+          (ownsPricing || (inventoryAllowsExplicitPrice && entry.sellingPrice !== undefined)) &&
+          entry.sellingPrice !== undefined;
+        const initPrice = hasExplicitPrice ? entry.sellingPrice! : null;
+        const initMsrp =
+          initPrice !== null
+            ? Math.max(initPrice, entry.msrpRaw ?? initPrice)
+            : ownsPricing && entry.msrpRaw !== undefined
+              ? Math.max(0, entry.msrpRaw)
+              : null;
+        const initBuyBoxPrice = ownsPricing && entry.buyBoxRaw !== undefined ? Math.max(0.01, entry.buyBoxRaw) : null;
+        const initBuyBoxOwned =
+          ownsPricing && entry.buyBoxOwnedRaw !== undefined
+            ? entry.buyBoxOwnedRaw
+            : initBuyBoxPrice !== null && initPrice !== null
+              ? initPrice <= initBuyBoxPrice * 1.01
+              : null;
+
+        pcUpserts.push({
+          workspace_id: workspaceId,
+          product_id: prod.id,
+          channel,
+          channel_sku: entry.sku,
+          source_origin: fileFormat === 'json' ? 'json_upload' : 'csv_upload',
+          channel_title: ownsCatalogMetadata && entry.rawTitle ? entry.rawTitle : null,
+          category: ownsCatalogMetadata && entry.rawCategory ? entry.rawCategory : null,
+          collection: ownsCatalogMetadata && entry.rawCollection ? entry.rawCollection : null,
+          brand: ownsCatalogMetadata && entry.rawBrand ? entry.rawBrand : null,
+          gtin_barcode: ownsCatalogMetadata && entry.rawGtin ? entry.rawGtin : null,
+          selling_price: initPrice,
+          unit_cost:
+            (ownsInventory || ownsPricing) && entry.unitCostRaw !== undefined
+              ? Math.max(0, entry.unitCostRaw)
+              : null,
+          marketplace_fee_pct:
+            ownsPricing && entry.feePctRaw !== undefined
+              ? Math.min(100, Math.max(0, entry.feePctRaw))
+              : CHANNEL_DEFAULT_FEE[channel],
+          fulfillment_cost:
+            ownsPricing && entry.fulfillmentCostRaw !== undefined ? Math.max(0, entry.fulfillmentCostRaw) : 0,
+          shipping_cost:
+            ownsPricing && entry.shippingCostRaw !== undefined ? Math.max(0, entry.shippingCostRaw) : 0,
+          vat_rate_pct:
+            ownsPricing && entry.vatRatePctRaw !== undefined ? Math.min(50, Math.max(0, entry.vatRatePctRaw)) : 15,
+          ad_cost_per_unit: ownsPricing && entry.adCostRaw !== undefined ? Math.max(0, entry.adCostRaw) : 0,
+          min_margin_pct:
+            ownsPricing && entry.minMarginPctRaw !== undefined ? Math.min(90, Math.max(0, entry.minMarginPctRaw)) : 10,
+          msrp: initMsrp,
+          buy_box_price: initBuyBoxPrice,
+          buy_box_owned: initBuyBoxOwned,
+          listing_status: ownsCatalogMetadata && entry.listingStatus ? entry.listingStatus : null,
+          image_count: ownsCatalogMetadata && entry.imageCount !== undefined ? entry.imageCount : null,
+          title_length: ownsCatalogMetadata && entry.rawTitle ? entry.rawTitle.length : null,
+          has_brand_attribute:
+            ownsCatalogMetadata && entry.hasBrandRaw !== undefined
+              ? entry.hasBrandRaw
+              : ownsCatalogMetadata && entry.rawBrand !== undefined
+                ? true
+                : null,
+          has_barcode_gtin:
+            ownsCatalogMetadata && entry.hasBarcodeRaw !== undefined
+              ? entry.hasBarcodeRaw
+              : ownsCatalogMetadata && entry.rawGtin !== undefined
+                ? true
+                : null,
+          attribute_completion_pct:
+            ownsCatalogMetadata && entry.attrPctRaw !== undefined
+              ? Math.min(100, Math.max(0, Math.round(entry.attrPctRaw)))
+              : null,
+          category_compliant:
+            ownsCatalogMetadata && entry.categoryCompliantRaw !== undefined ? entry.categoryCompliantRaw : null,
+          description_chars:
+            ownsCatalogMetadata && entry.descriptionChars !== undefined ? entry.descriptionChars : null,
+          review_rating:
+            ownsOrders && entry.reviewRatingRaw !== undefined
+              ? Math.min(5, Math.max(1, entry.reviewRatingRaw))
+              : null,
+          return_rate_pct:
+            ownsOrders && entry.returnRateRaw !== undefined
+              ? Math.min(100, Math.max(0, entry.returnRateRaw))
+              : null,
+          last_upload_id: uploadId,
+          last_synced_at: nowIso,
+        });
+      } else {
+        // Carry over all existing fields verbatim, mutating ONLY fields strictly owned by this slot
+        const nextPc: Record<string, unknown> = {
+          workspace_id: workspaceId,
+          product_id: existingPc.product_id,
+          channel,
+          channel_sku: existingPc.channel_sku,
+          source_origin: fileFormat === 'json' ? 'json_upload' : 'csv_upload',
+          channel_title: existingPc.channel_title,
+          category: existingPc.category,
+          collection: existingPc.collection,
+          brand: existingPc.brand,
+          gtin_barcode: existingPc.gtin_barcode,
+          selling_price: existingPc.selling_price,
+          unit_cost: existingPc.unit_cost,
+          marketplace_fee_pct: existingPc.marketplace_fee_pct,
+          fulfillment_cost: existingPc.fulfillment_cost,
+          shipping_cost: existingPc.shipping_cost,
+          vat_rate_pct: existingPc.vat_rate_pct,
+          ad_cost_per_unit: existingPc.ad_cost_per_unit,
+          min_margin_pct: existingPc.min_margin_pct,
+          msrp: existingPc.msrp,
+          buy_box_price: existingPc.buy_box_price,
+          buy_box_owned: existingPc.buy_box_owned,
+          listing_status: existingPc.listing_status,
+          image_count: existingPc.image_count,
+          title_length: existingPc.title_length,
+          has_brand_attribute: existingPc.has_brand_attribute,
+          has_barcode_gtin: existingPc.has_barcode_gtin,
+          attribute_completion_pct: existingPc.attribute_completion_pct,
+          category_compliant: existingPc.category_compliant,
+          description_chars: existingPc.description_chars,
+          review_rating: existingPc.review_rating,
+          return_rate_pct: existingPc.return_rate_pct,
+          last_upload_id: uploadId,
+          last_synced_at: nowIso,
+        };
+
+        if (ownsCatalogMetadata) {
+          if (entry.rawTitle !== undefined) {
+            nextPc.channel_title = entry.rawTitle;
+            nextPc.title_length = entry.rawTitle.length;
+          }
+          if (entry.rawCategory !== undefined) nextPc.category = entry.rawCategory;
+          if (entry.rawCollection !== undefined) nextPc.collection = entry.rawCollection;
+          if (entry.rawBrand !== undefined) nextPc.brand = entry.rawBrand;
+          if (entry.rawGtin !== undefined) nextPc.gtin_barcode = entry.rawGtin;
+          if (entry.listingStatus !== undefined) nextPc.listing_status = entry.listingStatus;
+          if (entry.imageCount !== undefined) nextPc.image_count = entry.imageCount;
+          if (entry.descriptionChars !== undefined) nextPc.description_chars = entry.descriptionChars;
+          if (entry.hasBrandRaw !== undefined) nextPc.has_brand_attribute = entry.hasBrandRaw;
+          else if (entry.rawBrand !== undefined) nextPc.has_brand_attribute = true;
+          if (entry.hasBarcodeRaw !== undefined) nextPc.has_barcode_gtin = entry.hasBarcodeRaw;
+          else if (entry.rawGtin !== undefined) nextPc.has_barcode_gtin = true;
+          if (entry.attrPctRaw !== undefined) {
+            nextPc.attribute_completion_pct = Math.min(100, Math.max(0, Math.round(entry.attrPctRaw)));
+          }
+          if (entry.categoryCompliantRaw !== undefined) nextPc.category_compliant = entry.categoryCompliantRaw;
+        }
+
+        if (ownsPricing || (inventoryAllowsExplicitPrice && entry.sellingPrice !== undefined)) {
+          if (entry.sellingPrice !== undefined) {
+            nextPc.selling_price = entry.sellingPrice;
+            if (entry.msrpRaw === undefined && (existingPc.msrp === null || Number(existingPc.msrp) === 0)) {
+              nextPc.msrp = entry.sellingPrice;
+            }
+          }
+        }
+
+        if (ownsPricing) {
+          if (entry.msrpRaw !== undefined) {
+            const effPrice = entry.sellingPrice ?? Number(existingPc.selling_price ?? 0);
+            nextPc.msrp = Math.max(effPrice, entry.msrpRaw);
+          }
+          if (entry.buyBoxRaw !== undefined) nextPc.buy_box_price = Math.max(0.01, entry.buyBoxRaw);
+          if (entry.buyBoxOwnedRaw !== undefined) {
+            nextPc.buy_box_owned = entry.buyBoxOwnedRaw;
+          } else if (entry.buyBoxRaw !== undefined) {
+            const effPrice = entry.sellingPrice ?? (existingPc.selling_price !== null ? Number(existingPc.selling_price) : null);
+            if (effPrice !== null && effPrice > 0) {
+              nextPc.buy_box_owned = effPrice <= entry.buyBoxRaw * 1.01;
+            }
+          }
+          if (entry.feePctRaw !== undefined) nextPc.marketplace_fee_pct = Math.min(100, Math.max(0, entry.feePctRaw));
+          if (entry.fulfillmentCostRaw !== undefined) nextPc.fulfillment_cost = Math.max(0, entry.fulfillmentCostRaw);
+          if (entry.shippingCostRaw !== undefined) nextPc.shipping_cost = Math.max(0, entry.shippingCostRaw);
+          if (entry.vatRatePctRaw !== undefined) nextPc.vat_rate_pct = Math.min(50, Math.max(0, entry.vatRatePctRaw));
+          if (entry.adCostRaw !== undefined) nextPc.ad_cost_per_unit = Math.max(0, entry.adCostRaw);
+          if (entry.minMarginPctRaw !== undefined) nextPc.min_margin_pct = Math.min(90, Math.max(0, entry.minMarginPctRaw));
+        }
+
+        if ((ownsInventory || ownsPricing) && entry.unitCostRaw !== undefined) {
+          nextPc.unit_cost = Math.max(0, entry.unitCostRaw);
+        }
+
+        if (ownsOrders) {
+          if (entry.returnRateRaw !== undefined) {
+            nextPc.return_rate_pct = Math.min(100, Math.max(0, entry.returnRateRaw));
+          }
+          if (entry.reviewRatingRaw !== undefined) {
+            nextPc.review_rating = Math.min(5, Math.max(1, entry.reviewRatingRaw));
+          }
+        }
+
+        pcUpserts.push(nextPc);
+      }
+    }
+
+    for (const chunk of chunkArray(pcUpserts, 250)) {
+      const { data: upsertedPcs, error: pcErr } = await adminClient
+        .from('product_channels')
+        .upsert(chunk, { onConflict: 'workspace_id,channel,channel_sku' })
+        .select(PC_SELECT_COLUMNS);
+      if (pcErr) throw pcErr;
+      for (const pc of upsertedPcs ?? []) {
+        channelBySku.set(String(pc.channel_sku), pc as ExistingProductChannelRow);
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // STEP 3: BULK UPDATE `inventory_snapshots` (STRICT SLOT OWNERSHIP, NULL-SAFE)
+    // ------------------------------------------------------------------------
+    const snapIdsToDeactivate: string[] = [];
+    const newSnapshots: Record<string, unknown>[] = [];
+
+    for (const entry of parsedBySku.values()) {
+      const pc = channelBySku.get(entry.sku);
+      if (!pc) continue;
+      const existingSnap = snapByChannelId.get(pc.id);
+      const shouldWriteSnapshot = !existingSnap || ownsInventory || ownsOrders;
+      if (!shouldWriteSnapshot) continue;
+
+      const nextSnap: Record<string, unknown> = {
+        stock_on_hand: existingSnap?.stock_on_hand ?? null,
+        reserved_stock: existingSnap?.reserved_stock ?? null,
+        inbound_stock: existingSnap?.inbound_stock ?? null,
+        recommended_reorder_qty: existingSnap?.recommended_reorder_qty ?? null,
+        lead_time_days: existingSnap?.lead_time_days ?? null,
+        daily_velocity: existingSnap?.daily_velocity ?? null,
+        velocity_change_14d_pct: existingSnap?.velocity_change_14d_pct ?? null,
+        units_sold_30d: existingSnap?.units_sold_30d ?? null,
+        po_fill_rate_pct: existingSnap?.po_fill_rate_pct ?? null,
+        asn_compliance_ok: existingSnap?.asn_compliance_ok ?? null,
+        chargeback_risk_amount: existingSnap?.chargeback_risk_amount ?? null,
+        dispatch_sla_breach_pct: existingSnap?.dispatch_sla_breach_pct ?? null,
+      };
+
+      if (ownsInventory) {
+        if (entry.stockOnHandRaw !== undefined) nextSnap.stock_on_hand = Math.max(0, Math.round(entry.stockOnHandRaw));
+        if (entry.reservedStockRaw !== undefined) nextSnap.reserved_stock = Math.max(0, Math.round(entry.reservedStockRaw));
+        if (entry.inboundStockRaw !== undefined) nextSnap.inbound_stock = Math.max(0, Math.round(entry.inboundStockRaw));
+        if (entry.leadTimeDaysRaw !== undefined) nextSnap.lead_time_days = Math.max(1, Math.round(entry.leadTimeDaysRaw));
+        if (entry.reorderQtyRaw !== undefined) {
+          nextSnap.recommended_reorder_qty = Math.max(0, Math.round(entry.reorderQtyRaw));
+        }
+      }
+
+      if (ownsOrders) {
+        const lineAgg = orderVelocityAgg.get(entry.sku);
+        if (entry.dailyVelocityRaw !== undefined) {
+          nextSnap.daily_velocity = Math.max(0, Number(entry.dailyVelocityRaw.toFixed(2)));
+          nextSnap.units_sold_30d =
+            entry.unitsSold30dRaw !== undefined
+              ? Math.max(0, Math.round(entry.unitsSold30dRaw))
+              : Math.round((nextSnap.daily_velocity as number) * 30);
+        } else if (entry.unitsSold30dRaw !== undefined) {
+          nextSnap.units_sold_30d = Math.max(0, Math.round(entry.unitsSold30dRaw));
+          nextSnap.daily_velocity = Number(((nextSnap.units_sold_30d as number) / 30).toFixed(2));
+        } else if (lineAgg?.hasLineQty && lineAgg.unitsFromLines > 0) {
+          nextSnap.units_sold_30d = lineAgg.unitsFromLines;
+          nextSnap.daily_velocity = Number((lineAgg.unitsFromLines / 30).toFixed(2));
+        }
+        if (entry.velocityChangeRaw !== undefined) {
+          nextSnap.velocity_change_14d_pct = Number(entry.velocityChangeRaw.toFixed(2));
+        }
+        if (entry.dispatchSlaRaw !== undefined) {
+          nextSnap.dispatch_sla_breach_pct = Math.min(100, Math.max(0, Number(entry.dispatchSlaRaw.toFixed(2))));
+        }
+      }
+
+      if (slotKind === 'vendor_edi') {
+        if (entry.poFillRateRaw !== undefined) nextSnap.po_fill_rate_pct = Math.min(100, Math.max(0, entry.poFillRateRaw));
+        if (entry.asnCompliantRaw !== undefined) nextSnap.asn_compliance_ok = entry.asnCompliantRaw;
+        if (entry.chargebackRiskRaw !== undefined) nextSnap.chargeback_risk_amount = Math.max(0, entry.chargebackRiskRaw);
+      }
+
+      const changed =
+        !existingSnap ||
+        nextSnap.stock_on_hand !== existingSnap.stock_on_hand ||
+        nextSnap.reserved_stock !== existingSnap.reserved_stock ||
+        nextSnap.inbound_stock !== existingSnap.inbound_stock ||
+        nextSnap.recommended_reorder_qty !== existingSnap.recommended_reorder_qty ||
+        nextSnap.lead_time_days !== existingSnap.lead_time_days ||
+        nextSnap.daily_velocity !== existingSnap.daily_velocity ||
+        nextSnap.velocity_change_14d_pct !== existingSnap.velocity_change_14d_pct ||
+        nextSnap.units_sold_30d !== existingSnap.units_sold_30d ||
+        nextSnap.po_fill_rate_pct !== existingSnap.po_fill_rate_pct ||
+        nextSnap.asn_compliance_ok !== existingSnap.asn_compliance_ok ||
+        nextSnap.chargeback_risk_amount !== existingSnap.chargeback_risk_amount ||
+        nextSnap.dispatch_sla_breach_pct !== existingSnap.dispatch_sla_breach_pct;
+
+      if (changed) {
+        if (existingSnap) snapIdsToDeactivate.push(existingSnap.id);
+        newSnapshots.push({
+          workspace_id: workspaceId,
+          product_channel_id: pc.id,
+          upload_id: uploadId,
+          ...nextSnap,
+          is_current: true,
+          snapshot_at: nowIso,
+        });
+      }
+    }
+
+    for (const chunk of chunkArray(snapIdsToDeactivate, 250)) {
+      const { error: deactErr } = await adminClient
+        .from('inventory_snapshots')
+        .update({ is_current: false })
+        .eq('workspace_id', workspaceId)
+        .in('id', chunk);
+      if (deactErr) throw deactErr;
+    }
+
+    for (const chunk of chunkArray(newSnapshots, 250)) {
+      const { error: snapInsErr } = await adminClient.from('inventory_snapshots').insert(chunk);
+      if (snapInsErr) throw snapInsErr;
+    }
+
+    // ------------------------------------------------------------------------
+    // STEP 4: BULK ORDERS, ORDER ITEMS & SALES HISTORY (OWNED BY ORDERS SLOTS)
+    // ------------------------------------------------------------------------
+    if (ownsOrders && rawOrderLines.length > 0) {
+      const orderMap = new Map<string, Record<string, unknown>>();
+      const salesAggMap = new Map<
+        string,
+        { product_channel_id: string; sale_date: string; units_sold: number; gross_revenue: number; returned_units: number }
+      >();
+
+      for (const line of rawOrderLines) {
+        const pc = channelBySku.get(line.sku);
+        if (!pc) continue;
+        const effectiveSellingPrice =
+          pc.selling_price !== null && Number(pc.selling_price) > 0 ? Number(pc.selling_price) : 0;
+        const unitPriceForOrder = line.unitPrice ?? effectiveSellingPrice;
+
+        if (line.orderId) {
+          const lineTotal = line.grossAmount ?? Number((line.orderQty * unitPriceForOrder).toFixed(2));
+          const prevOrd = orderMap.get(line.orderId);
+          if (!prevOrd) {
+            orderMap.set(line.orderId, {
+              workspace_id: workspaceId,
+              channel,
+              external_order_id: line.orderId,
+              order_status: 'fulfilled',
+              gross_amount: Math.max(0, lineTotal),
+              ordered_at: line.orderedAtIso,
+              sla_breached: line.slaBreached,
+              upload_id: uploadId,
+            });
+          } else {
+            prevOrd.gross_amount = Number((Number(prevOrd.gross_amount) + Math.max(0, lineTotal)).toFixed(2));
+            prevOrd.sla_breached = Boolean(prevOrd.sla_breached) || line.slaBreached;
+          }
+        }
+
+        if (line.unitsForHistory > 0 || line.rowRev !== undefined) {
+          const histKey = `${pc.id}::${line.saleDate}`;
+          const prevHist = salesAggMap.get(histKey) ?? {
+            product_channel_id: pc.id,
+            sale_date: line.saleDate,
+            units_sold: 0,
+            gross_revenue: 0,
+            returned_units: 0,
+          };
+          const rev = line.rowRev ?? Number((line.unitsForHistory * effectiveSellingPrice).toFixed(2));
+          prevHist.units_sold += line.unitsForHistory;
+          prevHist.gross_revenue = Number((prevHist.gross_revenue + Math.max(0, rev)).toFixed(2));
+          prevHist.returned_units += Math.max(0, Math.round(line.rowRetUnits ?? 0));
+          salesAggMap.set(histKey, prevHist);
+        }
+      }
+
+      const orderIdByExternal = new Map<string, string>();
+      for (const chunk of chunkArray(Array.from(orderMap.values()), 250)) {
+        const { data: upsertedOrds, error: ordErr } = await adminClient
+          .from('orders')
+          .upsert(chunk, { onConflict: 'workspace_id,channel,external_order_id' })
+          .select('id, external_order_id');
+        if (ordErr) throw ordErr;
+        for (const o of upsertedOrds ?? []) {
+          orderIdByExternal.set(String(o.external_order_id), String(o.id));
+        }
+      }
+
+      if (orderIdByExternal.size > 0) {
+        const ordUuids = Array.from(orderIdByExternal.values());
+        for (const chunk of chunkArray(ordUuids, 250)) {
+          const { error: delItemsErr } = await adminClient
+            .from('order_items')
+            .delete()
+            .eq('workspace_id', workspaceId)
+            .in('order_id', chunk);
+          if (delItemsErr) throw delItemsErr;
+        }
+
+        const itemRows: Record<string, unknown>[] = [];
+        for (const line of rawOrderLines) {
+          if (!line.orderId) continue;
+          const ordUuid = orderIdByExternal.get(line.orderId);
+          const pc = channelBySku.get(line.sku);
+          if (!ordUuid || !pc) continue;
+          const effPrice =
+            line.unitPrice ??
+            (pc.selling_price !== null && Number(pc.selling_price) > 0 ? Number(pc.selling_price) : 0);
+          itemRows.push({
+            workspace_id: workspaceId,
+            order_id: ordUuid,
+            product_channel_id: pc.id,
+            channel_sku: line.sku,
+            quantity: line.orderQty,
+            unit_price: Math.max(0, effPrice),
+          });
+        }
+
+        for (const chunk of chunkArray(itemRows, 250)) {
+          const { error: insItemsErr } = await adminClient.from('order_items').insert(chunk);
+          if (insItemsErr) throw insItemsErr;
+        }
+      }
+
+      if (salesAggMap.size > 0) {
+        const salesRows = Array.from(salesAggMap.values()).map((s) => ({
+          workspace_id: workspaceId,
+          product_channel_id: s.product_channel_id,
+          sale_date: s.sale_date,
+          units_sold: s.units_sold,
+          gross_revenue: s.gross_revenue,
+          returned_units: s.returned_units,
+          upload_id: uploadId,
+        }));
+        for (const chunk of chunkArray(salesRows, 250)) {
+          const { error: salesErr } = await adminClient
+            .from('sales_history')
+            .upsert(chunk, { onConflict: 'workspace_id,product_channel_id,sale_date' });
+          if (salesErr) throw salesErr;
+        }
+      }
     }
 
     // Recompute channel readiness from uploaded slots
@@ -927,11 +1179,13 @@ export async function processMarketplaceUpload(params: {
         readiness_score: readiness,
         processed_at: nowIso,
       })
-      .eq('id', uploadId);
+      .eq('id', uploadId)
+      .eq('workspace_id', workspaceId);
     if (doneErr) throw doneErr;
 
     const warRoomResult = await rebuildWorkspaceWarRoom(adminClient, workspaceId, {
       uploadedChannel: channel,
+      userId,
     });
 
     return {
@@ -949,7 +1203,8 @@ export async function processMarketplaceUpload(params: {
         processing_status: 'failed',
         error_message: err instanceof Error ? err.message : 'Processing failed',
       })
-      .eq('id', uploadId);
+      .eq('id', uploadId)
+      .eq('workspace_id', workspaceId);
     throw err;
   }
 }
@@ -1031,61 +1286,115 @@ function buildEdgePlaybook(
 export async function rebuildWorkspaceWarRoom(
   adminClient: SupabaseClient,
   workspaceId: string,
-  options?: { uploadedChannel?: MarketplaceChannel },
+  options?: { uploadedChannel?: MarketplaceChannel; userId?: string },
 ) {
-  const [catalogRes, existingIssuesRes, existingRecsRes, existingTasksRes] = await Promise.all([
-    adminClient
-      .from('product_channels')
-      .select(`
-        id, channel, channel_sku, selling_price, unit_cost, marketplace_fee_pct,
-        fulfillment_cost, shipping_cost, vat_rate_pct, ad_cost_per_unit, min_margin_pct, msrp,
-        buy_box_price, buy_box_owned, listing_status, image_count, has_brand_attribute,
-        has_barcode_gtin, attribute_completion_pct, category_compliant, review_rating, return_rate_pct,
-        products ( title, normalized_match_key ),
-        inventory_snapshots ( stock_on_hand, reserved_stock, inbound_stock, available_inventory, lead_time_days, daily_velocity, days_cover, po_fill_rate_pct, asn_compliance_ok, chargeback_risk_amount, dispatch_sla_breach_pct, is_current )
-      `)
-      .eq('workspace_id', workspaceId),
-    adminClient
-      .from('issues')
-      .select('id, decision_key, status, channel')
-      .eq('workspace_id', workspaceId),
-    adminClient
-      .from('recommendations')
-      .select('id, decision_key, lifecycle_status, estimated_recoverable_margin_14d, verified_revenue_recovered')
-      .eq('workspace_id', workspaceId),
-    adminClient
-      .from('tasks')
-      .select('id, task_code, issue_id, recommendation_id, status')
-      .eq('workspace_id', workspaceId),
-  ]);
+  const [wsRes, productChannels, products, currentSnaps, existingIssues, existingRecs, existingTasks] =
+    await Promise.all([
+      adminClient.from('workspaces').select('default_currency').eq('id', workspaceId).single(),
+      fetchAllPaged<ExistingProductChannelRow>((from, to) =>
+        adminClient
+          .from('product_channels')
+          .select(PC_SELECT_COLUMNS)
+          .eq('workspace_id', workspaceId)
+          .range(from, to),
+      ),
+      fetchAllPaged<ExistingProductRow>((from, to) =>
+        adminClient
+          .from('products')
+          .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
+          .eq('workspace_id', workspaceId)
+          .range(from, to),
+      ),
+      fetchAllPaged<ExistingSnapshotRow>((from, to) =>
+        adminClient
+          .from('inventory_snapshots')
+          .select(SNAP_SELECT_COLUMNS)
+          .eq('workspace_id', workspaceId)
+          .eq('is_current', true)
+          .range(from, to),
+      ),
+      fetchAllPaged<{
+        id: string;
+        decision_key: string;
+        status: string;
+        channel: string;
+        sku: string;
+        product_title: string;
+        category: string;
+        title: string;
+        root_cause: string;
+      }>((from, to) =>
+        adminClient
+          .from('issues')
+          .select('id, decision_key, status, channel, sku, product_title, category, title, root_cause')
+          .eq('workspace_id', workspaceId)
+          .range(from, to),
+      ),
+      fetchAllPaged<{
+        id: string;
+        issue_id: string;
+        decision_key: string;
+        channel: string;
+        sku: string;
+        category: string;
+        recommended_action: string;
+        owner_role: string;
+        lifecycle_status: string;
+        estimated_net_margin_risk_14d: number;
+        estimated_recoverable_margin_14d: number;
+        verified_revenue_recovered: number;
+      }>((from, to) =>
+        adminClient
+          .from('recommendations')
+          .select(
+            'id, issue_id, decision_key, channel, sku, category, recommended_action, owner_role, lifecycle_status, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, verified_revenue_recovered',
+          )
+          .eq('workspace_id', workspaceId)
+          .range(from, to),
+      ),
+      fetchAllPaged<{
+        id: string;
+        task_code: string;
+        issue_id: string;
+        recommendation_id: string;
+        status: string;
+        assigned_role: string;
+        due_date: string;
+        resolution_time_hours: number | null;
+        notes: string;
+        evidence_file_name: string | null;
+        evidence_path: string | null;
+      }>((from, to) =>
+        adminClient
+          .from('tasks')
+          .select(
+            'id, task_code, issue_id, recommendation_id, status, assigned_role, due_date, resolution_time_hours, notes, evidence_file_name, evidence_path',
+          )
+          .eq('workspace_id', workspaceId)
+          .range(from, to),
+      ),
+    ]);
 
-  if (catalogRes.error) throw catalogRes.error;
-  if (existingIssuesRes.error) throw existingIssuesRes.error;
-  if (existingRecsRes.error) throw existingRecsRes.error;
-  if (existingTasksRes.error) throw existingTasksRes.error;
+  if (wsRes.error) throw wsRes.error;
+  const sym = getCurrencySymbol(wsRes.data?.default_currency);
 
-  const existingIssueByKey = new Map<string, { id: string; decision_key: string; status: string; channel: string }>();
-  for (const iss of existingIssuesRes.data ?? []) {
-    existingIssueByKey.set(String(iss.decision_key), iss);
-  }
+  const prodById = new Map<string, ExistingProductRow>();
+  for (const p of products) prodById.set(p.id, p);
 
-  const existingRecByKey = new Map<
-    string,
-    {
-      id: string;
-      decision_key: string;
-      lifecycle_status: string;
-      estimated_recoverable_margin_14d: number;
-      verified_revenue_recovered: number;
-    }
-  >();
-  for (const rec of existingRecsRes.data ?? []) {
-    existingRecByKey.set(String(rec.decision_key), rec);
-  }
+  const snapByPcId = new Map<string, ExistingSnapshotRow>();
+  for (const s of currentSnaps) snapByPcId.set(s.product_channel_id, s);
 
-  const existingTaskByCode = new Map<string, { id: string; task_code: string; status: string }>();
-  for (const t of existingTasksRes.data ?? []) {
+  const existingIssueByKey = new Map<string, (typeof existingIssues)[number]>();
+  for (const iss of existingIssues) existingIssueByKey.set(String(iss.decision_key), iss);
+
+  const existingRecByKey = new Map<string, (typeof existingRecs)[number]>();
+  for (const rec of existingRecs) existingRecByKey.set(String(rec.decision_key), rec);
+
+  const existingTaskByCode = new Map<string, (typeof existingTasks)[number]>();
+  const existingTaskByRecId = new Map<string, (typeof existingTasks)[number]>();
+  for (const t of existingTasks) {
     existingTaskByCode.set(String(t.task_code), t);
+    existingTaskByRecId.set(String(t.recommendation_id), t);
   }
 
   const nowIso = new Date().toISOString();
@@ -1099,58 +1408,95 @@ export async function rebuildWorkspaceWarRoom(
   let totalReturnExposure = 0;
   let generatedCount = 0;
 
-  for (const row of catalogRes.data ?? []) {
-    const snaps = Array.isArray(row.inventory_snapshots) ? row.inventory_snapshots : row.inventory_snapshots ? [row.inventory_snapshots] : [];
-    const snap = snaps.find((s: { is_current?: boolean }) => s.is_current) ?? snaps[0];
-    const prod = Array.isArray(row.products) ? row.products[0] : row.products;
-    if (!snap || !prod) continue;
+  interface CandidateEntry {
+    decisionKey: string;
+    row: ExistingProductChannelRow;
+    snap: ExistingSnapshotRow | undefined;
+    title: string;
+    econ: ReturnType<typeof calculateUnitEconomics> | null;
+    category: string;
+    severity: 'critical' | 'high' | 'medium';
+    titleIssue: string;
+    rootCause: string;
+    actionType: string;
+    recommendedAction: string;
+    expectedResult: string;
+    ownerRole: string;
+    safetyBlockedPriceCut: boolean;
+    suggestedTargetPrice?: number;
+    suggestedReorderUnits?: number;
+    revRisk14d: number;
+    marginRisk14d: number;
+    recMargin14d: number;
+    workingCapital?: number;
+    storageExposure?: number;
+    returnExposure?: number;
+    confidence: number;
+    ruleTriggered: string;
+    calculation: string;
+    rootCauseMetrics: Array<{ label: string; value: string; tone?: 'critical' | 'warning' | 'neutral' }>;
+    isRejectedOrDismissed: boolean;
+    isVerifiedRegression: boolean;
+    isClosedLocally: boolean;
+    preservedIssueStatus: string;
+    taskCode: string;
+    prevTask?: (typeof existingTasks)[number];
+  }
 
-    const isUnpriced = Number(row.selling_price) <= 1 && Number(row.msrp ?? 0) === 0;
-    const econ = calculateUnitEconomics(row);
-    const positiveMargin = isUnpriced ? 0 : Math.max(0, econ.netUnitProfit);
-    const vel14d = Number(snap.daily_velocity) * 14;
-    const revRisk14d = isUnpriced ? 0 : Math.round(vel14d * Number(row.selling_price));
+  const allCandidates: CandidateEntry[] = [];
+
+  for (const row of productChannels) {
+    const snap = snapByPcId.get(row.id);
+    const prod = prodById.get(row.product_id);
+    const displayTitle = row.channel_title || prod?.title || row.channel_sku;
+
+    const hasPrice = row.selling_price !== null && Number(row.selling_price) > 0;
+    const hasCost = row.unit_cost !== null && Number(row.unit_cost) > 0;
+    const hasVelocity = snap?.daily_velocity !== null && snap?.daily_velocity !== undefined;
+    const velocity = hasVelocity ? Number(snap!.daily_velocity) : 0;
+    const hasStock = snap?.stock_on_hand !== null && snap?.stock_on_hand !== undefined;
+    const availInventory = hasStock ? Number(snap!.available_inventory ?? snap!.stock_on_hand ?? 0) : null;
+    const daysCover = snap?.days_cover !== null && snap?.days_cover !== undefined ? Number(snap!.days_cover) : null;
+    const leadTimeDays =
+      snap?.lead_time_days !== null && snap?.lead_time_days !== undefined ? Number(snap!.lead_time_days) : null;
+
+    const econ = hasPrice
+      ? calculateUnitEconomics({
+          selling_price: Number(row.selling_price),
+          unit_cost: Number(row.unit_cost ?? 0),
+          marketplace_fee_pct: Number(row.marketplace_fee_pct ?? CHANNEL_DEFAULT_FEE[row.channel]),
+          fulfillment_cost: Number(row.fulfillment_cost ?? 0),
+          shipping_cost: Number(row.shipping_cost ?? 0),
+          vat_rate_pct: Number(row.vat_rate_pct ?? 15),
+          ad_cost_per_unit: Number(row.ad_cost_per_unit ?? 0),
+          min_margin_pct: Number(row.min_margin_pct ?? 10),
+        })
+      : null;
+
+    const positiveMargin = econ && hasPrice ? Math.max(0, econ.netUnitProfit) : 0;
+    const vel14d = velocity * 14;
+    const revRisk14d = hasPrice ? Math.round(vel14d * Number(row.selling_price)) : 0;
     const marginRisk14d = Math.round(vel14d * positiveMargin);
 
-    const candidates: Array<{
-      decisionKey: string;
-      category: string;
-      severity: 'critical' | 'high' | 'medium';
-      title: string;
-      rootCause: string;
-      actionType: string;
-      recommendedAction: string;
-      expectedResult: string;
-      ownerRole: string;
-      safetyBlockedPriceCut: boolean;
-      suggestedTargetPrice?: number;
-      suggestedReorderUnits?: number;
-      revRisk14d: number;
-      marginRisk14d: number;
-      recMargin14d: number;
-      workingCapital?: number;
-      storageExposure?: number;
-      returnExposure?: number;
-      confidence: number;
-      ruleTriggered: string;
-      calculation: string;
-      rootCauseMetrics: Array<{ label: string; value: string; tone?: 'critical' | 'warning' | 'neutral' }>;
-    }> = [];
+    const rowCandidates: Array<Omit<
+      CandidateEntry,
+      'row' | 'snap' | 'title' | 'econ' | 'isRejectedOrDismissed' | 'isVerifiedRegression' | 'isClosedLocally' | 'preservedIssueStatus' | 'taskCode' | 'prevTask'
+    >> = [];
 
-    if (!isUnpriced && Number(row.unit_cost) > 0 && (econ.isLossMaking || econ.belowMinMargin) && snap.daily_velocity > 0) {
+    if (hasPrice && hasCost && econ && (econ.isLossMaking || econ.belowMinMargin) && velocity > 0) {
       const loss14d = econ.isLossMaking
         ? Math.round(Math.abs(econ.netUnitProfit) * vel14d)
         : Math.round((econ.safeMinimumPrice - Number(row.selling_price)) * vel14d * 0.75);
       const impact = Math.max(150, loss14d);
-      candidates.push({
+      rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-MARGIN`,
         category: 'pricing',
         severity: econ.isLossMaking ? 'critical' : 'high',
-        title: econ.isLossMaking ? 'Negative Unit Profit (Loss-Making SKU)' : 'Margin Below Commercial Safety Floor',
-        rootCause: `Net profit is R${econ.netUnitProfit}/unit (${econ.netMarginPct}% vs ${row.min_margin_pct}% floor).`,
+        titleIssue: econ.isLossMaking ? 'Negative Unit Profit (Loss-Making SKU)' : 'Margin Below Commercial Safety Floor',
+        rootCause: `Net profit is ${fmtCurr(econ.netUnitProfit, sym)}/unit (${econ.netMarginPct}% vs ${row.min_margin_pct}% floor).`,
         actionType: 'fix_margin',
-        recommendedAction: `Raise price to Safe Minimum R${econ.safeMinimumPrice} (Break-Even R${econ.breakEvenPrice}), bundle into 2-pack, or pause paid ads.`,
-        expectedResult: `Stops R${impact} in 14-day margin erosion.`,
+        recommendedAction: `Raise price to Safe Minimum ${fmtCurr(econ.safeMinimumPrice, sym)} (Break-Even ${fmtCurr(econ.breakEvenPrice, sym)}), bundle into 2-pack, or pause paid ads.`,
+        expectedResult: `Stops ${fmtCurr(impact, sym)} in 14-day margin erosion.`,
         ownerRole: 'Marketplace Manager',
         safetyBlockedPriceCut: true,
         suggestedTargetPrice: econ.safeMinimumPrice,
@@ -1159,31 +1505,31 @@ export async function rebuildWorkspaceWarRoom(
         recMargin14d: Math.round(impact * 0.85),
         confidence: 93,
         ruleTriggered: econ.isLossMaking ? 'Net Unit Profit <= 0' : `Net Margin < ${row.min_margin_pct}%`,
-        calculation: `Break-Even R${econ.breakEvenPrice} | Safe Min R${econ.safeMinimumPrice}`,
+        calculation: `Break-Even ${fmtCurr(econ.breakEvenPrice, sym)} | Safe Min ${fmtCurr(econ.safeMinimumPrice, sym)}`,
         rootCauseMetrics: [
-          { label: 'Net Profit / Unit', value: `R${econ.netUnitProfit}`, tone: 'critical' },
-          { label: 'Break-Even Price', value: `R${econ.breakEvenPrice}`, tone: 'warning' },
-          { label: 'Safe Minimum Price', value: `R${econ.safeMinimumPrice}`, tone: 'neutral' },
+          { label: 'Net Profit / Unit', value: fmtCurr(econ.netUnitProfit, sym), tone: 'critical' },
+          { label: 'Break-Even Price', value: fmtCurr(econ.breakEvenPrice, sym), tone: 'warning' },
+          { label: 'Safe Minimum Price', value: fmtCurr(econ.safeMinimumPrice, sym), tone: 'neutral' },
         ],
       });
     }
 
     if (row.listing_status === 'non_buyable') {
       const missingParts: string[] = [];
-      if (!row.has_barcode_gtin) missingParts.push('missing GTIN/barcode');
-      if (!row.has_brand_attribute) missingParts.push('missing brand tag');
-      if (row.image_count < 4) missingParts.push(`only ${row.image_count} images`);
-      if (!row.category_compliant) missingParts.push('category compliance failed');
+      if (row.has_barcode_gtin === false) missingParts.push('missing GTIN/barcode');
+      if (row.has_brand_attribute === false) missingParts.push('missing brand tag');
+      if (row.image_count !== null && row.image_count < 4) missingParts.push(`only ${row.image_count} images`);
+      if (row.category_compliant === false) missingParts.push('category compliance failed');
       const rec = Math.round(marginRisk14d * 0.88);
-      candidates.push({
+      rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-NONBUYABLE`,
-        category: row.channel === 'leroy_merlin' && !row.category_compliant ? 'category_compliance' : 'buyability',
+        category: row.channel === 'leroy_merlin' && row.category_compliant === false ? 'category_compliance' : 'buyability',
         severity: 'critical',
-        title: row.channel === 'leroy_merlin' ? 'Category Compliance & Non-Buyable Offer' : 'Non-Buyable Offer Hold',
-        rootCause: `Offer flagged non-buyable (${missingParts.join(', ') || 'listing compliance hold'}) with ${snap.available_inventory} units stranded.`,
+        titleIssue: row.channel === 'leroy_merlin' ? 'Category Compliance & Non-Buyable Offer' : 'Non-Buyable Offer Hold',
+        rootCause: `Offer flagged non-buyable (${missingParts.join(', ') || 'listing compliance hold'})${availInventory !== null ? ` with ${availInventory} units stranded` : ''}.`,
         actionType: row.channel === 'leroy_merlin' ? 'complete_attributes' : 'restore_buyability',
         recommendedAction: `Populate missing catalog fields (${missingParts.join(', ') || 'feed attributes'}) and re-submit marketplace feed.`,
-        expectedResult: `Restores buyable status and recovers R${rec} in 14d net margin.`,
+        expectedResult: `Restores buyable status and recovers ${fmtCurr(rec, sym)} in 14d net margin.`,
         ownerRole: row.channel === 'takealot' ? 'Marketplace Manager' : 'Content Manager',
         safetyBlockedPriceCut: false,
         revRisk14d,
@@ -1191,64 +1537,85 @@ export async function rebuildWorkspaceWarRoom(
         recMargin14d: rec,
         confidence: 92,
         ruleTriggered: `Listing Status == "non_buyable"`,
-        calculation: `${snap.daily_velocity}/d × 14d × R${positiveMargin} net unit margin = R${marginRisk14d}`,
+        calculation: `${velocity}/d × 14d × ${fmtCurr(positiveMargin, sym)} net unit margin = ${fmtCurr(marginRisk14d, sym)}`,
         rootCauseMetrics: [
           { label: 'Status', value: 'Non-Buyable', tone: 'critical' },
-          { label: 'Available Stock', value: `${snap.available_inventory} units`, tone: 'neutral' },
+          { label: 'Available Stock', value: availInventory !== null ? `${availInventory} units` : 'Pending upload', tone: 'neutral' },
           {
             label: 'Attributes',
-            value: `${row.attribute_completion_pct}%`,
-            tone: row.attribute_completion_pct < 80 ? 'critical' : 'warning',
+            value: row.attribute_completion_pct !== null ? `${row.attribute_completion_pct}%` : 'Pending',
+            tone: row.attribute_completion_pct !== null && row.attribute_completion_pct < 80 ? 'critical' : 'warning',
           },
         ],
       });
     }
 
-    if (row.listing_status === 'suppressed' || (row.listing_status === 'draft' && snap.available_inventory > 0)) {
+    if (
+      row.listing_status === 'suppressed' ||
+      (row.listing_status === 'draft' && availInventory !== null && availInventory > 0)
+    ) {
       const rec = Math.round(marginRisk14d * 0.78);
-      candidates.push({
+      rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-LISTING`,
         category: 'listing_quality',
         severity: 'critical',
-        title: row.listing_status === 'draft' ? 'Draft SKU Holding Live Inventory' : 'Suppressed Marketplace Listing',
-        rootCause: `Listing is "${row.listing_status}" (${row.attribute_completion_pct}% attributes, ${row.image_count} images) while ${snap.available_inventory} units sit in stock.`,
+        titleIssue: row.listing_status === 'draft' ? 'Draft SKU Holding Live Inventory' : 'Suppressed Marketplace Listing',
+        rootCause: `Listing is "${row.listing_status}" (${row.attribute_completion_pct ?? '—'}% attributes, ${row.image_count ?? '—'} images)${availInventory !== null ? ` while ${availInventory} units sit in stock` : ''}.`,
         actionType: 'enrich_listing',
         recommendedAction: `Raise attribute completion to 100%, upload 5+ images, and publish/appeal listing status.`,
-        expectedResult: `Unlocks R${rec} in 14d net margin.`,
+        expectedResult: `Unlocks ${fmtCurr(rec, sym)} in 14d net margin.`,
         ownerRole: 'Content Manager',
         safetyBlockedPriceCut: false,
         revRisk14d,
         marginRisk14d,
         recMargin14d: rec,
         confidence: 86,
-        ruleTriggered: `Listing Status == "${row.listing_status}" with Stock > 0`,
-        calculation: `${snap.daily_velocity}/d × 14d × R${positiveMargin} = R${marginRisk14d}`,
+        ruleTriggered: `Listing Status == "${row.listing_status}"`,
+        calculation: `${velocity}/d × 14d × ${fmtCurr(positiveMargin, sym)} = ${fmtCurr(marginRisk14d, sym)}`,
         rootCauseMetrics: [
           { label: 'Status', value: row.listing_status, tone: 'critical' },
-          { label: 'Attributes', value: `${row.attribute_completion_pct}%`, tone: 'warning' },
-          { label: 'Images', value: `${row.image_count}`, tone: 'warning' },
+          { label: 'Attributes', value: row.attribute_completion_pct !== null ? `${row.attribute_completion_pct}%` : '—', tone: 'warning' },
+          { label: 'Images', value: row.image_count !== null ? `${row.image_count}` : '—', tone: 'warning' },
         ],
       });
     }
 
-    if (!isUnpriced && row.buy_box_price !== null && !row.buy_box_owned && row.listing_status === 'active') {
-      const targetEcon = calculateUnitEconomics(row, Number(row.buy_box_price));
+    if (
+      hasPrice &&
+      econ &&
+      row.buy_box_price !== null &&
+      row.buy_box_owned === false &&
+      row.listing_status === 'active'
+    ) {
+      const targetEcon = calculateUnitEconomics(
+        {
+          selling_price: Number(row.selling_price),
+          unit_cost: Number(row.unit_cost ?? 0),
+          marketplace_fee_pct: Number(row.marketplace_fee_pct ?? CHANNEL_DEFAULT_FEE[row.channel]),
+          fulfillment_cost: Number(row.fulfillment_cost ?? 0),
+          shipping_cost: Number(row.shipping_cost ?? 0),
+          vat_rate_pct: Number(row.vat_rate_pct ?? 15),
+          ad_cost_per_unit: Number(row.ad_cost_per_unit ?? 0),
+          min_margin_pct: Number(row.min_margin_pct ?? 10),
+        },
+        Number(row.buy_box_price),
+      );
       const safeToMatch = !targetEcon.isLossMaking && !targetEcon.belowMinMargin;
       const bbMarginRisk = Math.round(marginRisk14d * 0.65);
       const bbRec = Math.round(bbMarginRisk * 0.72);
-      candidates.push({
+      rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-BUYBOX`,
         category: 'buy_box',
         severity: 'high',
-        title: safeToMatch
+        titleIssue: safeToMatch
           ? 'Lost Buy Box (Margin-Safe Reprice Available)'
           : 'Lost Buy Box (Price Cut Blocked by Margin Floor)',
-        rootCause: `Your price R${row.selling_price} trails Buy Box R${row.buy_box_price}; Safe Min Floor is R${econ.safeMinimumPrice}.`,
+        rootCause: `Your price ${fmtCurr(Number(row.selling_price), sym)} trails Buy Box ${fmtCurr(Number(row.buy_box_price), sym)}; Safe Min Floor is ${fmtCurr(econ.safeMinimumPrice, sym)}.`,
         actionType: safeToMatch ? 'reprice_buybox' : 'bundle_or_pause_ads',
         recommendedAction: safeToMatch
-          ? `Match Buy Box at R${row.buy_box_price} (preserves ${targetEcon.netMarginPct}% net margin above ${row.min_margin_pct}% floor).`
-          : `Do NOT cut below Safe Min R${econ.safeMinimumPrice}. Launch a 2-pack multipack or pause paid ads.`,
-        expectedResult: `Recovers R${bbRec} 14d net margin without eroding unit profitability.`,
+          ? `Match Buy Box at ${fmtCurr(Number(row.buy_box_price), sym)} (preserves ${targetEcon.netMarginPct}% net margin above ${row.min_margin_pct}% floor).`
+          : `Do NOT cut below Safe Min ${fmtCurr(econ.safeMinimumPrice, sym)}. Launch a 2-pack multipack or pause paid ads.`,
+        expectedResult: `Recovers ${fmtCurr(bbRec, sym)} 14d net margin without eroding unit profitability.`,
         ownerRole: 'Marketplace Manager',
         safetyBlockedPriceCut: !safeToMatch,
         suggestedTargetPrice: safeToMatch ? Number(row.buy_box_price) : econ.safeMinimumPrice,
@@ -1257,32 +1624,37 @@ export async function rebuildWorkspaceWarRoom(
         recMargin14d: bbRec,
         confidence: 88,
         ruleTriggered: safeToMatch ? 'Buy Box Lost & Target >= Safe Min' : 'Buy Box Below Commercial Safety Floor',
-        calculation: `Current R${row.selling_price} vs Buy Box R${row.buy_box_price} (Safe Min R${econ.safeMinimumPrice})`,
+        calculation: `Current ${fmtCurr(Number(row.selling_price), sym)} vs Buy Box ${fmtCurr(Number(row.buy_box_price), sym)} (Safe Min ${fmtCurr(econ.safeMinimumPrice, sym)})`,
         rootCauseMetrics: [
-          { label: 'Your Price', value: `R${row.selling_price}`, tone: 'warning' },
-          { label: 'Buy Box Price', value: `R${row.buy_box_price}`, tone: 'critical' },
-          { label: 'Safe Minimum', value: `R${econ.safeMinimumPrice}`, tone: 'neutral' },
+          { label: 'Your Price', value: fmtCurr(Number(row.selling_price), sym), tone: 'warning' },
+          { label: 'Buy Box Price', value: fmtCurr(Number(row.buy_box_price), sym), tone: 'critical' },
+          { label: 'Safe Minimum', value: fmtCurr(econ.safeMinimumPrice, sym), tone: 'neutral' },
         ],
       });
     }
 
-    if (snap.daily_velocity > 0 && Number(snap.days_cover) < snap.lead_time_days) {
-      const uncovered = Math.min(14, Math.max(1, Math.round(snap.lead_time_days - Number(snap.days_cover))));
-      const sRev = isUnpriced ? 0 : Math.round(snap.daily_velocity * Number(row.selling_price) * uncovered);
-      const sMargin = Math.round(snap.daily_velocity * positiveMargin * uncovered);
-      const reorder = Math.max(
-        25,
-        Math.ceil(snap.daily_velocity * (snap.lead_time_days + 21) - snap.available_inventory),
-      );
-      candidates.push({
+    if (
+      snap &&
+      hasStock &&
+      hasVelocity &&
+      velocity > 0 &&
+      daysCover !== null &&
+      leadTimeDays !== null &&
+      daysCover < leadTimeDays
+    ) {
+      const uncovered = Math.min(14, Math.max(1, Math.round(leadTimeDays - daysCover)));
+      const sRev = hasPrice ? Math.round(velocity * Number(row.selling_price) * uncovered) : 0;
+      const sMargin = Math.round(velocity * positiveMargin * uncovered);
+      const reorder = Math.max(25, Math.ceil(velocity * (leadTimeDays + 21) - (availInventory ?? 0)));
+      rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-STOCKOUT`,
         category: 'stockout',
-        severity: Number(snap.days_cover) <= 7 ? 'critical' : 'high',
-        title: 'Stockout Risk',
-        rootCause: `Available Inventory ${snap.available_inventory} (${snap.stock_on_hand} + ${snap.inbound_stock} inbound - ${snap.reserved_stock} reserved) = ${snap.days_cover}d cover vs ${snap.lead_time_days}d lead time.`,
+        severity: daysCover <= 7 ? 'critical' : 'high',
+        titleIssue: 'Stockout Risk',
+        rootCause: `Available Inventory ${availInventory ?? 0} (${snap.stock_on_hand ?? 0} + ${snap.inbound_stock ?? 0} inbound - ${snap.reserved_stock ?? 0} reserved) = ${daysCover}d cover vs ${leadTimeDays}d lead time.`,
         actionType: 'replenish_stock',
         recommendedAction: `Issue supplier PO for ${reorder} units immediately and throttle paid ads if cover drops < 5d.`,
-        expectedResult: `Protects R${Math.round(sMargin * 0.78)} net margin across ${uncovered}d uncovered window.`,
+        expectedResult: `Protects ${fmtCurr(Math.round(sMargin * 0.78), sym)} net margin across ${uncovered}d uncovered window.`,
         ownerRole: 'Inventory Manager',
         safetyBlockedPriceCut: false,
         suggestedReorderUnits: reorder,
@@ -1290,70 +1662,74 @@ export async function rebuildWorkspaceWarRoom(
         marginRisk14d: sMargin,
         recMargin14d: Math.round(sMargin * 0.78),
         confidence: 89,
-        ruleTriggered: `Days Cover (${snap.days_cover}d) < Lead Time (${snap.lead_time_days}d)`,
-        calculation: `${uncovered}d × ${snap.daily_velocity}/day × R${positiveMargin} net profit`,
+        ruleTriggered: `Days Cover (${daysCover}d) < Lead Time (${leadTimeDays}d)`,
+        calculation: `${uncovered}d × ${velocity}/day × ${fmtCurr(positiveMargin, sym)} net profit`,
         rootCauseMetrics: [
-          { label: 'Available Cover', value: `${snap.days_cover}d`, tone: 'critical' },
-          { label: 'Lead Time', value: `${snap.lead_time_days}d`, tone: 'warning' },
+          { label: 'Available Cover', value: `${daysCover}d`, tone: 'critical' },
+          { label: 'Lead Time', value: `${leadTimeDays}d`, tone: 'warning' },
           { label: 'Reorder Qty', value: `${reorder} units`, tone: 'neutral' },
         ],
       });
     }
 
-    if (row.return_rate_pct > 6 && snap.daily_velocity > 0) {
+    if (row.return_rate_pct !== null && Number(row.return_rate_pct) > 6 && velocity > 0) {
+      const retPct = Number(row.return_rate_pct);
       const retCost = Math.round(
-        vel14d *
-          (row.return_rate_pct / 100) *
-          (Number(row.fulfillment_cost) + Number(row.shipping_cost) + positiveMargin),
+        vel14d * (retPct / 100) * (Number(row.fulfillment_cost ?? 0) + Number(row.shipping_cost ?? 0) + positiveMargin),
       );
-      candidates.push({
+      rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-RETURNS`,
         category: 'returns',
-        severity: row.return_rate_pct >= 10 ? 'critical' : 'high',
-        title: 'Return Rate Spike (>6%)',
-        rootCause: `Return rate ${row.return_rate_pct}% exceeds 6% commercial threshold.`,
+        severity: retPct >= 10 ? 'critical' : 'high',
+        titleIssue: 'Return Rate Spike (>6%)',
+        rootCause: `Return rate ${retPct}% exceeds 6% commercial threshold.`,
         actionType: 'audit_returns',
         recommendedAction: 'Audit return codes, tighten spec sheet/packaging QA, and resolve top defect driver.',
-        expectedResult: `Cuts 14d reverse-logistics exposure by R${Math.round(retCost * 0.65)}.`,
+        expectedResult: `Cuts 14d reverse-logistics exposure by ${fmtCurr(Math.round(retCost * 0.65), sym)}.`,
         ownerRole: 'Content Manager',
         safetyBlockedPriceCut: false,
-        revRisk14d: Math.round(revRisk14d * (row.return_rate_pct / 100)),
+        revRisk14d: Math.round(revRisk14d * (retPct / 100)),
         marginRisk14d: retCost,
         recMargin14d: Math.round(retCost * 0.65),
         returnExposure: retCost,
         confidence: 87,
-        ruleTriggered: `Return Rate (${row.return_rate_pct}%) > 6%`,
-        calculation: `14d expected returns × (fulfillment + shipping + unit margin) = R${retCost}`,
+        ruleTriggered: `Return Rate (${retPct}%) > 6%`,
+        calculation: `14d expected returns × (fulfillment + shipping + unit margin) = ${fmtCurr(retCost, sym)}`,
         rootCauseMetrics: [
-          { label: 'Return Rate', value: `${row.return_rate_pct}%`, tone: 'critical' },
-          { label: '14d Exposure', value: `R${retCost}`, tone: 'warning' },
-          { label: 'Rating', value: `${row.review_rating}★`, tone: row.review_rating < 3.8 ? 'critical' : 'neutral' },
+          { label: 'Return Rate', value: `${retPct}%`, tone: 'critical' },
+          { label: '14d Exposure', value: fmtCurr(retCost, sym), tone: 'warning' },
+          {
+            label: 'Rating',
+            value: row.review_rating !== null ? `${row.review_rating}★` : '—',
+            tone: row.review_rating !== null && row.review_rating < 3.8 ? 'critical' : 'neutral',
+          },
         ],
       });
     }
 
-    if (snap.dispatch_sla_breach_pct > 4) {
+    if (snap?.dispatch_sla_breach_pct !== null && snap?.dispatch_sla_breach_pct !== undefined && Number(snap.dispatch_sla_breach_pct) > 4) {
+      const breachPct = Number(snap.dispatch_sla_breach_pct);
       const slaMargin = Math.round(marginRisk14d * 0.4);
       const slaRec = Math.round(slaMargin * 0.8);
-      candidates.push({
+      rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-SLA`,
         category: 'sla_breach',
         severity: 'high',
-        title: 'Dispatch SLA Breach (>4%)',
-        rootCause: `Late dispatch rate reached ${snap.dispatch_sla_breach_pct}% vs 4% marketplace threshold.`,
+        titleIssue: 'Dispatch SLA Breach (>4%)',
+        rootCause: `Late dispatch rate reached ${breachPct}% vs 4% marketplace threshold.`,
         actionType: 'resolve_sla',
         recommendedAction: 'Pre-pack top movers prior to courier cutoff and update handling lead time.',
-        expectedResult: `Protects seller standing and R${slaRec} 14d net margin.`,
+        expectedResult: `Protects seller standing and ${fmtCurr(slaRec, sym)} 14d net margin.`,
         ownerRole: 'Marketplace Manager',
         safetyBlockedPriceCut: false,
         revRisk14d: Math.round(revRisk14d * 0.4),
         marginRisk14d: slaMargin,
         recMargin14d: slaRec,
         confidence: 84,
-        ruleTriggered: `Dispatch SLA Breach (${snap.dispatch_sla_breach_pct}%) > 4%`,
-        calculation: `40% of 14d SKU margin exposed to order throttling = R${slaMargin}`,
+        ruleTriggered: `Dispatch SLA Breach (${breachPct}%) > 4%`,
+        calculation: `40% of 14d SKU margin exposed to order throttling = ${fmtCurr(slaMargin, sym)}`,
         rootCauseMetrics: [
-          { label: 'Late Dispatch', value: `${snap.dispatch_sla_breach_pct}%`, tone: 'critical' },
+          { label: 'Late Dispatch', value: `${breachPct}%`, tone: 'critical' },
           { label: 'Max Allowed', value: '4.0%', tone: 'neutral' },
         ],
       });
@@ -1361,18 +1737,21 @@ export async function rebuildWorkspaceWarRoom(
 
     if (
       row.channel === 'amazon_vendor' &&
-      (!snap.asn_compliance_ok || snap.chargeback_risk_amount > 0 || snap.po_fill_rate_pct < 90)
+      snap &&
+      (snap.asn_compliance_ok === false ||
+        (snap.chargeback_risk_amount !== null && Number(snap.chargeback_risk_amount) > 0) ||
+        (snap.po_fill_rate_pct !== null && Number(snap.po_fill_rate_pct) < 90))
     ) {
-      const cb = Math.round(Number(snap.chargeback_risk_amount) || marginRisk14d * 0.5);
-      candidates.push({
+      const cb = Math.round(Number(snap.chargeback_risk_amount ?? 0) || marginRisk14d * 0.5);
+      rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-VENDOR-ASN`,
         category: 'vendor_asn',
         severity: 'critical',
-        title: 'Vendor ASN Non-Compliance & Chargeback Risk',
-        rootCause: `PO fill rate ${snap.po_fill_rate_pct}% with EDI 856 ASN discrepancy creating R${cb} chargeback exposure.`,
+        titleIssue: 'Vendor ASN Non-Compliance & Chargeback Risk',
+        rootCause: `PO fill rate ${snap.po_fill_rate_pct ?? '—'}% with EDI 856 ASN discrepancy creating ${fmtCurr(cb, sym)} chargeback exposure.`,
         actionType: 'resolve_asn_po',
         recommendedAction: `Attach carrier POD, dispute chargeback in Vendor Central, and align EDI 856 ASN mapping.`,
-        expectedResult: `Recovers R${Math.round(cb * 0.78)} in disputable vendor deductions.`,
+        expectedResult: `Recovers ${fmtCurr(Math.round(cb * 0.78), sym)} in disputable vendor deductions.`,
         ownerRole: 'Vendor Operations Manager',
         safetyBlockedPriceCut: false,
         revRisk14d: cb,
@@ -1380,27 +1759,34 @@ export async function rebuildWorkspaceWarRoom(
         recMargin14d: Math.round(cb * 0.78),
         confidence: 90,
         ruleTriggered: 'ASN Compliance Failed or PO Fill Rate < 90%',
-        calculation: `Disputable Vendor Chargebacks = R${cb}`,
+        calculation: `Disputable Vendor Chargebacks = ${fmtCurr(cb, sym)}`,
         rootCauseMetrics: [
-          { label: 'PO Fill Rate', value: `${snap.po_fill_rate_pct}%`, tone: 'critical' },
-          { label: 'Chargeback Risk', value: `R${cb}`, tone: 'critical' },
+          { label: 'PO Fill Rate', value: snap.po_fill_rate_pct !== null ? `${snap.po_fill_rate_pct}%` : '—', tone: 'critical' },
+          { label: 'Chargeback Risk', value: fmtCurr(cb, sym), tone: 'critical' },
         ],
       });
     }
 
-    if (Number(snap.days_cover) > 150 && snap.available_inventory > 0 && snap.daily_velocity > 0) {
-      const excessUnits = Math.max(1, Math.round(snap.available_inventory - snap.daily_velocity * 90));
-      const trapped = Math.round(excessUnits * Number(row.unit_cost));
+    if (
+      daysCover !== null &&
+      daysCover > 150 &&
+      availInventory !== null &&
+      availInventory > 0 &&
+      velocity > 0
+    ) {
+      const excessUnits = Math.max(1, Math.round(availInventory - velocity * 90));
+      const unitCostVal = Number(row.unit_cost ?? 0);
+      const trapped = Math.round(excessUnits * unitCostVal);
       const storageFee = Math.round(excessUnits * 18);
-      candidates.push({
+      rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-AGED`,
         category: 'aged_storage',
-        severity: Number(snap.days_cover) > 240 ? 'critical' : 'high',
-        title: 'Aged Inventory & Storage Fee Exposure (>150d Cover)',
-        rootCause: `${snap.days_cover}d cover holds ${excessUnits} excess units above 90d threshold.`,
+        severity: daysCover > 240 ? 'critical' : 'high',
+        titleIssue: 'Aged Inventory & Storage Fee Exposure (>150d Cover)',
+        rootCause: `${daysCover}d cover holds ${excessUnits} excess units above 90d threshold.`,
         actionType: 'liquidate_dead_stock',
-        recommendedAction: `Bundle excess stock or rebalance to high-velocity channel while staying above Break-Even R${econ.breakEvenPrice}.`,
-        expectedResult: `Unlocks R${trapped} trapped working capital and cuts R${storageFee}/mo storage fees.`,
+        recommendedAction: `Bundle excess stock or rebalance to high-velocity channel${econ ? ` while staying above Break-Even ${fmtCurr(econ.breakEvenPrice, sym)}` : ''}.`,
+        expectedResult: `Unlocks ${fmtCurr(trapped, sym)} trapped working capital and cuts ${fmtCurr(storageFee, sym)}/mo storage fees.`,
         ownerRole: 'Inventory Manager',
         safetyBlockedPriceCut: false,
         revRisk14d: Math.round(storageFee * 0.5),
@@ -1409,12 +1795,12 @@ export async function rebuildWorkspaceWarRoom(
         workingCapital: trapped,
         storageExposure: storageFee,
         confidence: 86,
-        ruleTriggered: `Days Cover (${snap.days_cover}d) > 150d`,
-        calculation: `${excessUnits} excess units × R${row.unit_cost} COGS = R${trapped} capital`,
+        ruleTriggered: `Days Cover (${daysCover}d) > 150d`,
+        calculation: `${excessUnits} excess units × ${fmtCurr(unitCostVal, sym)} COGS = ${fmtCurr(trapped, sym)} capital`,
         rootCauseMetrics: [
-          { label: 'Days Cover', value: `${snap.days_cover}d`, tone: 'warning' },
-          { label: 'Capital Trapped', value: `R${trapped}`, tone: 'warning' },
-          { label: 'Storage Penalty', value: `R${storageFee}/mo`, tone: 'critical' },
+          { label: 'Days Cover', value: `${daysCover}d`, tone: 'warning' },
+          { label: 'Capital Trapped', value: fmtCurr(trapped, sym), tone: 'warning' },
+          { label: 'Storage Penalty', value: `${fmtCurr(storageFee, sym)}/mo`, tone: 'critical' },
         ],
       });
     }
@@ -1423,7 +1809,7 @@ export async function rebuildWorkspaceWarRoom(
     let skuMaxMargin = 0;
     let skuMaxRec = 0;
 
-    for (const c of candidates) {
+    for (const c of rowCandidates) {
       activeDecisionKeys.add(c.decisionKey);
 
       const prevIssue = existingIssueByKey.get(c.decisionKey);
@@ -1436,9 +1822,11 @@ export async function rebuildWorkspaceWarRoom(
         prevIssue?.status === 'dismissed' ||
         prevTask?.status === 'Cancelled';
 
-      // Regression check: if previously verified-fixed and a fresh upload for THAT channel fails again, reopen cleanly.
       const isVerifiedRegression =
-        prevRec?.lifecycle_status === 'verified' && options?.uploadedChannel === row.channel;
+        (prevRec?.lifecycle_status === 'verified' ||
+          prevRec?.lifecycle_status === 'implemented' ||
+          prevTask?.status === 'Resolved') &&
+        options?.uploadedChannel === row.channel;
 
       const isClosedLocally =
         !isVerifiedRegression &&
@@ -1459,7 +1847,6 @@ export async function rebuildWorkspaceWarRoom(
         generatedCount++;
       }
 
-      // Preserve resolved/dismissed issue statuses instead of blindly reopening them
       const preservedIssueStatus = isRejectedOrDismissed
         ? 'dismissed'
         : isClosedLocally
@@ -1468,114 +1855,19 @@ export async function rebuildWorkspaceWarRoom(
             ? 'open'
             : prevIssue?.status ?? 'open';
 
-      const { data: issue, error: issErr } = await adminClient
-        .from('issues')
-        .upsert(
-          {
-            workspace_id: workspaceId,
-            decision_key: c.decisionKey,
-            product_channel_id: row.id,
-            channel: row.channel,
-            sku: row.channel_sku,
-            product_title: prod.title,
-            category: c.category,
-            severity: c.severity,
-            title: c.title,
-            root_cause: c.rootCause,
-            root_cause_metrics: c.rootCauseMetrics,
-            status: preservedIssueStatus,
-            resolved_at: preservedIssueStatus === 'open' || preservedIssueStatus === 'in_progress' ? null : undefined,
-          },
-          { onConflict: 'workspace_id,decision_key' },
-        )
-        .select('id')
-        .single();
-      if (issErr || !issue) throw issErr ?? new Error(`Failed to upsert issue ${c.decisionKey}`);
-
-      const recUpsertPayload: Record<string, unknown> = {
-        workspace_id: workspaceId,
-        issue_id: issue.id,
-        decision_key: c.decisionKey,
-        channel: row.channel,
-        sku: row.channel_sku,
-        category: c.category,
-        action_type: c.actionType,
-        recommended_action: c.recommendedAction,
-        expected_result: c.expectedResult,
-        owner_role: c.ownerRole,
-        due_date: todayDate,
-        safety_blocked_price_cut: c.safetyBlockedPriceCut,
-        suggested_target_price: c.suggestedTargetPrice ?? null,
-        suggested_reorder_units: c.suggestedReorderUnits ?? null,
-        unit_economics: econ,
-        estimated_revenue_at_risk_14d: c.revRisk14d,
-        estimated_net_margin_risk_14d: c.marginRisk14d,
-        estimated_recoverable_margin_14d: c.recMargin14d,
-        working_capital_trapped: c.workingCapital ?? 0,
-        storage_fee_exposure: c.storageExposure ?? 0,
-        return_cost_exposure_14d: c.returnExposure ?? 0,
-        confidence_score: c.confidence,
-        priority_score: c.recMargin14d,
-      };
-      if (isVerifiedRegression) {
-        recUpsertPayload.lifecycle_status = 'presented';
-        recUpsertPayload.verified_at = null;
-      }
-
-      const { data: rec, error: recErr } = await adminClient
-        .from('recommendations')
-        .upsert(recUpsertPayload, { onConflict: 'workspace_id,decision_key' })
-        .select('id')
-        .single();
-      if (recErr || !rec) throw recErr ?? new Error(`Failed to upsert recommendation ${c.decisionKey}`);
-
-      const { error: auditErr } = await adminClient.from('trust_audits').upsert(
-        {
-          workspace_id: workspaceId,
-          recommendation_id: rec.id,
-          data_used: `Price R${row.selling_price}, Cost R${row.unit_cost}, Stock ${snap.available_inventory} avail, Velocity ${snap.daily_velocity}/d`,
-          rule_triggered: c.ruleTriggered,
-          calculation: c.calculation,
-          confidence_basis: `${c.confidence}% — Calculated from live Supabase catalog & inventory snapshot`,
-          if_do_nothing: `14d margin exposure of R${c.marginRisk14d}`,
-          if_act: c.expectedResult,
-        },
-        { onConflict: 'recommendation_id' },
-      );
-      if (auditErr) throw auditErr;
-
-      const playbook = buildEdgePlaybook(
-        c.category,
-        row.channel,
-        row.channel_sku,
-        snap.available_inventory,
-        c.suggestedReorderUnits,
-        c.suggestedTargetPrice,
-      );
-
-      const taskUpsertPayload: Record<string, unknown> = {
-        workspace_id: workspaceId,
-        issue_id: issue.id,
-        recommendation_id: rec.id,
-        task_code: taskCode,
-        channel: row.channel,
-        sku: row.channel_sku,
-        product_title: prod.title,
-        category: c.category,
-        priority: c.severity,
-        assigned_role: c.ownerRole,
-        due_date: todayDate,
-        playbook,
-      };
-      if (isVerifiedRegression) {
-        taskUpsertPayload.status = 'Open';
-        taskUpsertPayload.resolved_at = null;
-      }
-
-      const { error: taskErr } = await adminClient
-        .from('tasks')
-        .upsert(taskUpsertPayload, { onConflict: 'workspace_id,task_code' });
-      if (taskErr) throw taskErr;
+      allCandidates.push({
+        ...c,
+        row,
+        snap,
+        title: displayTitle,
+        econ,
+        isRejectedOrDismissed,
+        isVerifiedRegression,
+        isClosedLocally,
+        preservedIssueStatus,
+        taskCode,
+        prevTask,
+      });
     }
 
     total14dRevRisk += skuMaxRev;
@@ -1583,25 +1875,198 @@ export async function rebuildWorkspaceWarRoom(
     totalRecoverableMargin += skuMaxRec;
   }
 
-  // Lifecycle Reconciliation: close fixed open/in_progress issues & tasks, and verify implemented/accepted recommendations
-  for (const [decisionKey, iss] of existingIssueByKey.entries()) {
-    if (!activeDecisionKeys.has(decisionKey) && (iss.status === 'open' || iss.status === 'in_progress')) {
-      const { error: closeIssErr } = await adminClient
-        .from('issues')
-        .update({ status: 'resolved', resolved_at: nowIso })
-        .eq('id', iss.id)
-        .eq('workspace_id', workspaceId);
-      if (closeIssErr) throw closeIssErr;
+  // ------------------------------------------------------------------------
+  // BULK UPSERT ISSUES -> RECOMMENDATIONS -> TRUST_AUDITS -> TASKS
+  // ------------------------------------------------------------------------
+  const issueIdByKey = new Map<string, string>();
+  const issueUpserts = allCandidates.map((c) => {
+    const payload: Record<string, unknown> = {
+      workspace_id: workspaceId,
+      decision_key: c.decisionKey,
+      product_channel_id: c.row.id,
+      channel: c.row.channel,
+      sku: c.row.channel_sku,
+      product_title: c.title,
+      category: c.category,
+      severity: c.severity,
+      title: c.titleIssue,
+      root_cause: c.rootCause,
+      root_cause_metrics: c.rootCauseMetrics,
+      status: c.preservedIssueStatus,
+    };
+    if (c.preservedIssueStatus === 'open' || c.preservedIssueStatus === 'in_progress') {
+      payload.resolved_at = null;
+    }
+    return payload;
+  });
 
-      const { error: closeTaskErr } = await adminClient
-        .from('tasks')
-        .update({ status: 'Resolved', resolved_at: nowIso })
-        .eq('issue_id', iss.id)
-        .eq('workspace_id', workspaceId)
-        .in('status', ['Open', 'In Progress', 'Blocked', 'Waiting']);
-      if (closeTaskErr) throw closeTaskErr;
+  for (const chunk of chunkArray(issueUpserts, 250)) {
+    const { data: upIss, error: issErr } = await adminClient
+      .from('issues')
+      .upsert(chunk, { onConflict: 'workspace_id,decision_key' })
+      .select('id, decision_key');
+    if (issErr) throw issErr;
+    for (const iss of upIss ?? []) {
+      issueIdByKey.set(String(iss.decision_key), String(iss.id));
     }
   }
+
+  const recIdByKey = new Map<string, string>();
+  const recUpserts = allCandidates.map((c) => {
+    const issueId = issueIdByKey.get(c.decisionKey);
+    const payload: Record<string, unknown> = {
+      workspace_id: workspaceId,
+      issue_id: issueId,
+      decision_key: c.decisionKey,
+      channel: c.row.channel,
+      sku: c.row.channel_sku,
+      category: c.category,
+      action_type: c.actionType,
+      recommended_action: c.recommendedAction,
+      expected_result: c.expectedResult,
+      owner_role: c.ownerRole,
+      due_date: todayDate,
+      safety_blocked_price_cut: c.safetyBlockedPriceCut,
+      suggested_target_price: c.suggestedTargetPrice ?? null,
+      suggested_reorder_units: c.suggestedReorderUnits ?? null,
+      unit_economics: c.econ ?? {},
+      estimated_revenue_at_risk_14d: c.revRisk14d,
+      estimated_net_margin_risk_14d: c.marginRisk14d,
+      estimated_recoverable_margin_14d: c.recMargin14d,
+      working_capital_trapped: c.workingCapital ?? 0,
+      storage_fee_exposure: c.storageExposure ?? 0,
+      return_cost_exposure_14d: c.returnExposure ?? 0,
+      confidence_score: c.confidence,
+      priority_score: c.recMargin14d,
+    };
+    if (c.isVerifiedRegression) {
+      payload.lifecycle_status = 'presented';
+      payload.accepted_at = null;
+      payload.implemented_at = null;
+      payload.rejected_at = null;
+      payload.verified_at = null;
+      payload.verified_revenue_recovered = 0;
+    }
+    return payload;
+  });
+
+  for (const chunk of chunkArray(recUpserts, 250)) {
+    const { data: upRecs, error: recErr } = await adminClient
+      .from('recommendations')
+      .upsert(chunk, { onConflict: 'workspace_id,decision_key' })
+      .select('id, decision_key');
+    if (recErr) throw recErr;
+    for (const r of upRecs ?? []) {
+      recIdByKey.set(String(r.decision_key), String(r.id));
+    }
+  }
+
+  const auditUpserts = allCandidates.map((c) => {
+    const recId = recIdByKey.get(c.decisionKey);
+    const priceLabel =
+      c.row.selling_price !== null ? fmtCurr(Number(c.row.selling_price), sym) : 'unpriced';
+    const costLabel = c.row.unit_cost !== null ? fmtCurr(Number(c.row.unit_cost), sym) : 'unknown';
+    const availLabel =
+      c.snap?.available_inventory !== null && c.snap?.available_inventory !== undefined
+        ? `${c.snap.available_inventory} avail`
+        : 'stock pending';
+    const velLabel =
+      c.snap?.daily_velocity !== null && c.snap?.daily_velocity !== undefined
+        ? `${c.snap.daily_velocity}/d`
+        : 'velocity pending';
+
+    return {
+      workspace_id: workspaceId,
+      recommendation_id: recId,
+      data_used: `Price ${priceLabel}, Cost ${costLabel}, Stock ${availLabel}, Velocity ${velLabel}`,
+      rule_triggered: c.ruleTriggered,
+      calculation: c.calculation,
+      confidence_basis: `${c.confidence}% — Calculated from live Supabase catalog & inventory snapshot`,
+      if_do_nothing: `14d margin exposure of ${fmtCurr(c.marginRisk14d, sym)}`,
+      if_act: c.expectedResult,
+    };
+  });
+
+  for (const chunk of chunkArray(auditUpserts, 250)) {
+    const { error: auditErr } = await adminClient
+      .from('trust_audits')
+      .upsert(chunk, { onConflict: 'recommendation_id' });
+    if (auditErr) throw auditErr;
+  }
+
+  const taskUpserts = allCandidates.map((c) => {
+    const issueId = issueIdByKey.get(c.decisionKey);
+    const recId = recIdByKey.get(c.decisionKey);
+    const avail = Number(c.snap?.available_inventory ?? 0);
+    const playbook = buildEdgePlaybook(
+      c.category,
+      c.row.channel,
+      c.row.channel_sku,
+      avail,
+      c.suggestedReorderUnits,
+      c.suggestedTargetPrice,
+    );
+
+    const payload: Record<string, unknown> = {
+      workspace_id: workspaceId,
+      issue_id: issueId,
+      recommendation_id: recId,
+      task_code: c.taskCode,
+      channel: c.row.channel,
+      sku: c.row.channel_sku,
+      product_title: c.title,
+      category: c.category,
+      priority: c.severity,
+      // Preserve manual assignee and due date when updating an existing open/in-progress task
+      assigned_role: c.prevTask && !c.isVerifiedRegression ? c.prevTask.assigned_role : c.ownerRole,
+      due_date: c.prevTask && !c.isVerifiedRegression ? c.prevTask.due_date : todayDate,
+      playbook,
+    };
+    if (c.isVerifiedRegression) {
+      payload.status = 'Open';
+      payload.resolved_at = null;
+      payload.recovered_revenue_actual = null;
+      payload.resolution_time_hours = null;
+    }
+    return payload;
+  });
+
+  for (const chunk of chunkArray(taskUpserts, 250)) {
+    const { error: taskErr } = await adminClient
+      .from('tasks')
+      .upsert(chunk, { onConflict: 'workspace_id,task_code' });
+    if (taskErr) throw taskErr;
+  }
+
+  // ------------------------------------------------------------------------
+  // LIFECYCLE RECONCILIATION: CLOSE FIXED ISSUES/TASKS & AUTO-VERIFY + HISTORY
+  // ------------------------------------------------------------------------
+  const issueIdsToClose: string[] = [];
+  for (const [decisionKey, iss] of existingIssueByKey.entries()) {
+    if (!activeDecisionKeys.has(decisionKey) && (iss.status === 'open' || iss.status === 'in_progress')) {
+      issueIdsToClose.push(iss.id);
+    }
+  }
+
+  for (const chunk of chunkArray(issueIdsToClose, 250)) {
+    const { error: closeIssErr } = await adminClient
+      .from('issues')
+      .update({ status: 'resolved', resolved_at: nowIso })
+      .eq('workspace_id', workspaceId)
+      .in('id', chunk);
+    if (closeIssErr) throw closeIssErr;
+
+    const { error: closeTaskErr } = await adminClient
+      .from('tasks')
+      .update({ status: 'Resolved', resolved_at: nowIso })
+      .eq('workspace_id', workspaceId)
+      .in('issue_id', chunk)
+      .in('status', ['Open', 'In Progress', 'Blocked', 'Waiting']);
+    if (closeTaskErr) throw closeTaskErr;
+  }
+
+  const feedbackInserts: Record<string, unknown>[] = [];
+  const historyUpserts: Record<string, unknown>[] = [];
 
   for (const [decisionKey, rec] of existingRecByKey.entries()) {
     if (
@@ -1624,16 +2089,56 @@ export async function rebuildWorkspaceWarRoom(
         .eq('workspace_id', workspaceId);
       if (verRecErr) throw verRecErr;
 
-      const { error: fbErr } = await adminClient.from('recommendation_feedback').insert({
+      feedbackInserts.push({
         workspace_id: workspaceId,
         recommendation_id: rec.id,
+        actor_user_id: options?.userId ?? null,
         outcome: 'verified',
         verified_revenue_recovered: recovered,
         issue_validation_status: 'verified_fixed',
         issue_validation_detail: 'Auto-verified: updated marketplace upload resolved condition.',
       });
-      if (fbErr) throw fbErr;
+
+      const linkedTask = existingTaskByRecId.get(rec.id);
+      const linkedIssue = existingIssueByKey.get(decisionKey);
+      if (linkedTask) {
+        historyUpserts.push({
+          workspace_id: workspaceId,
+          task_id: linkedTask.id,
+          recommendation_id: rec.id,
+          resolved_by: options?.userId ?? null,
+          channel: rec.channel,
+          category: rec.category,
+          sku: rec.sku,
+          product_title: linkedIssue?.product_title ?? rec.sku,
+          issue_type: linkedIssue?.title ?? rec.category,
+          root_cause: linkedIssue?.root_cause ?? '',
+          action_taken: rec.recommended_action,
+          assigned_team: linkedTask.assigned_role || rec.owner_role,
+          time_to_resolve_hours: Number(linkedTask.resolution_time_hours ?? 4),
+          revenue_at_risk: Number(rec.estimated_net_margin_risk_14d ?? 0),
+          recovered_revenue: recovered,
+          issue_validation_status: 'verified_fixed',
+          issue_validation_detail: 'Auto-verified: updated marketplace upload resolved condition.',
+          notes: linkedTask.notes || 'Auto-verified after subsequent marketplace upload cleared condition.',
+          evidence_file_name: linkedTask.evidence_file_name,
+          evidence_storage_path: linkedTask.evidence_path,
+          resolved_at: nowIso,
+        });
+      }
     }
+  }
+
+  for (const chunk of chunkArray(feedbackInserts, 250)) {
+    const { error: fbErr } = await adminClient.from('recommendation_feedback').insert(chunk);
+    if (fbErr) throw fbErr;
+  }
+
+  for (const chunk of chunkArray(historyUpserts, 250)) {
+    const { error: histErr } = await adminClient
+      .from('resolution_history')
+      .upsert(chunk, { onConflict: 'workspace_id,task_id' });
+    if (histErr) throw histErr;
   }
 
   const { error: riskUpdErr } = await adminClient.from('revenue_risk_analysis').upsert(
@@ -1671,3 +2176,134 @@ export async function rebuildWorkspaceWarRoom(
     totalReturnExposure,
   };
 }
+
+export async function executeVerifiedMarketplaceUpload(params: {
+  req: Request;
+  allowedSlots: readonly string[];
+  resolveChannel: (slotId: string) => MarketplaceChannel;
+}) {
+  const body = await params.req.json();
+  const rawWorkspaceId = String(body.workspaceId ?? '');
+  const slotId = String(body.slotId ?? '');
+  const storagePath = String(body.storagePath ?? '');
+  const fileFormat = (body.fileFormat === 'json' ? 'json' : 'csv') as 'csv' | 'json';
+  const fileName = String(body.fileName ?? `${slotId}.${fileFormat}`).slice(0, 255);
+  const fileSizeBytes = Number(body.fileSizeBytes ?? 0);
+
+  const workspaceId = assertValidUuid(rawWorkspaceId, 'workspaceId');
+
+  if (!params.allowedSlots.includes(slotId)) {
+    throw new ResponseError(
+      `Invalid slotId "${slotId}". Allowed: ${params.allowedSlots.join(', ')}`,
+      400,
+    );
+  }
+  if (!storagePath) {
+    throw new ResponseError('storagePath is required.', 400);
+  }
+  if (!Number.isFinite(fileSizeBytes) || fileSizeBytes < 0 || fileSizeBytes > MAX_UPLOAD_BYTES) {
+    throw new ResponseError('File exceeds the 50 MB maximum upload size limit.', 413);
+  }
+
+  const channel = params.resolveChannel(slotId);
+  const storageBucket = CHANNEL_STORAGE_BUCKET[channel];
+
+  const auth = await requireWorkspaceAuth(params.req, workspaceId, [
+    'Owner',
+    'Admin',
+    'Inventory Manager',
+    'Content Manager',
+    'Marketplace Manager',
+  ]);
+
+  if (!isSafeWorkspaceStoragePath(auth.workspaceId, storagePath)) {
+    await logSecurityViolation(auth.adminClient, {
+      workspaceId: auth.workspaceId,
+      userId: auth.userId,
+      email: auth.email,
+      details: `Blocked cross-workspace or unsafe storage path access: ${storagePath}`,
+      metadata: { channel, slotId, storagePath },
+    });
+    throw new ResponseError('Forbidden: storagePath must stay inside your active workspace folder.', 403);
+  }
+
+  let uploadId = body.uploadId ? assertValidUuid(String(body.uploadId), 'uploadId') : '';
+
+  if (uploadId) {
+    const { data: existingUpload, error: uploadLookupErr } = await auth.adminClient
+      .from('marketplace_uploads')
+      .select('id, workspace_id, channel, slot_id, storage_bucket, storage_path')
+      .eq('id', uploadId)
+      .maybeSingle();
+
+    if (uploadLookupErr) throw uploadLookupErr;
+
+    if (
+      !existingUpload ||
+      existingUpload.workspace_id !== auth.workspaceId ||
+      existingUpload.channel !== channel ||
+      existingUpload.slot_id !== slotId ||
+      existingUpload.storage_bucket !== storageBucket ||
+      existingUpload.storage_path !== storagePath
+    ) {
+      await logSecurityViolation(auth.adminClient, {
+        workspaceId: auth.workspaceId,
+        userId: auth.userId,
+        email: auth.email,
+        details: `Blocked cross-workspace or tampered uploadId reference: ${uploadId}`,
+        metadata: {
+          channel,
+          slotId,
+          uploadId,
+          storagePath,
+          actualWorkspaceId: existingUpload?.workspace_id ?? null,
+        },
+      });
+      throw new ResponseError('Forbidden: uploadId does not match active workspace, channel, or path.', 403);
+    }
+  } else {
+    const { data: ins, error: insErr } = await auth.adminClient
+      .from('marketplace_uploads')
+      .insert({
+        workspace_id: auth.workspaceId,
+        uploaded_by: auth.userId,
+        channel,
+        slot_id: slotId,
+        file_name: fileName,
+        storage_bucket: storageBucket,
+        storage_path: storagePath,
+        file_format: fileFormat,
+        file_size_bytes: Math.round(fileSizeBytes),
+        processing_status: 'queued',
+      })
+      .select('id')
+      .single();
+    if (insErr || !ins) throw insErr ?? new Error(`Failed to log ${channel} upload.`);
+    uploadId = String(ins.id);
+  }
+
+  const result = await processMarketplaceUpload({
+    adminClient: auth.adminClient,
+    workspaceId: auth.workspaceId,
+    userId: auth.userId,
+    channel,
+    slotId,
+    uploadId,
+    storageBucket,
+    storagePath,
+    fileFormat,
+  });
+
+  await auth.adminClient.from('workspace_audit_logs').insert({
+    workspace_id: auth.workspaceId,
+    actor_user_id: auth.userId,
+    actor_email: auth.email,
+    action_type: 'upload_processed',
+    target_email: null,
+    details: `Processed ${channel} (${slotId}) upload "${fileName}" (${result.recordsImported} rows)`,
+    metadata: { channel, slotId, uploadId, storagePath, recordsImported: result.recordsImported },
+  });
+
+  return { auth, result };
+}
+

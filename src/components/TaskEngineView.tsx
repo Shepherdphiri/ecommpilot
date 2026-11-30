@@ -18,6 +18,7 @@ interface TaskEngineViewProps {
     patch: { status?: TaskStatus; assignedTo?: SmartOwnerRole; dueDate?: string },
   ) => Promise<void> | void;
   onOpenResolution: (task: ExecutionTask) => void;
+  canWriteOperations?: boolean;
 }
 
 const ALL_STATUSES: TaskStatus[] = [
@@ -38,16 +39,20 @@ const SMART_ROLES: SmartOwnerRole[] = [
   'Operations Director',
 ];
 
+const TASKS_PER_PAGE = 50;
+
 export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
   tasks,
   todayDate,
   currency,
   onUpdateTask,
   onOpenResolution,
+  canWriteOperations = true,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'active' | TaskStatus>('active');
   const [roleFilter, setRoleFilter] = useState<'all' | SmartOwnerRole>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [updatingTaskId, setUpdatingTaskId] = useState<string | null>(null);
 
@@ -81,6 +86,10 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
       return true;
     });
   }, [tasks, statusFilter, roleFilter, searchQuery]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / TASKS_PER_PAGE));
+  const safePage = Math.min(page, totalPages);
+  const paginatedTasks = filtered.slice((safePage - 1) * TASKS_PER_PAGE, safePage * TASKS_PER_PAGE);
 
   const activeTasks = tasks.filter((t) => t.status !== 'Resolved' && t.status !== 'Cancelled');
   const overdueCount = activeTasks.filter((t) => t.dueDate < todayDate).length;
@@ -122,7 +131,10 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
         <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
           <button
             type="button"
-            onClick={() => setStatusFilter('active')}
+            onClick={() => {
+              setStatusFilter('active');
+              setPage(1);
+            }}
             className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
               statusFilter === 'active' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
             }`}
@@ -133,7 +145,10 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
             <button
               key={st}
               type="button"
-              onClick={() => setStatusFilter(st)}
+              onClick={() => {
+                setStatusFilter(st);
+                setPage(1);
+              }}
               className={`rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
                 statusFilter === st ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
               }`}
@@ -146,7 +161,10 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
         <div className="flex flex-wrap items-center gap-2.5">
           <select
             value={roleFilter}
-            onChange={(e) => setRoleFilter(e.target.value as 'all' | SmartOwnerRole)}
+            onChange={(e) => {
+              setRoleFilter(e.target.value as 'all' | SmartOwnerRole);
+              setPage(1);
+            }}
             aria-label="Filter by assigned team"
             className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 focus:border-blue-700 focus:outline-none"
           >
@@ -163,7 +181,10 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
             <input
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setPage(1);
+              }}
               placeholder="Search task, SKU..."
               className="w-48 rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-blue-700 focus:outline-none"
             />
@@ -205,7 +226,7 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
-              {filtered.map((t) => {
+              {paginatedTasks.map((t) => {
                 const isOverdue =
                   t.dueDate < todayDate && t.status !== 'Resolved' && t.status !== 'Cancelled';
                 return (
@@ -246,7 +267,7 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
                     <td className="px-4 py-4 whitespace-nowrap">
                       <select
                         value={t.assignedTo}
-                        disabled={updatingTaskId === t.taskId}
+                        disabled={!canWriteOperations || updatingTaskId === t.taskId}
                         onChange={(e) =>
                           void handleTaskChange(t.taskId, {
                             assignedTo: e.target.value as SmartOwnerRole,
@@ -267,7 +288,7 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
                       <input
                         type="date"
                         value={t.dueDate}
-                        disabled={updatingTaskId === t.taskId}
+                        disabled={!canWriteOperations || updatingTaskId === t.taskId}
                         onChange={(e) => void handleTaskChange(t.taskId, { dueDate: e.target.value })}
                         aria-label={`Due date for ${t.taskId}`}
                         className={`rounded-md border px-2 py-1 text-xs tabular-nums focus:border-blue-700 focus:outline-none disabled:opacity-60 ${
@@ -286,7 +307,7 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
                     <td className="px-4 py-4 whitespace-nowrap">
                       <select
                         value={t.status}
-                        disabled={updatingTaskId === t.taskId}
+                        disabled={!canWriteOperations || updatingTaskId === t.taskId}
                         onChange={(e) =>
                           void handleTaskChange(t.taskId, { status: e.target.value as TaskStatus })
                         }
@@ -315,6 +336,35 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
               })}
             </tbody>
           </table>
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between border-t border-slate-200 px-5 py-3 text-xs text-slate-600">
+              <span className="tabular-nums">
+                Showing {(safePage - 1) * TASKS_PER_PAGE + 1}–
+                {Math.min(safePage * TASKS_PER_PAGE, filtered.length)} of {filtered.length} tasks
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Previous
+                </button>
+                <span className="tabular-nums">
+                  Page {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

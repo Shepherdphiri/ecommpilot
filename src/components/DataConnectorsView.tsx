@@ -40,7 +40,11 @@ interface DataConnectorsViewProps {
   onCurrencyChange: (currency: CurrencyCode) => Promise<void> | void;
   onGoToWarRoom: () => void;
   onOpenChannelCenter: (channel: ChannelId) => void;
+  canWriteOperations?: boolean;
 }
+
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const RECORDS_PER_PAGE = 50;
 
 export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
   snapshot,
@@ -52,12 +56,14 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
   onCurrencyChange,
   onGoToWarRoom,
   onOpenChannelCenter,
+  canWriteOperations = true,
 }) => {
   const fileInputsRef = useRef<Record<string, HTMLInputElement | null>>({});
   const [busySlotId, setBusySlotId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [showAllRecords, setShowAllRecords] = useState(false);
+  const [recordsPage, setRecordsPage] = useState(1);
 
   const activeCenter =
     snapshot.dataCenters.find((dc) => dc.channel === selectedChannel) || snapshot.dataCenters[0];
@@ -65,6 +71,14 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
 
   const handleFileUpload = async (slotId: MarketplaceFeedSlotId, file: File | undefined) => {
     if (!file) return;
+    if (!canWriteOperations) {
+      setErrorMsg('Your workspace role has read-only permissions for marketplace uploads.');
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setErrorMsg('Upload file exceeds the 50 MB limit. Please split the export into smaller batches.');
+      return;
+    }
     setErrorMsg(null);
     setSuccessMsg(null);
     setBusySlotId(slotId);
@@ -179,6 +193,12 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
   const visibleRecords = showAllRecords
     ? snapshot.records
     : snapshot.records.filter((r) => r.channel === selectedChannel);
+  const totalPages = Math.max(1, Math.ceil(visibleRecords.length / RECORDS_PER_PAGE));
+  const safePage = Math.min(recordsPage, totalPages);
+  const paginatedRecords = visibleRecords.slice(
+    (safePage - 1) * RECORDS_PER_PAGE,
+    safePage * RECORDS_PER_PAGE,
+  );
 
   const availableAnalyses = activeCenter.analyses.filter((a) => a.status === 'available');
   const blockedAnalyses = activeCenter.analyses.filter((a) => a.status === 'blocked');
@@ -201,7 +221,7 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
                 <button
                   key={code}
                   type="button"
-                  disabled={busySlotId !== null}
+                  disabled={!canWriteOperations || busySlotId !== null}
                   onClick={() => void handleCurrencyClick(code)}
                   className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors disabled:opacity-60 ${
                     snapshot.currency === code
@@ -216,7 +236,7 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
 
             <button
               type="button"
-              disabled={busySlotId !== null}
+              disabled={!canWriteOperations || busySlotId !== null}
               onClick={() => void handleResetClick()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
             >
@@ -246,6 +266,7 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
                 type="button"
                 onClick={() => {
                   onSelectChannel(ch.id);
+                  setRecordsPage(1);
                   setErrorMsg(null);
                   setSuccessMsg(null);
                 }}
@@ -326,7 +347,7 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
               <button
                 type="button"
                 onClick={handleClearMarketplace}
-                disabled={busySlotId !== null || activeCenter.uploadedCount === 0}
+                disabled={!canWriteOperations || busySlotId !== null || activeCenter.uploadedCount === 0}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -487,7 +508,7 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
                     />
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={!canWriteOperations || isBusy}
                       onClick={() => fileInputsRef.current[slot.slotId]?.click()}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap"
                     >
@@ -497,7 +518,7 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
 
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={!canWriteOperations || isBusy}
                       onClick={() => handleLoadSampleSlot(slot.slotId, slot.title)}
                       className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
                     >
@@ -517,7 +538,7 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
                     {isUploaded && (
                       <button
                         type="button"
-                        disabled={isBusy}
+                        disabled={!canWriteOperations || isBusy}
                         onClick={() => handleClearSingleSlot(slot.slotId, slot.title)}
                         className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
                       >
@@ -619,7 +640,10 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
           </h2>
           <button
             type="button"
-            onClick={() => setShowAllRecords((v) => !v)}
+            onClick={() => {
+              setShowAllRecords((v) => !v);
+              setRecordsPage(1);
+            }}
             className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             {showAllRecords ? `Filter to ${channelMeta.shortName}` : `Show All Channels (${snapshot.records.length})`}
@@ -640,17 +664,23 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
-              {visibleRecords.map((r) => (
+              {paginatedRecords.map((r) => (
                 <tr key={`${r.channel}-${r.sku}`} className="hover:bg-slate-50">
                   <td className="px-6 py-3 font-semibold tabular-nums text-slate-900">{r.sku}</td>
                   <td className="px-4 py-3 font-medium text-slate-900">{r.title}</td>
                   <td className="px-4 py-3 text-slate-600">
                     {MARKETPLACE_COMMAND_CENTERS[r.channel].shortName}
                   </td>
-                  <td className="px-4 py-3 text-right tabular-nums">{r.stockOnHand}</td>
-                  <td className="px-4 py-3 text-right tabular-nums">{r.dailyVelocity}</td>
                   <td className="px-4 py-3 text-right tabular-nums">
-                    {formatMoney(r.sellingPrice, snapshot.currency)}
+                    {r.hasInventoryData === false ? '—' : r.stockOnHand}
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums">
+                    {r.hasOrdersData === false ? '—' : r.dailyVelocity}
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums">
+                    {r.hasPricingData === false || r.sellingPrice <= 0
+                      ? '—'
+                      : formatMoney(r.sellingPrice, snapshot.currency)}
                   </td>
                   <td className="px-6 py-3 text-right capitalize">
                     <span
@@ -668,6 +698,35 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
             </tbody>
           </table>
         </div>
+        {totalPages > 1 && (
+          <div className="flex items-center justify-between border-t border-slate-200 px-6 py-3 text-xs text-slate-600">
+            <span className="tabular-nums">
+              Showing {(safePage - 1) * RECORDS_PER_PAGE + 1}–
+              {Math.min(safePage * RECORDS_PER_PAGE, visibleRecords.length)} of {visibleRecords.length} SKUs
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setRecordsPage((p) => Math.max(1, p - 1))}
+                className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+              >
+                Previous
+              </button>
+              <span className="tabular-nums">
+                Page {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setRecordsPage((p) => Math.min(totalPages, p + 1))}
+                className="rounded border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

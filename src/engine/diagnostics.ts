@@ -6,6 +6,7 @@ import {
 } from './commercialSafety.ts';
 import { MARKETPLACE_COMMAND_CENTERS } from './connectors.ts';
 import { evaluateDataCenters } from './dataCenters.ts';
+import { getCurrencySymbol } from '../utils/format.ts';
 import {
   CeoSummaryMetrics,
   ChannelId,
@@ -79,9 +80,11 @@ function buildPlaybook(
     transferQty?: number;
     transferFromName?: string;
     altChannelName?: string;
+    currency?: CurrencyCode;
   } = {},
   completedSteps: number[] = [],
 ): OperationalPlaybook {
+  const curSym = getCurrencySymbol(extras.currency ?? 'ZAR');
   const mkStep = (stepNumber: number, instruction: string) => ({
     stepNumber,
     instruction,
@@ -106,8 +109,8 @@ function buildPlaybook(
     return {
       title: 'Commercial Margin Floor & Bundle Recovery Playbook',
       steps: [
-        mkStep(1, `Audit cost breakdown: COGS R${r.unitCost}, fee ${r.marketplaceFeePct}%, fulfillment R${r.fulfillmentCost}, 15% VAT`),
-        mkStep(2, `Raise minimum selling price to safe floor R${extras.safeMinPrice ?? r.sellingPrice} or create a 2-pack bundle`),
+        mkStep(1, `Audit cost breakdown: COGS ${curSym}${r.unitCost}, fee ${r.marketplaceFeePct}%, fulfillment ${curSym}${r.fulfillmentCost}, ${r.vatRatePct}% VAT`),
+        mkStep(2, `Raise minimum selling price to safe floor ${curSym}${extras.safeMinPrice ?? r.sellingPrice} or create a 2-pack bundle`),
         mkStep(3, 'Pause paid ad spend on negative-margin SKU immediately'),
         mkStep(4, `Evaluate shifting stock to lower-fee ${extras.altChannelName || 'Shopify D2C'}`),
       ],
@@ -190,7 +193,7 @@ function buildPlaybook(
     return {
       title: `${MARKETPLACE_COMMAND_CENTERS[channel].shortName} Margin-Safe Buy Box Playbook`,
       steps: [
-        mkStep(1, `Verify Buy Box R${r.buyBoxPrice ?? r.sellingPrice} stays above safe floor R${extras.safeMinPrice ?? r.sellingPrice}`),
+        mkStep(1, `Verify Buy Box ${curSym}${r.buyBoxPrice ?? r.sellingPrice} stays above safe floor ${curSym}${extras.safeMinPrice ?? r.sellingPrice}`),
         mkStep(2, 'Update repricer floor to safe minimum price'),
         mkStep(3, 'If Buy Box is below floor, launch multipack/bundle or pause ads'),
         mkStep(4, 'Verify Buy Box share and net unit profit after 4 hours'),
@@ -293,7 +296,10 @@ function detectExecutionDecisionsForRecord(
   learningHistory: LearningRecord[],
   nowIso: string,
   uploadedSlotIds: Set<MarketplaceFeedSlotId>,
+  currency: CurrencyCode = 'ZAR',
 ): ExecutionDecision[] {
+  const curSym = getCurrencySymbol(currency);
+  const displayTitle = r.title || r.sku;
   const decisions: ExecutionDecision[] = [];
   const econ = calculateUnitEconomics(r);
   const { availableInventory, daysCover } = calculateAvailableInventory(r);
@@ -335,7 +341,14 @@ function detectExecutionDecisionsForRecord(
   const marginRisk14d = Math.round(velocity14dUnits * positiveUnitMargin);
 
   // 1. COMMERCIAL SAFETY: LOSS-MAKING OR BELOW-MINIMUM-MARGIN ACTIVE SKU
-  if (productUploaded && r.dailyVelocity > 0 && (econ.isLossMaking || econ.belowMinMargin)) {
+  if (
+    productUploaded &&
+    r.hasPricingData !== false &&
+    r.hasOrdersData !== false &&
+    r.sellingPrice > 0 &&
+    r.dailyVelocity > 0 &&
+    (econ.isLossMaking || econ.belowMinMargin)
+  ) {
     const active14dLoss = econ.isLossMaking
       ? Math.round(Math.abs(econ.netUnitProfit) * velocity14dUnits)
       : Math.round((econ.safeMinimumPrice - r.sellingPrice) * velocity14dUnits * 0.75);
@@ -346,7 +359,7 @@ function detectExecutionDecisionsForRecord(
       'pricing',
       93,
       0.85,
-      'Exact unit-cost, marketplace fee, fulfillment & 15% VAT calculation',
+      'Exact unit-cost, marketplace fee, fulfillment & VAT calculation',
       learningHistory,
     );
     const recMargin = Math.round(marginGap14d * cal.recoveryRatio);
@@ -354,18 +367,18 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-MARGIN-FLOOR`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: r.channel,
       category: 'pricing',
       severity: econ.isLossMaking ? 'critical' : 'high',
       priorityRank: 0,
       priorityScore: recMargin,
       issue: econ.isLossMaking ? 'Negative Unit Profit (Loss-Making SKU)' : 'Margin Below Commercial Safety Floor',
-      whyItHappened: `At R${r.sellingPrice}, COGS (R${econ.costPrice}) + ${econ.marketplaceFeePct}% fee (R${econ.commission}) + fulfillment (R${econ.fulfillmentCost}) + VAT (R${econ.vatAmount}) yield R${econ.netUnitProfit}/unit (${econ.netMarginPct}% vs ${r.minMarginPct}% floor).`,
-      whatMustBeDone: `Raise price to Safe Minimum R${econ.safeMinimumPrice} (Break-Even R${econ.breakEvenPrice}), bundle into 2-pack, pause paid ads, or shift stock to ${alt.channelName}.`,
+      whyItHappened: `At ${curSym}${r.sellingPrice}, COGS (${curSym}${econ.costPrice}) + ${econ.marketplaceFeePct}% fee (${curSym}${econ.commission}) + fulfillment (${curSym}${econ.fulfillmentCost}) + VAT (${curSym}${econ.vatAmount}) yield ${curSym}${econ.netUnitProfit}/unit (${econ.netMarginPct}% vs ${r.minMarginPct}% floor).`,
+      whatMustBeDone: `Raise price to Safe Minimum ${curSym}${econ.safeMinimumPrice} (Break-Even ${curSym}${econ.breakEvenPrice}), bundle into 2-pack, pause paid ads, or shift stock to ${alt.channelName}.`,
       whoShouldDoIt: assignSmartOwner('pricing'),
       whenItShouldBeDone: getDateStr(0),
-      expectedResult: `Stops R${marginGap14d.toLocaleString()} in 14-day margin erosion and restores ≥${r.minMarginPct}% net margin.`,
+      expectedResult: `Stops ${curSym}${marginGap14d.toLocaleString()} in 14-day margin erosion and restores ≥${r.minMarginPct}% net margin.`,
       estimatedRevenueAtRisk: revRisk14d,
       estimatedNetMarginRisk14d: marginGap14d,
       estimatedRecoverableRevenue: recMargin,
@@ -377,23 +390,24 @@ function detectExecutionDecisionsForRecord(
       learningNote: cal.learningNote,
       unitEconomics: econ,
       trustAudit: {
-        dataUsed: `Price R${r.sellingPrice}, Cost R${econ.costPrice}, Fee ${econ.marketplaceFeePct}%, Fulfillment R${econ.fulfillmentCost}, Shipping R${econ.shippingCost}, VAT ${econ.vatRatePct}%, Velocity ${r.dailyVelocity}/day`,
+        dataUsed: `Price ${curSym}${r.sellingPrice}, Cost ${curSym}${econ.costPrice}, Fee ${econ.marketplaceFeePct}%, Fulfillment ${curSym}${econ.fulfillmentCost}, Shipping ${curSym}${econ.shippingCost}, VAT ${econ.vatRatePct}%, Velocity ${r.dailyVelocity}/day`,
         ruleTriggered: econ.isLossMaking
-          ? `Net Unit Profit (R${econ.netUnitProfit}) <= R0`
+          ? `Net Unit Profit (${curSym}${econ.netUnitProfit}) <= ${curSym}0`
           : `Net Margin (${econ.netMarginPct}%) < Minimum Margin Threshold (${r.minMarginPct}%)`,
-        calculation: `Break-Even R${econ.breakEvenPrice} | Safe Min R${econ.safeMinimumPrice} | 14d margin impact = R${marginGap14d.toLocaleString()}`,
+        calculation: `Break-Even ${curSym}${econ.breakEvenPrice} | Safe Min ${curSym}${econ.safeMinimumPrice} | 14d margin impact = ${curSym}${marginGap14d.toLocaleString()}`,
         confidence: cal.confidenceReason,
-        ifDoNothing: `Every order destroys R${Math.abs(Math.min(0, econ.netUnitProfit)).toFixed(2)} or under-earns floor across ${Math.round(velocity14dUnits)} units/14d.`,
-        ifAct: `Enforcing Safe Min R${econ.safeMinimumPrice} or bundling recovers R${recMargin.toLocaleString()} over 14 days.`,
+        ifDoNothing: `Every order destroys ${curSym}${Math.abs(Math.min(0, econ.netUnitProfit)).toFixed(2)} or under-earns floor across ${Math.round(velocity14dUnits)} units/14d.`,
+        ifAct: `Enforcing Safe Min ${curSym}${econ.safeMinimumPrice} or bundling recovers ${curSym}${recMargin.toLocaleString()} over 14 days.`,
       },
       playbook: buildPlaybook('pricing', r.channel, r, {
         safeMinPrice: econ.safeMinimumPrice,
         altChannelName: alt.channelName,
+        currency,
       }),
       rootCauseMetrics: [
-        { label: 'Net Unit Profit', value: `R${econ.netUnitProfit}`, tone: econ.isLossMaking ? 'critical' : 'warning' },
-        { label: 'Break-Even Price', value: `R${econ.breakEvenPrice}`, tone: 'neutral' },
-        { label: 'Safe Min Price', value: `R${econ.safeMinimumPrice}`, tone: 'warning' },
+        { label: 'Net Unit Profit', value: `${curSym}${econ.netUnitProfit}`, tone: econ.isLossMaking ? 'critical' : 'warning' },
+        { label: 'Break-Even Price', value: `${curSym}${econ.breakEvenPrice}`, tone: 'neutral' },
+        { label: 'Safe Min Price', value: `${curSym}${econ.safeMinimumPrice}`, tone: 'warning' },
       ],
       actionType: 'fix_margin',
       safetyBlockedPriceCut: true,
@@ -406,6 +420,7 @@ function detectExecutionDecisionsForRecord(
   if (
     r.channel === 'takealot' &&
     hasSlot('takealot_offers') &&
+    r.hasCatalogData !== false &&
     (r.listingStatus === 'non_buyable' || r.listingStatus === 'suppressed')
   ) {
     const missing: string[] = [];
@@ -429,7 +444,7 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-TKL-BUYABILITY`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: 'takealot',
       category: 'buyability',
       severity: 'critical',
@@ -440,7 +455,7 @@ function detectExecutionDecisionsForRecord(
       whatMustBeDone: `Resolve buyability hold (${missing.join(', ')}) and re-submit offer in Takealot Seller Portal.`,
       whoShouldDoIt: assignSmartOwner('buyability'),
       whenItShouldBeDone: getDateStr(0),
-      expectedResult: `Restores Buyable status within 24h; recovers R${recMargin.toLocaleString()} in 14-day net margin.`,
+      expectedResult: `Restores Buyable status within 24h; recovers ${curSym}${recMargin.toLocaleString()} in 14-day net margin.`,
       estimatedRevenueAtRisk: revRisk14d,
       estimatedNetMarginRisk14d: marginRisk14d,
       estimatedRecoverableRevenue: recMargin,
@@ -454,16 +469,16 @@ function detectExecutionDecisionsForRecord(
       trustAudit: {
         dataUsed: `Offer Status: ${r.listingStatus}, GTIN: ${r.hasBarcodeGtin}, Brand: ${r.hasBrandAttribute}, Images: ${r.imageCount}, Velocity: ${r.dailyVelocity}/day`,
         ruleTriggered: `Takealot Offer Status == "${r.listingStatus}"`,
-        calculation: `${r.dailyVelocity}/day × 14d × R${positiveUnitMargin.toFixed(2)} net unit profit = R${marginRisk14d.toLocaleString()} 14-Day Net Margin Risk`,
+        calculation: `${r.dailyVelocity}/day × 14d × ${curSym}${positiveUnitMargin.toFixed(2)} net unit profit = ${curSym}${marginRisk14d.toLocaleString()} 14-Day Net Margin Risk`,
         confidence: cal.confidenceReason,
-        ifDoNothing: `Zero sales for next 14 days (${Math.round(velocity14dUnits)} lost orders, R${revRisk14d.toLocaleString()} revenue lost).`,
-        ifAct: `Fixing ${missing.join(' & ')} unlocks R${recMargin.toLocaleString()} net margin over 14 days.`,
+        ifDoNothing: `Zero sales for next 14 days (${Math.round(velocity14dUnits)} lost orders, ${curSym}${revRisk14d.toLocaleString()} revenue lost).`,
+        ifAct: `Fixing ${missing.join(' & ')} unlocks ${curSym}${recMargin.toLocaleString()} net margin over 14 days.`,
       },
-      playbook: buildPlaybook('buyability', 'takealot', r),
+      playbook: buildPlaybook('buyability', 'takealot', r, { currency }),
       rootCauseMetrics: [
         { label: 'Offer Status', value: 'Non-Buyable', tone: 'critical' },
         { label: 'Available Stock', value: `${availableInventory} units`, tone: 'warning' },
-        { label: 'Net Margin/Unit', value: `R${econ.netUnitProfit}`, tone: 'neutral' },
+        { label: 'Net Margin/Unit', value: `${curSym}${econ.netUnitProfit}`, tone: 'neutral' },
       ],
       actionType: 'restore_buyability',
       detectedAt: nowIso,
@@ -471,7 +486,14 @@ function detectExecutionDecisionsForRecord(
   }
 
   // 3. INVENTORY ACCURACY ENGINE: AVAILABLE INVENTORY & DAYS COVER < LEAD TIME (EVEN IF INBOUND > 0)
-  if (inventoryUploaded && ordersUploaded && r.dailyVelocity > 0 && daysCover < r.leadTimeDays) {
+  if (
+    inventoryUploaded &&
+    ordersUploaded &&
+    r.hasInventoryData !== false &&
+    r.hasOrdersData !== false &&
+    r.dailyVelocity > 0 &&
+    daysCover < r.leadTimeDays
+  ) {
     const uncoveredDays = Math.min(14, Math.max(1, Number((r.leadTimeDays - daysCover).toFixed(1))));
     const revRisk = Math.round(r.dailyVelocity * r.sellingPrice * uncoveredDays);
     const marginRisk = Math.round(r.dailyVelocity * positiveUnitMargin * uncoveredDays);
@@ -492,7 +514,7 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-STOCKOUT`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: r.channel,
       category: 'stockout',
       severity: daysCover <= 7 || availableInventory === 0 ? 'critical' : 'high',
@@ -506,7 +528,7 @@ function detectExecutionDecisionsForRecord(
       whatMustBeDone: `Issue supplier PO for ${reorder} units immediately, expedite split shipment, and pause ads if cover < 5 days.`,
       whoShouldDoIt: assignSmartOwner('stockout'),
       whenItShouldBeDone: daysCover <= 7 ? getDateStr(0) : getDateStr(1),
-      expectedResult: `Covers ${uncoveredDays}d uncovered window and protects R${recMargin.toLocaleString()} in net margin.`,
+      expectedResult: `Covers ${uncoveredDays}d uncovered window and protects ${curSym}${recMargin.toLocaleString()} in net margin.`,
       estimatedRevenueAtRisk: revRisk,
       estimatedNetMarginRisk14d: marginRisk,
       estimatedRecoverableRevenue: recMargin,
@@ -520,12 +542,12 @@ function detectExecutionDecisionsForRecord(
       trustAudit: {
         dataUsed: `Stock ${r.stockOnHand} + Inbound ${r.inboundStock} - Reserved ${r.reservedStock} = ${availableInventory} avail | Velocity ${r.dailyVelocity}/day | Lead Time ${r.leadTimeDays}d`,
         ruleTriggered: `Days Cover (${daysCover}d) < Supplier Lead Time (${r.leadTimeDays}d)`,
-        calculation: `${uncoveredDays} uncovered days (14d cap) × ${r.dailyVelocity}/day × R${positiveUnitMargin.toFixed(2)} net profit = R${marginRisk.toLocaleString()}`,
+        calculation: `${uncoveredDays} uncovered days (14d cap) × ${r.dailyVelocity}/day × ${curSym}${positiveUnitMargin.toFixed(2)} net profit = ${curSym}${marginRisk.toLocaleString()}`,
         confidence: cal.confidenceReason,
-        ifDoNothing: `SKU stocks out for ~${uncoveredDays} days within replenishment cycle, losing R${revRisk.toLocaleString()} revenue (R${marginRisk.toLocaleString()} net margin).`,
-        ifAct: `Ordering ${reorder} units & throttling ads preserves R${recMargin.toLocaleString()} net margin.`,
+        ifDoNothing: `SKU stocks out for ~${uncoveredDays} days within replenishment cycle, losing ${curSym}${revRisk.toLocaleString()} revenue (${curSym}${marginRisk.toLocaleString()} net margin).`,
+        ifAct: `Ordering ${reorder} units & throttling ads preserves ${curSym}${recMargin.toLocaleString()} net margin.`,
       },
-      playbook: buildPlaybook('stockout', r.channel, r, { reorderQty: reorder }),
+      playbook: buildPlaybook('stockout', r.channel, r, { reorderQty: reorder, currency }),
       rootCauseMetrics: [
         { label: 'Available Inv.', value: `${availableInventory} (${r.inboundStock} inb.)`, tone: 'critical' },
         { label: 'Days Cover', value: `${daysCover}d vs ${r.leadTimeDays}d LT`, tone: 'critical' },
@@ -540,8 +562,12 @@ function detectExecutionDecisionsForRecord(
   // 4. COMMERCIAL SAFETY ON BUY BOX LOSS
   if (
     pricingUploaded &&
+    r.hasPricingData !== false &&
+    r.hasOrdersData !== false &&
+    r.sellingPrice > 0 &&
     !r.buyBoxOwned &&
     r.buyBoxPrice !== null &&
+    r.buyBoxPrice > 0 &&
     r.listingStatus === 'active' &&
     r.dailyVelocity > 0
   ) {
@@ -553,7 +579,7 @@ function detectExecutionDecisionsForRecord(
       'buy_box',
       88,
       unsafeToMatch ? 0.68 : 0.76,
-      'Pricing Report vs Unit Cost, Fees, Fulfillment & 15% VAT',
+      'Pricing Report vs Unit Cost, Fees, Fulfillment & VAT',
       learningHistory,
     );
     const recMargin = Math.round(marginRisk14d * cal.recoveryRatio);
@@ -562,18 +588,18 @@ function detectExecutionDecisionsForRecord(
       decisions.push({
         id: `DEC-${r.sku}-BUYBOX-PROTECT`,
         sku: r.sku,
-        productTitle: r.title,
+        productTitle: displayTitle,
         channel: r.channel,
         category: 'buy_box',
         severity: 'high',
         priorityRank: 0,
         priorityScore: recMargin,
         issue: 'Buy Box Loss (Price Match Blocked by Safety Floor)',
-        whyItHappened: `Competitor Buy Box at R${r.buyBoxPrice} yields R${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% margin), below Break-Even R${econ.breakEvenPrice} / Safe Min R${econ.safeMinimumPrice}.`,
-        whatMustBeDone: `DO NOT match R${r.buyBoxPrice}. Keep Safe Min R${econ.safeMinimumPrice}, launch a 2-unit bundle, pause ads, or reallocate stock to ${alt.channelName} (${alt.feeSavingsPct}% lower fee).`,
+        whyItHappened: `Competitor Buy Box at ${curSym}${r.buyBoxPrice} yields ${curSym}${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% margin), below Break-Even ${curSym}${econ.breakEvenPrice} / Safe Min ${curSym}${econ.safeMinimumPrice}.`,
+        whatMustBeDone: `DO NOT match ${curSym}${r.buyBoxPrice}. Keep Safe Min ${curSym}${econ.safeMinimumPrice}, launch a 2-unit bundle, pause ads, or reallocate stock to ${alt.channelName} (${alt.feeSavingsPct}% lower fee).`,
         whoShouldDoIt: assignSmartOwner('buy_box'),
         whenItShouldBeDone: getDateStr(0),
-        expectedResult: `Prevents margin-destroying discount and recovers R${recMargin.toLocaleString()} via bundles/channel mix.`,
+        expectedResult: `Prevents margin-destroying discount and recovers ${curSym}${recMargin.toLocaleString()} via bundles/channel mix.`,
         estimatedRevenueAtRisk: revRisk14d,
         estimatedNetMarginRisk14d: marginRisk14d,
         estimatedRecoverableRevenue: recMargin,
@@ -586,21 +612,22 @@ function detectExecutionDecisionsForRecord(
         unitEconomics: buyBoxEcon,
         safetyBlockedPriceCut: true,
         trustAudit: {
-          dataUsed: `Current R${r.sellingPrice}, Buy Box R${r.buyBoxPrice}, Cost R${r.unitCost}, Fee ${r.marketplaceFeePct}%, Fulfillment R${r.fulfillmentCost}, VAT ${r.vatRatePct}%`,
-          ruleTriggered: `Commercial Safety Gate blocked price cut: Buy Box R${r.buyBoxPrice} < Safe Minimum Price R${econ.safeMinimumPrice}`,
-          calculation: `Matching R${r.buyBoxPrice} leaves R${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% < ${r.minMarginPct}% floor). Protected 14d margin = R${recMargin.toLocaleString()}`,
+          dataUsed: `Current ${curSym}${r.sellingPrice}, Buy Box ${curSym}${r.buyBoxPrice}, Cost ${curSym}${r.unitCost}, Fee ${r.marketplaceFeePct}%, Fulfillment ${curSym}${r.fulfillmentCost}, VAT ${r.vatRatePct}%`,
+          ruleTriggered: `Commercial Safety Gate blocked price cut: Buy Box ${curSym}${r.buyBoxPrice} < Safe Minimum Price ${curSym}${econ.safeMinimumPrice}`,
+          calculation: `Matching ${curSym}${r.buyBoxPrice} leaves ${curSym}${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% < ${r.minMarginPct}% floor). Protected 14d margin = ${curSym}${recMargin.toLocaleString()}`,
           confidence: cal.confidenceReason,
-          ifDoNothing: `Buy Box stays lost (R${marginRisk14d.toLocaleString()} 14d margin exposure), OR blind repricing destroys margin.`,
-          ifAct: `Bundling + Safe Min R${econ.safeMinimumPrice} + ${alt.channelName} allocation recovers R${recMargin.toLocaleString()} profitably.`,
+          ifDoNothing: `Buy Box stays lost (${curSym}${marginRisk14d.toLocaleString()} 14d margin exposure), OR blind repricing destroys margin.`,
+          ifAct: `Bundling + Safe Min ${curSym}${econ.safeMinimumPrice} + ${alt.channelName} allocation recovers ${curSym}${recMargin.toLocaleString()} profitably.`,
         },
         playbook: buildPlaybook('pricing', r.channel, r, {
           safeMinPrice: econ.safeMinimumPrice,
           altChannelName: alt.channelName,
+          currency,
         }),
         rootCauseMetrics: [
-          { label: 'Buy Box Price', value: `R${r.buyBoxPrice} (Unsafe)`, tone: 'critical' },
-          { label: 'Safe Min Price', value: `R${econ.safeMinimumPrice}`, tone: 'warning' },
-          { label: 'Profit @ BB', value: `R${buyBoxEcon.netUnitProfit}/unit`, tone: 'critical' },
+          { label: 'Buy Box Price', value: `${curSym}${r.buyBoxPrice} (Unsafe)`, tone: 'critical' },
+          { label: 'Safe Min Price', value: `${curSym}${econ.safeMinimumPrice}`, tone: 'warning' },
+          { label: 'Profit @ BB', value: `${curSym}${buyBoxEcon.netUnitProfit}/unit`, tone: 'critical' },
         ],
         actionType: 'bundle_or_pause_ads',
         suggestedTargetPrice: econ.safeMinimumPrice,
@@ -611,18 +638,18 @@ function detectExecutionDecisionsForRecord(
       decisions.push({
         id: `DEC-${r.sku}-BUYBOX`,
         sku: r.sku,
-        productTitle: r.title,
+        productTitle: displayTitle,
         channel: r.channel,
         category: 'buy_box',
         severity: 'high',
         priorityRank: 0,
         priorityScore: marginAtBuyBox14d,
         issue: 'Buy Box Ownership Loss',
-        whyItHappened: `Offer at R${r.sellingPrice} trails Buy Box at R${r.buyBoxPrice} (+R${Math.round(r.sellingPrice - r.buyBoxPrice)} gap); matching R${r.buyBoxPrice} preserves R${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% margin).`,
-        whatMustBeDone: `Reprice SKU to R${r.buyBoxPrice} with repricer floor locked at Safe Min R${econ.safeMinimumPrice}.`,
+        whyItHappened: `Offer at ${curSym}${r.sellingPrice} trails Buy Box at ${curSym}${r.buyBoxPrice} (+${curSym}${Math.round(r.sellingPrice - r.buyBoxPrice)} gap); matching ${curSym}${r.buyBoxPrice} preserves ${curSym}${buyBoxEcon.netUnitProfit}/unit (${buyBoxEcon.netMarginPct}% margin).`,
+        whatMustBeDone: `Reprice SKU to ${curSym}${r.buyBoxPrice} with repricer floor locked at Safe Min ${curSym}${econ.safeMinimumPrice}.`,
         whoShouldDoIt: assignSmartOwner('buy_box'),
         whenItShouldBeDone: getDateStr(0),
-        expectedResult: `Reclaims Buy Box profitably (${buyBoxEcon.netMarginPct}% net margin) and recovers R${marginAtBuyBox14d.toLocaleString()} over 14 days.`,
+        expectedResult: `Reclaims Buy Box profitably (${buyBoxEcon.netMarginPct}% net margin) and recovers ${curSym}${marginAtBuyBox14d.toLocaleString()} over 14 days.`,
         estimatedRevenueAtRisk: revRisk14d,
         estimatedNetMarginRisk14d: marginRisk14d,
         estimatedRecoverableRevenue: marginAtBuyBox14d,
@@ -634,19 +661,20 @@ function detectExecutionDecisionsForRecord(
         learningNote: cal.learningNote,
         unitEconomics: buyBoxEcon,
         trustAudit: {
-          dataUsed: `Offer R${r.sellingPrice}, Buy Box R${r.buyBoxPrice}, Safe Min R${econ.safeMinimumPrice}, Profit @ BB R${buyBoxEcon.netUnitProfit} (${buyBoxEcon.netMarginPct}%)`,
-          ruleTriggered: `Buy Box Owned == false AND Buy Box (R${r.buyBoxPrice}) >= Safe Min Price (R${econ.safeMinimumPrice})`,
-          calculation: `${r.dailyVelocity}/day × 14d × R${buyBoxEcon.netUnitProfit} profit @ BB × ${Math.round(cal.recoveryRatio * 100)}% = R${marginAtBuyBox14d.toLocaleString()}`,
+          dataUsed: `Offer ${curSym}${r.sellingPrice}, Buy Box ${curSym}${r.buyBoxPrice}, Safe Min ${curSym}${econ.safeMinimumPrice}, Profit @ BB ${curSym}${buyBoxEcon.netUnitProfit} (${buyBoxEcon.netMarginPct}%)`,
+          ruleTriggered: `Buy Box Owned == false AND Buy Box (${curSym}${r.buyBoxPrice}) >= Safe Min Price (${curSym}${econ.safeMinimumPrice})`,
+          calculation: `${r.dailyVelocity}/day × 14d × ${curSym}${buyBoxEcon.netUnitProfit} profit @ BB × ${Math.round(cal.recoveryRatio * 100)}% = ${curSym}${marginAtBuyBox14d.toLocaleString()}`,
           confidence: cal.confidenceReason,
-          ifDoNothing: `Competitor keeps Buy Box share, risking R${marginRisk14d.toLocaleString()} 14-day margin.`,
-          ifAct: `Margin-verified reprice to R${r.buyBoxPrice} recovers R${marginAtBuyBox14d.toLocaleString()} over 14 days.`,
+          ifDoNothing: `Competitor keeps Buy Box share, risking ${curSym}${marginRisk14d.toLocaleString()} 14-day margin.`,
+          ifAct: `Margin-verified reprice to ${curSym}${r.buyBoxPrice} recovers ${curSym}${marginAtBuyBox14d.toLocaleString()} over 14 days.`,
         },
         playbook: buildPlaybook('buy_box', r.channel, r, {
           safeMinPrice: econ.safeMinimumPrice,
+          currency,
         }),
         rootCauseMetrics: [
-          { label: 'Target Reprice', value: `R${r.buyBoxPrice}`, tone: 'warning' },
-          { label: 'Safe Min Floor', value: `R${econ.safeMinimumPrice}`, tone: 'neutral' },
+          { label: 'Target Reprice', value: `${curSym}${r.buyBoxPrice}`, tone: 'warning' },
+          { label: 'Safe Min Floor', value: `${curSym}${econ.safeMinimumPrice}`, tone: 'neutral' },
           { label: 'Net Margin @ BB', value: `${buyBoxEcon.netMarginPct}%`, tone: 'neutral' },
         ],
         actionType: 'reprice_buybox',
@@ -661,6 +689,8 @@ function detectExecutionDecisionsForRecord(
     r.channel === 'shopify' &&
     hasSlot('shopify_products') &&
     hasSlot('shopify_inventory') &&
+    r.hasCatalogData !== false &&
+    r.hasInventoryData !== false &&
     r.listingStatus === 'draft' &&
     availableInventory > 10
   ) {
@@ -677,18 +707,18 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-SHP-GROWTH`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: 'shopify',
       category: 'listing_quality',
       severity: 'high',
       priorityRank: 0,
       priorityScore: recMargin,
       issue: 'Collection Visibility & Draft Stock Blocked',
-      whyItHappened: `${availableInventory} available units sit in "${r.collection}" draft status with ${r.imageCount} images (${r.attributeCompletionPct}% complete).`,
+      whyItHappened: `${availableInventory} available units sit in "${r.collection || 'Unassigned'}" draft status with ${r.imageCount} images (${r.attributeCompletionPct}% complete).`,
       whatMustBeDone: `Publish SKU to active storefront collection and upload ${Math.max(0, 5 - r.imageCount)} more product photos.`,
       whoShouldDoIt: assignSmartOwner('listing_quality'),
       whenItShouldBeDone: getDateStr(1),
-      expectedResult: `Unlocks conversion on ${availableInventory} units and recovers R${recMargin.toLocaleString()} net margin over 14 days.`,
+      expectedResult: `Unlocks conversion on ${availableInventory} units and recovers ${curSym}${recMargin.toLocaleString()} net margin over 14 days.`,
       estimatedRevenueAtRisk: revRisk14d,
       estimatedNetMarginRisk14d: marginRisk14d,
       estimatedRecoverableRevenue: recMargin,
@@ -700,18 +730,18 @@ function detectExecutionDecisionsForRecord(
       learningNote: cal.learningNote,
       unitEconomics: econ,
       trustAudit: {
-        dataUsed: `Status: draft, Collection: ${r.collection}, Available Stock: ${availableInventory}, Images: ${r.imageCount}`,
+        dataUsed: `Status: draft, Collection: ${r.collection || 'Unassigned'}, Available Stock: ${availableInventory}, Images: ${r.imageCount}`,
         ruleTriggered: `Shopify Status == "draft" AND Available Inventory (${availableInventory}) > 10`,
-        calculation: `14d margin potential = R${marginRisk14d.toLocaleString()} | Capital idle = R${Math.round(availableInventory * r.unitCost).toLocaleString()}`,
+        calculation: `14d margin potential = ${curSym}${marginRisk14d.toLocaleString()} | Capital idle = ${curSym}${Math.round(availableInventory * r.unitCost).toLocaleString()}`,
         confidence: cal.confidenceReason,
         ifDoNothing: `${availableInventory} units remain invisible to storefront shoppers.`,
-        ifAct: `Publishing unlocks R${recMargin.toLocaleString()} in 14-day net margin.`,
+        ifAct: `Publishing unlocks ${curSym}${recMargin.toLocaleString()} in 14-day net margin.`,
       },
-      playbook: buildPlaybook('listing_quality', 'shopify', r),
+      playbook: buildPlaybook('listing_quality', 'shopify', r, { currency }),
       rootCauseMetrics: [
         { label: 'Status', value: 'Draft / Unlisted', tone: 'warning' },
         { label: 'Available Stock', value: `${availableInventory} units`, tone: 'neutral' },
-        { label: 'Capital Trapped', value: `R${Math.round(availableInventory * r.unitCost).toLocaleString()}`, tone: 'warning' },
+        { label: 'Capital Trapped', value: `${curSym}${Math.round(availableInventory * r.unitCost).toLocaleString()}`, tone: 'warning' },
       ],
       actionType: 'enrich_listing',
       detectedAt: nowIso,
@@ -719,11 +749,18 @@ function detectExecutionDecisionsForRecord(
   }
 
   // 6. UNIVERSAL AGED INVENTORY & STORAGE EXPOSURE (> 150 DAYS COVER)
-  if (inventoryUploaded && ordersUploaded && availableInventory > 20 && daysCover > 150) {
+  if (
+    inventoryUploaded &&
+    ordersUploaded &&
+    r.hasInventoryData !== false &&
+    r.hasOrdersData !== false &&
+    availableInventory > 20 &&
+    daysCover > 150
+  ) {
     const target90dUnits = Math.ceil(r.dailyVelocity * 90);
     const excessUnits = Math.max(0, availableInventory - target90dUnits);
     const capitalTrapped = Math.round(excessUnits * r.unitCost);
-    const storageExposure = Math.round(excessUnits * 18); // R18/unit/month aged DC storage exposure
+    const storageExposure = Math.round(excessUnits * 18); // aged DC storage exposure
     const cal = calibrateFromRealLearning(
       r.channel,
       'aged_storage',
@@ -737,18 +774,18 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-AGED-STORAGE`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: r.channel,
       category: 'aged_storage',
       severity: 'medium',
       priorityRank: 0,
       priorityScore: Math.max(recMargin, Math.round(storageExposure * 0.8)),
       issue: 'Aged Inventory & Storage Fee Exposure (>150d Cover)',
-      whyItHappened: `${availableInventory} available units at ${r.dailyVelocity}/day equal ${daysCover} days cover (>${150}d limit), trapping R${capitalTrapped.toLocaleString()} in excess stock.`,
-      whatMustBeDone: `Create 2-unit bundle above Break-Even R${econ.breakEvenPrice} to clear ${excessUnits} excess units and prevent R${storageExposure.toLocaleString()}/mo storage fees.`,
+      whyItHappened: `${availableInventory} available units at ${r.dailyVelocity}/day equal ${daysCover} days cover (>${150}d limit), trapping ${curSym}${capitalTrapped.toLocaleString()} in excess stock.`,
+      whatMustBeDone: `Create 2-unit bundle above Break-Even ${curSym}${econ.breakEvenPrice} to clear ${excessUnits} excess units and prevent ${curSym}${storageExposure.toLocaleString()}/mo storage fees.`,
       whoShouldDoIt: assignSmartOwner('aged_storage'),
       whenItShouldBeDone: getDateStr(2),
-      expectedResult: `Halts R${storageExposure.toLocaleString()}/mo storage fees and releases R${capitalTrapped.toLocaleString()} trapped working capital.`,
+      expectedResult: `Halts ${curSym}${storageExposure.toLocaleString()}/mo storage fees and releases ${curSym}${capitalTrapped.toLocaleString()} trapped working capital.`,
       estimatedRevenueAtRisk: 0,
       estimatedNetMarginRisk14d: 0,
       estimatedRecoverableRevenue: recMargin,
@@ -760,18 +797,18 @@ function detectExecutionDecisionsForRecord(
       learningNote: cal.learningNote,
       unitEconomics: econ,
       trustAudit: {
-        dataUsed: `Available ${availableInventory} units, Velocity ${r.dailyVelocity}/day (${daysCover}d cover), Unit Cost R${r.unitCost}`,
+        dataUsed: `Available ${availableInventory} units, Velocity ${r.dailyVelocity}/day (${daysCover}d cover), Unit Cost ${curSym}${r.unitCost}`,
         ruleTriggered: `Days Cover (${daysCover}d) > 150 Days Storage Threshold`,
-        calculation: `Excess above 90d (${excessUnits} units) × R${r.unitCost} = R${capitalTrapped.toLocaleString()} Trapped Capital | Storage Penalty = R${storageExposure.toLocaleString()}/mo`,
+        calculation: `Excess above 90d (${excessUnits} units) × ${curSym}${r.unitCost} = ${curSym}${capitalTrapped.toLocaleString()} Trapped Capital | Storage Penalty = ${curSym}${storageExposure.toLocaleString()}/mo`,
         confidence: cal.confidenceReason,
-        ifDoNothing: `Ongoing R${storageExposure.toLocaleString()}/mo aged storage fees and R${capitalTrapped.toLocaleString()} locked cash.`,
-        ifAct: `Margin-safe bundling releases R${capitalTrapped.toLocaleString()} working capital.`,
+        ifDoNothing: `Ongoing ${curSym}${storageExposure.toLocaleString()}/mo aged storage fees and ${curSym}${capitalTrapped.toLocaleString()} locked cash.`,
+        ifAct: `Margin-safe bundling releases ${curSym}${capitalTrapped.toLocaleString()} working capital.`,
       },
-      playbook: buildPlaybook('aged_storage', r.channel, r),
+      playbook: buildPlaybook('aged_storage', r.channel, r, { currency }),
       rootCauseMetrics: [
         { label: 'Days Cover', value: `${daysCover} Days`, tone: 'warning' },
-        { label: 'Capital Trapped', value: `R${capitalTrapped.toLocaleString()}`, tone: 'warning' },
-        { label: 'Storage Exposure', value: `R${storageExposure.toLocaleString()}/mo`, tone: 'critical' },
+        { label: 'Capital Trapped', value: `${curSym}${capitalTrapped.toLocaleString()}`, tone: 'warning' },
+        { label: 'Storage Exposure', value: `${curSym}${storageExposure.toLocaleString()}/mo`, tone: 'critical' },
       ],
       actionType: 'liquidate_dead_stock',
       detectedAt: nowIso,
@@ -779,12 +816,17 @@ function detectExecutionDecisionsForRecord(
   }
 
   // 7. SUPPRESSED LISTINGS (Amazon / Makro)
-  if ((r.channel === 'amazon_sp' || r.channel === 'makro') && productUploaded && r.listingStatus === 'suppressed') {
+  if (
+    (r.channel === 'amazon_sp' || r.channel === 'makro') &&
+    productUploaded &&
+    r.hasCatalogData !== false &&
+    r.listingStatus === 'suppressed'
+  ) {
     const reasons: string[] = [];
     if (r.attributeCompletionPct < 85) reasons.push(`attribute completeness at ${r.attributeCompletionPct}%`);
     if (r.imageCount < 4) reasons.push(`only ${r.imageCount} images`);
     if (r.returnRatePct > 6) reasons.push(`${r.returnRatePct}% return rate`);
-    if (r.reviewRating < 3.8) reasons.push(`${r.reviewRating}★ rating`);
+    if (r.reviewRating > 0 && r.reviewRating < 3.8) reasons.push(`${r.reviewRating}★ rating`);
     if (reasons.length === 0) reasons.push('marketplace catalog suppression');
 
     const cal = calibrateFromRealLearning(
@@ -800,7 +842,7 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-SUPPRESSED`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: r.channel,
       category: 'listing_quality',
       severity: 'critical',
@@ -811,7 +853,7 @@ function detectExecutionDecisionsForRecord(
       whatMustBeDone: `Resolve ${reasons.join(' & ')}, upload compliant attributes/images, and appeal suppression.`,
       whoShouldDoIt: assignSmartOwner('listing_quality'),
       whenItShouldBeDone: getDateStr(0),
-      expectedResult: `Reactivates listing within 24h; recovers R${recMargin.toLocaleString()} 14-day net margin.`,
+      expectedResult: `Reactivates listing within 24h; recovers ${curSym}${recMargin.toLocaleString()} 14-day net margin.`,
       estimatedRevenueAtRisk: revRisk14d,
       estimatedNetMarginRisk14d: marginRisk14d,
       estimatedRecoverableRevenue: recMargin,
@@ -825,12 +867,12 @@ function detectExecutionDecisionsForRecord(
       trustAudit: {
         dataUsed: `Status: suppressed, Attributes: ${r.attributeCompletionPct}%, Images: ${r.imageCount}, Return Rate: ${r.returnRatePct}%`,
         ruleTriggered: `Listing Status == "suppressed"`,
-        calculation: `${r.dailyVelocity}/day × 14d × R${positiveUnitMargin.toFixed(2)} net unit profit = R${marginRisk14d.toLocaleString()}`,
+        calculation: `${r.dailyVelocity}/day × 14d × ${curSym}${positiveUnitMargin.toFixed(2)} net unit profit = ${curSym}${marginRisk14d.toLocaleString()}`,
         confidence: cal.confidenceReason,
-        ifDoNothing: `Listing generates R0 for 14 days (R${marginRisk14d.toLocaleString()} lost net margin).`,
-        ifAct: `Completing fields & appealing recovers R${recMargin.toLocaleString()} net margin.`,
+        ifDoNothing: `Listing generates ${curSym}0 for 14 days (${curSym}${marginRisk14d.toLocaleString()} lost net margin).`,
+        ifAct: `Completing fields & appealing recovers ${curSym}${recMargin.toLocaleString()} net margin.`,
       },
-      playbook: buildPlaybook('listing_quality', r.channel, r),
+      playbook: buildPlaybook('listing_quality', r.channel, r, { currency }),
       rootCauseMetrics: [
         { label: 'Listing Status', value: 'Suppressed', tone: 'critical' },
         { label: 'Completeness', value: `${r.attributeCompletionPct}%`, tone: 'warning' },
@@ -845,6 +887,7 @@ function detectExecutionDecisionsForRecord(
   if (
     r.channel === 'leroy_merlin' &&
     hasSlot('leroy_products') &&
+    r.hasCatalogData !== false &&
     (!r.categoryCompliant || r.attributeCompletionPct < 80)
   ) {
     const failedParts: string[] = [];
@@ -866,7 +909,7 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-LRM-COMPLIANCE`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: 'leroy_merlin',
       category: 'category_compliance',
       severity: 'critical',
@@ -877,7 +920,7 @@ function detectExecutionDecisionsForRecord(
       whatMustBeDone: `Raise attributes from ${r.attributeCompletionPct}% to 100%${!r.hasBrandAttribute ? ', add brand tag,' : ''} and re-submit Mirakl product feed.`,
       whoShouldDoIt: assignSmartOwner('category_compliance'),
       whenItShouldBeDone: getDateStr(0),
-      expectedResult: `Passes category validation and unlocks R${recMargin.toLocaleString()} in 14-day net margin.`,
+      expectedResult: `Passes category validation and unlocks ${curSym}${recMargin.toLocaleString()} in 14-day net margin.`,
       estimatedRevenueAtRisk: revRisk14d,
       estimatedNetMarginRisk14d: marginRisk14d,
       estimatedRecoverableRevenue: recMargin,
@@ -891,12 +934,12 @@ function detectExecutionDecisionsForRecord(
       trustAudit: {
         dataUsed: `Category Compliant: ${r.categoryCompliant}, Attributes: ${r.attributeCompletionPct}%, Brand: ${r.hasBrandAttribute}, Images: ${r.imageCount}`,
         ruleTriggered: `${!r.categoryCompliant ? 'categoryCompliant == false' : `attributeCompletionPct (${r.attributeCompletionPct}%) < 80%`}`,
-        calculation: `${r.dailyVelocity}/day × 14d × R${positiveUnitMargin.toFixed(2)} net unit profit = R${marginRisk14d.toLocaleString()}`,
+        calculation: `${r.dailyVelocity}/day × 14d × ${curSym}${positiveUnitMargin.toFixed(2)} net unit profit = ${curSym}${marginRisk14d.toLocaleString()}`,
         confidence: cal.confidenceReason,
         ifDoNothing: `Listing remains rejected or de-indexed in Mirakl search.`,
-        ifAct: `Completing attributes to 100% recovers R${recMargin.toLocaleString()} net margin over 14 days.`,
+        ifAct: `Completing attributes to 100% recovers ${curSym}${recMargin.toLocaleString()} net margin over 14 days.`,
       },
-      playbook: buildPlaybook('category_compliance', 'leroy_merlin', r),
+      playbook: buildPlaybook('category_compliance', 'leroy_merlin', r, { currency }),
       rootCauseMetrics: [
         { label: 'Compliance', value: r.categoryCompliant ? 'Passed' : 'Failed', tone: r.categoryCompliant ? 'neutral' : 'critical' },
         { label: 'Attributes', value: `${r.attributeCompletionPct}%`, tone: 'critical' },
@@ -908,7 +951,7 @@ function detectExecutionDecisionsForRecord(
   }
 
   // 9. UNIVERSAL RETURNS ENGINE (Return Rate > 6% across ALL marketplaces)
-  if (ordersUploaded && r.dailyVelocity > 0 && r.returnRatePct > 6) {
+  if (ordersUploaded && r.hasOrdersData !== false && r.dailyVelocity > 0 && r.returnRatePct > 6) {
     const expectedReturnedUnits14d = velocity14dUnits * (r.returnRatePct / 100);
     const reverseCostPerReturn = econ.fulfillmentCost * 1.35 + econ.shippingCost + positiveUnitMargin;
     const returnCostExp = Math.round(expectedReturnedUnits14d * reverseCostPerReturn);
@@ -925,7 +968,7 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-RETURNS`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: r.channel,
       category: 'returns',
       severity: r.returnRatePct > 9 ? 'critical' : 'high',
@@ -936,7 +979,7 @@ function detectExecutionDecisionsForRecord(
       whatMustBeDone: `Audit customer return reasons, verify batch QA/packaging, and clarify listing dimensions/compatibility.`,
       whoShouldDoIt: assignSmartOwner('returns'),
       whenItShouldBeDone: getDateStr(1),
-      expectedResult: `Cuts return rate below 4% and saves R${recReturnSaving.toLocaleString()} in 14-day return & reverse-logistics costs.`,
+      expectedResult: `Cuts return rate below 4% and saves ${curSym}${recReturnSaving.toLocaleString()} in 14-day return & reverse-logistics costs.`,
       estimatedRevenueAtRisk: 0,
       estimatedNetMarginRisk14d: 0,
       estimatedRecoverableRevenue: recReturnSaving,
@@ -948,18 +991,18 @@ function detectExecutionDecisionsForRecord(
       learningNote: cal.learningNote,
       unitEconomics: econ,
       trustAudit: {
-        dataUsed: `Return Rate ${r.returnRatePct}%, Velocity ${r.dailyVelocity}/day, Fulfillment R${econ.fulfillmentCost}, Net Profit R${econ.netUnitProfit}`,
+        dataUsed: `Return Rate ${r.returnRatePct}%, Velocity ${r.dailyVelocity}/day, Fulfillment ${curSym}${econ.fulfillmentCost}, Net Profit ${curSym}${econ.netUnitProfit}`,
         ruleTriggered: `Return Rate (${r.returnRatePct}%) > 6% Universal Threshold`,
-        calculation: `${expectedReturnedUnits14d.toFixed(1)} returns/14d × R${reverseCostPerReturn.toFixed(0)} reverse+margin loss = R${returnCostExp.toLocaleString()} Return Cost Exposure`,
+        calculation: `${expectedReturnedUnits14d.toFixed(1)} returns/14d × ${curSym}${reverseCostPerReturn.toFixed(0)} reverse+margin loss = ${curSym}${returnCostExp.toLocaleString()} Return Cost Exposure`,
         confidence: cal.confidenceReason,
-        ifDoNothing: `R${returnCostExp.toLocaleString()} lost every 14 days to reverse shipping & write-offs, risking marketplace suspension.`,
-        ifAct: `Fixing listing expectation & QA saves R${recReturnSaving.toLocaleString()} per 14-day cycle.`,
+        ifDoNothing: `${curSym}${returnCostExp.toLocaleString()} lost every 14 days to reverse shipping & write-offs, risking marketplace suspension.`,
+        ifAct: `Fixing listing expectation & QA saves ${curSym}${recReturnSaving.toLocaleString()} per 14-day cycle.`,
       },
-      playbook: buildPlaybook('returns', r.channel, r),
+      playbook: buildPlaybook('returns', r.channel, r, { currency }),
       rootCauseMetrics: [
         { label: 'Return Rate', value: `${r.returnRatePct}%`, tone: 'critical' },
-        { label: '14d Return Cost', value: `R${returnCostExp.toLocaleString()}`, tone: 'critical' },
-        { label: 'Review Rating', value: `${r.reviewRating}★`, tone: r.reviewRating < 3.8 ? 'critical' : 'neutral' },
+        { label: '14d Return Cost', value: `${curSym}${returnCostExp.toLocaleString()}`, tone: 'critical' },
+        { label: 'Review Rating', value: r.reviewRating > 0 ? `${r.reviewRating}★` : '—', tone: r.reviewRating > 0 && r.reviewRating < 3.8 ? 'critical' : 'neutral' },
       ],
       actionType: 'audit_returns',
       detectedAt: nowIso,
@@ -967,7 +1010,7 @@ function detectExecutionDecisionsForRecord(
   }
 
   // 10. UNIVERSAL REVIEW HEALTH ENGINE (Review Rating < 3.8 across ALL marketplaces)
-  if (ordersUploaded && r.dailyVelocity > 0 && r.reviewRating < 3.8) {
+  if (ordersUploaded && r.hasOrdersData !== false && r.reviewRating > 0 && r.dailyVelocity > 0 && r.reviewRating < 3.8) {
     const conversionRiskMargin14d = Math.round(marginRisk14d * 0.45);
     const cal = calibrateFromRealLearning(
       r.channel,
@@ -982,7 +1025,7 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-REVIEWS`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: r.channel,
       category: 'review_health',
       severity: 'high',
@@ -993,7 +1036,7 @@ function detectExecutionDecisionsForRecord(
       whatMustBeDone: `Resolve top negative review complaints in product description/Q&A and inspect supplier defect rate.`,
       whoShouldDoIt: assignSmartOwner('review_health'),
       whenItShouldBeDone: getDateStr(1),
-      expectedResult: `Protects organic conversion and recovers R${recMargin.toLocaleString()} in 14-day net margin.`,
+      expectedResult: `Protects organic conversion and recovers ${curSym}${recMargin.toLocaleString()} in 14-day net margin.`,
       estimatedRevenueAtRisk: Math.round(revRisk14d * 0.45),
       estimatedNetMarginRisk14d: conversionRiskMargin14d,
       estimatedRecoverableRevenue: recMargin,
@@ -1005,18 +1048,18 @@ function detectExecutionDecisionsForRecord(
       learningNote: cal.learningNote,
       unitEconomics: econ,
       trustAudit: {
-        dataUsed: `Review Rating ${r.reviewRating}★, Velocity ${r.dailyVelocity}/day, Net Profit R${econ.netUnitProfit}`,
+        dataUsed: `Review Rating ${r.reviewRating}★, Velocity ${r.dailyVelocity}/day, Net Profit ${curSym}${econ.netUnitProfit}`,
         ruleTriggered: `Review Rating (${r.reviewRating}★) < 3.8★ Universal Threshold`,
-        calculation: `45% conversion drag on R${marginRisk14d.toLocaleString()} 14d net margin = R${conversionRiskMargin14d.toLocaleString()}`,
+        calculation: `45% conversion drag on ${curSym}${marginRisk14d.toLocaleString()} 14d net margin = ${curSym}${conversionRiskMargin14d.toLocaleString()}`,
         confidence: cal.confidenceReason,
         ifDoNothing: `Conversion declines further and risks marketplace NCX suppression.`,
-        ifAct: `Listing & QA remediation recovers R${recMargin.toLocaleString()} net margin over 14 days.`,
+        ifAct: `Listing & QA remediation recovers ${curSym}${recMargin.toLocaleString()} net margin over 14 days.`,
       },
-      playbook: buildPlaybook('review_health', r.channel, r),
+      playbook: buildPlaybook('review_health', r.channel, r, { currency }),
       rootCauseMetrics: [
         { label: 'Review Rating', value: `${r.reviewRating}★ (<3.8)`, tone: 'critical' },
         { label: 'Return Rate', value: `${r.returnRatePct}%`, tone: r.returnRatePct > 6 ? 'critical' : 'neutral' },
-        { label: '14d Margin Risk', value: `R${conversionRiskMargin14d.toLocaleString()}`, tone: 'warning' },
+        { label: '14d Margin Risk', value: `${curSym}${conversionRiskMargin14d.toLocaleString()}`, tone: 'warning' },
       ],
       actionType: 'audit_returns',
       detectedAt: nowIso,
@@ -1024,7 +1067,7 @@ function detectExecutionDecisionsForRecord(
   }
 
   // 11. UNIVERSAL DISPATCH SLA BREACH ENGINE (> 4% across ALL marketplaces)
-  if (ordersUploaded && r.dispatchSlaBreachPct > 4) {
+  if (ordersUploaded && r.hasOrdersData !== false && r.dispatchSlaBreachPct > 4) {
     const cal = calibrateFromRealLearning(
       r.channel,
       'sla_breach',
@@ -1039,7 +1082,7 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-SLA`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: r.channel,
       category: 'sla_breach',
       severity: r.dispatchSlaBreachPct > 7 ? 'critical' : 'high',
@@ -1050,7 +1093,7 @@ function detectExecutionDecisionsForRecord(
       whatMustBeDone: `Adjust warehouse dispatch cutoff, extend handling buffer by 1 day if needed, and reconcile courier scan handoffs.`,
       whoShouldDoIt: assignSmartOwner('sla_breach'),
       whenItShouldBeDone: getDateStr(0),
-      expectedResult: `Brings SLA breach below 3% and protects R${recMargin.toLocaleString()} in 14-day channel margin from suspension.`,
+      expectedResult: `Brings SLA breach below 3% and protects ${curSym}${recMargin.toLocaleString()} in 14-day channel margin from suspension.`,
       estimatedRevenueAtRisk: Math.round(revRisk14d * 0.65),
       estimatedNetMarginRisk14d: slaMarginExposure,
       estimatedRecoverableRevenue: recMargin,
@@ -1064,16 +1107,16 @@ function detectExecutionDecisionsForRecord(
       trustAudit: {
         dataUsed: `Dispatch SLA Breach ${r.dispatchSlaBreachPct}%, Channel ${MARKETPLACE_COMMAND_CENTERS[r.channel].shortName}`,
         ruleTriggered: `Dispatch SLA Breach (${r.dispatchSlaBreachPct}%) > 4% Universal Threshold`,
-        calculation: `65% suspension risk exposure on 14d net margin = R${slaMarginExposure.toLocaleString()}`,
+        calculation: `65% suspension risk exposure on 14d net margin = ${curSym}${slaMarginExposure.toLocaleString()}`,
         confidence: cal.confidenceReason,
         ifDoNothing: `Marketplace seller score degrades, risking Buy Box loss or account suspension.`,
-        ifAct: `Restoring <3% late dispatch protects R${recMargin.toLocaleString()} in 14-day net margin.`,
+        ifAct: `Restoring <3% late dispatch protects ${curSym}${recMargin.toLocaleString()} in 14-day net margin.`,
       },
-      playbook: buildPlaybook('sla_breach', r.channel, r),
+      playbook: buildPlaybook('sla_breach', r.channel, r, { currency }),
       rootCauseMetrics: [
         { label: 'Late Dispatch', value: `${r.dispatchSlaBreachPct}% (>4%)`, tone: 'critical' },
-        { label: 'Sync Latency', value: `${r.syncLatencyMinutes}m`, tone: 'neutral' },
-        { label: 'Margin Protected', value: `R${recMargin.toLocaleString()}`, tone: 'neutral' },
+        { label: 'Sync Latency', value: `${r.syncLatencyMinutes ?? 0}m`, tone: 'neutral' },
+        { label: 'Margin Protected', value: `${curSym}${recMargin.toLocaleString()}`, tone: 'neutral' },
       ],
       actionType: 'resolve_sla',
       detectedAt: nowIso,
@@ -1081,8 +1124,11 @@ function detectExecutionDecisionsForRecord(
   }
 
   // 12. AMAZON VENDOR ASN & CHARGEBACK RISK
-  if (r.channel === 'amazon_vendor' && hasSlot('amazon_vendor_edi') && (!r.asnComplianceOk || r.chargebackRiskAmount > 0)) {
-    const revRisk = Math.round(r.chargebackRiskAmount + (100 - r.poFillRatePct) * 85);
+  const vendorAsnOk = r.asnComplianceOk ?? true;
+  const vendorChargebackRisk = Number(r.chargebackRiskAmount ?? 0);
+  const vendorPoFillRate = Number(r.poFillRatePct ?? 100);
+  if (r.channel === 'amazon_vendor' && hasSlot('amazon_vendor_edi') && (!vendorAsnOk || vendorChargebackRisk > 0)) {
+    const revRisk = Math.round(vendorChargebackRisk + (100 - vendorPoFillRate) * 85);
     const cal = calibrateFromRealLearning(
       'amazon_vendor',
       'vendor_asn',
@@ -1096,18 +1142,18 @@ function detectExecutionDecisionsForRecord(
     decisions.push({
       id: `DEC-${r.sku}-AVN-ASN`,
       sku: r.sku,
-      productTitle: r.title,
+      productTitle: displayTitle,
       channel: 'amazon_vendor',
       category: 'vendor_asn',
       severity: 'high',
       priorityRank: 0,
       priorityScore: recMargin,
       issue: 'ASN Compliance & Chargeback Exposure',
-      whyItHappened: `EDI 856 ASN failed validation and PO fill rate dropped to ${r.poFillRatePct}% with R${r.chargebackRiskAmount.toLocaleString()} chargeback.`,
+      whyItHappened: `EDI 856 ASN failed validation and PO fill rate dropped to ${vendorPoFillRate}% with ${curSym}${vendorChargebackRisk.toLocaleString()} chargeback.`,
       whatMustBeDone: `Submit carrier POD dispute in Vendor Central and reconcile ASN pallet manifest.`,
       whoShouldDoIt: assignSmartOwner('vendor_asn'),
       whenItShouldBeDone: getDateStr(0),
-      expectedResult: `Reverses R${recMargin.toLocaleString()} in vendor deductions and restores fill rate above 95%.`,
+      expectedResult: `Reverses ${curSym}${recMargin.toLocaleString()} in vendor deductions and restores fill rate above 95%.`,
       estimatedRevenueAtRisk: revRisk,
       estimatedNetMarginRisk14d: revRisk,
       estimatedRecoverableRevenue: recMargin,
@@ -1119,18 +1165,18 @@ function detectExecutionDecisionsForRecord(
       learningNote: cal.learningNote,
       unitEconomics: econ,
       trustAudit: {
-        dataUsed: `ASN Compliant: ${r.asnComplianceOk}, PO Fill Rate: ${r.poFillRatePct}%, Chargeback: R${r.chargebackRiskAmount}`,
+        dataUsed: `ASN Compliant: ${vendorAsnOk}, PO Fill Rate: ${vendorPoFillRate}%, Chargeback: ${curSym}${vendorChargebackRisk}`,
         ruleTriggered: `asnComplianceOk == false OR chargebackRiskAmount > 0`,
-        calculation: `R${r.chargebackRiskAmount} chargeback + (${100 - r.poFillRatePct}% fill gap × R85) = R${revRisk.toLocaleString()} direct deduction risk`,
+        calculation: `${curSym}${vendorChargebackRisk} chargeback + (${100 - vendorPoFillRate}% fill gap × ${curSym}85) = ${curSym}${revRisk.toLocaleString()} direct deduction risk`,
         confidence: cal.confidenceReason,
-        ifDoNothing: `Amazon deducts R${revRisk.toLocaleString()} directly from vendor remittance.`,
-        ifAct: `Filing POD dispute recovers ~R${recMargin.toLocaleString()}.`,
+        ifDoNothing: `Amazon deducts ${curSym}${revRisk.toLocaleString()} directly from vendor remittance.`,
+        ifAct: `Filing POD dispute recovers ~${curSym}${recMargin.toLocaleString()}.`,
       },
-      playbook: buildPlaybook('vendor_asn', 'amazon_vendor', r),
+      playbook: buildPlaybook('vendor_asn', 'amazon_vendor', r, { currency }),
       rootCauseMetrics: [
         { label: 'ASN Status', value: 'Non-Compliant', tone: 'critical' },
-        { label: 'PO Fill Rate', value: `${r.poFillRatePct}%`, tone: 'warning' },
-        { label: 'Chargeback Risk', value: `R${r.chargebackRiskAmount.toLocaleString()}`, tone: 'critical' },
+        { label: 'PO Fill Rate', value: `${vendorPoFillRate}%`, tone: 'warning' },
+        { label: 'Chargeback Risk', value: `${curSym}${vendorChargebackRisk.toLocaleString()}`, tone: 'critical' },
       ],
       actionType: 'resolve_asn_po',
       detectedAt: nowIso,
@@ -1148,11 +1194,14 @@ function detectInterChannelTransfers(
   records: UnifiedSkuRecord[],
   learningHistory: LearningRecord[],
   nowIso: string,
+  currency: CurrencyCode = 'ZAR',
 ): ExecutionDecision[] {
+  const curSym = getCurrencySymbol(currency);
   const transfers: ExecutionDecision[] = [];
   const groups = new Map<string, UnifiedSkuRecord[]>();
 
   for (const r of records) {
+    if (r.hasInventoryData === false || r.hasOrdersData === false) continue;
     const key = normalizeProductMatchKey(r.title);
     if (!key) continue;
     const list = groups.get(key) || [];
@@ -1210,7 +1259,7 @@ function detectInterChannelTransfers(
       transfers.push({
         id: `DEC-${dest.sku}-XFER-${src.channel.toUpperCase()}`,
         sku: dest.sku,
-        productTitle: dest.title,
+        productTitle: dest.title || dest.sku,
         channel: dest.channel,
         category: 'inter_channel_transfer',
         severity: 'critical',
@@ -1221,7 +1270,7 @@ function detectInterChannelTransfers(
         whatMustBeDone: `Transfer ${transferQty} units from ${srcName} (${src.sku}) to ${destName} (${dest.sku}), leaving ≥45d buffer in ${srcName}.`,
         whoShouldDoIt: assignSmartOwner('inter_channel_transfer'),
         whenItShouldBeDone: getDateStr(0),
-        expectedResult: `Resolves ${destName} stockout in 48h with zero new supplier cash and recovers R${recMargin.toLocaleString()} net margin.`,
+        expectedResult: `Resolves ${destName} stockout in 48h with zero new supplier cash and recovers ${curSym}${recMargin.toLocaleString()} net margin.`,
         estimatedRevenueAtRisk: revRisk14d,
         estimatedNetMarginRisk14d: marginRisk14d,
         estimatedRecoverableRevenue: recMargin,
@@ -1235,14 +1284,15 @@ function detectInterChannelTransfers(
         trustAudit: {
           dataUsed: `${destName}: ${destInv.availableInventory} avail (${destInv.daysCover}d cover) | ${srcName}: ${srcInv.availableInventory} avail (${srcInv.daysCover}d cover)`,
           ruleTriggered: `Channel A Days Cover (${destInv.daysCover}d < 10d) AND Channel B Days Cover (${srcInv.daysCover}d > 90d)`,
-          calculation: `Transfer ${transferQty} units (min of ${srcExcess} excess, ${destNeed} need) | 14d net margin saved = R${recMargin.toLocaleString()}`,
+          calculation: `Transfer ${transferQty} units (min of ${srcExcess} excess, ${destNeed} need) | 14d net margin saved = ${curSym}${recMargin.toLocaleString()}`,
           confidence: cal.confidenceReason,
           ifDoNothing: `${destName} stocks out while ${srcName} sits on ${srcInv.daysCover}d of slow stock.`,
-          ifAct: `Internal transfer of ${transferQty} units saves R${recMargin.toLocaleString()} net margin without waiting ${dest.leadTimeDays}d for supplier PO.`,
+          ifAct: `Internal transfer of ${transferQty} units saves ${curSym}${recMargin.toLocaleString()} net margin without waiting ${dest.leadTimeDays}d for supplier PO.`,
         },
         playbook: buildPlaybook('inter_channel_transfer', dest.channel, dest, {
           transferQty,
           transferFromName: srcName,
+          currency,
         }),
         rootCauseMetrics: [
           { label: `${destName} Cover`, value: `${destInv.daysCover}d (<10d)`, tone: 'critical' },
@@ -1296,10 +1346,10 @@ export function buildWarRoomSnapshot(
   const rawDecisions: ExecutionDecision[] = [];
   for (const r of records) {
     rawDecisions.push(
-      ...detectExecutionDecisionsForRecord(r, learningHistory, nowIso, uploadedSlotIds),
+      ...detectExecutionDecisionsForRecord(r, learningHistory, nowIso, uploadedSlotIds, currency),
     );
   }
-  rawDecisions.push(...detectInterChannelTransfers(records, learningHistory, nowIso));
+  rawDecisions.push(...detectInterChannelTransfers(records, learningHistory, nowIso, currency));
 
   // Phase 1 Commercial Safety Gate (validates safety constraints & deduplicates SKU exposures)
   const safetyResult = applyCommercialSafetyLayer(rawDecisions, records);
@@ -1311,6 +1361,18 @@ export function buildWarRoomSnapshot(
     nowIso,
   );
   const ledgerList = Object.values(syncedLedgerMap);
+
+  // Pre-compute learned calibration adjustments once per (channel, category) pair for O(N) performance on 1,000-10,000+ SKUs
+  const learnedAdjCache = new Map<string, ReturnType<typeof computeLearnedAdjustment>>();
+  const getLearnedAdj = (channel: ChannelId, category: IssueCategory) => {
+    const key = `${channel}::${category}`;
+    let cached = learnedAdjCache.get(key);
+    if (!cached) {
+      cached = computeLearnedAdjustment(channel, category, ledgerList, learningHistory);
+      learnedAdjCache.set(key, cached);
+    }
+    return cached;
+  };
 
   const activeDecisions: ExecutionDecision[] = [];
   const rejectedDecisions: ExecutionDecision[] = [];
@@ -1328,12 +1390,7 @@ export function buildWarRoomSnapshot(
     const lifecycleStatus = lifecycleEntry?.status ?? 'presented';
 
     // Continuous Recommendation Improvement based on merchant validation & realized revenue
-    const learnedAdj = computeLearnedAdjustment(
-      dec.channel,
-      dec.category,
-      ledgerList,
-      learningHistory,
-    );
+    const learnedAdj = getLearnedAdj(dec.channel, dec.category);
     const calibratedConfidence = Math.min(
       98,
       Math.max(55, dec.confidenceScore + learnedAdj.confidenceDelta),
@@ -1451,9 +1508,16 @@ export function buildWarRoomSnapshot(
   const tasksDueTodayCount = activeTasks.filter((t) => t.dueDate <= todayDate).length;
   const overdueTasksCount = activeTasks.filter((t) => t.dueDate < todayDate).length;
 
-  // Trust Engine: Only count genuine verified resolutions
+  // Trust Engine: Only count genuine verified resolutions scoped to the current calendar month
+  const currentMonthPrefix = nowIso.slice(0, 7);
+  const monthlyLearningHistory = learningHistory.filter(
+    (l) => !l.resolvedAt || l.resolvedAt.slice(0, 7) === currentMonthPrefix,
+  );
   const completedTasksCount = learningHistory.length;
-  const revenueRecoveredThisMonth = learningHistory.reduce((s, l) => s + l.recoveredRevenue, 0);
+  const revenueRecoveredThisMonth = monthlyLearningHistory.reduce(
+    (s, l) => s + l.recoveredRevenue,
+    0,
+  );
 
   // Trust Engine: #1 Most Important Action is ALWAYS #1 ranked active decision (no hardcoded overrides)
   const topDecision = activeDecisions[0];
@@ -1467,13 +1531,34 @@ export function buildWarRoomSnapshot(
       }
     : null;
 
+  // Pre-group channel records and decisions once (O(N)) for Per-Marketplace Stats
+  const recordsByChannel = new Map<ChannelId, UnifiedSkuRecord[]>();
+  for (const rec of records) {
+    const arr = recordsByChannel.get(rec.channel);
+    if (arr) arr.push(rec);
+    else recordsByChannel.set(rec.channel, [rec]);
+  }
+  const activeDecsByChannel = new Map<ChannelId, ExecutionDecision[]>();
+  for (const dec of activeDecisions) {
+    const arr = activeDecsByChannel.get(dec.channel);
+    if (arr) arr.push(dec);
+    else activeDecsByChannel.set(dec.channel, [dec]);
+  }
+  const resolvedByChannel = new Map<ChannelId, LearningRecord[]>();
+  for (const rec of learningHistory) {
+    const arr = resolvedByChannel.get(rec.marketplace);
+    if (arr) arr.push(rec);
+    else resolvedByChannel.set(rec.marketplace, [rec]);
+  }
+
   // Per-Marketplace Stats (deduplicated per SKU within each channel)
   const marketplaceStats: MarketplaceStats[] = (
     Object.keys(MARKETPLACE_COMMAND_CENTERS) as ChannelId[]
   ).map((ch) => {
-    const chDecisions = activeDecisions.filter((d) => d.channel === ch);
-    const chSafety = applyCommercialSafetyLayer(chDecisions, records);
-    const chResolved = learningHistory.filter((l) => l.marketplace === ch);
+    const chDecisions = activeDecsByChannel.get(ch) ?? [];
+    const chRecords = recordsByChannel.get(ch) ?? [];
+    const chSafety = applyCommercialSafetyLayer(chDecisions, chRecords);
+    const chResolved = resolvedByChannel.get(ch) ?? [];
     return {
       channel: ch,
       name: MARKETPLACE_COMMAND_CENTERS[ch].name,
