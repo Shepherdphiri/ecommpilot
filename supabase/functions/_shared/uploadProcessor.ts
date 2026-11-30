@@ -442,12 +442,32 @@ export async function processMarketplaceUpload(params: {
 
     interface ParsedSkuEntry {
       sku: string;
+      handle?: string;
       rawTitle?: string;
       rawCategory?: string;
       rawCollection?: string;
+      productType?: string;
+      tags?: string;
       rawBrand?: string;
       rawGtin?: string;
       descriptionChars?: number;
+      weightGrams?: number;
+      imageUrl?: string;
+      imageAltText?: string;
+      option1Name?: string;
+      option1Value?: string;
+      option2Name?: string;
+      option2Value?: string;
+      option3Name?: string;
+      option3Value?: string;
+      warehouseLocation?: string;
+      binName?: string;
+      hsCode?: string;
+      countryOfOrigin?: string;
+      packedLength?: number;
+      packedWidth?: number;
+      packedHeight?: number;
+      packedDimensionUnit?: string;
       sellingPrice?: number;
       msrpRaw?: number;
       unitCostRaw?: number;
@@ -492,9 +512,14 @@ export async function processMarketplaceUpload(params: {
       sku: string;
       saleDate: string;
       orderId?: string;
+      orderNumber?: string;
       orderQty: number;
       unitPrice?: number;
       grossAmount?: number;
+      orderLevelTotal?: number;
+      orderShippingAmount?: number;
+      orderCurrency?: string;
+      orderStatus?: 'pending' | 'processing' | 'shipped' | 'fulfilled' | 'cancelled' | 'returned';
       orderedAtIso: string;
       slaBreached: boolean;
       rowRev?: number;
@@ -502,180 +527,618 @@ export async function processMarketplaceUpload(params: {
       unitsForHistory: number;
     }> = [];
 
+    const processedRows = normRows.length;
+    let skippedRows = 0;
+    let failedRows = 0;
+    let validSkuRows = 0;
     let importedCount = 0;
 
-    for (let idx = 0; idx < normRows.length; idx++) {
-      const norm = normRows[idx];
-      const skuRaw = pickFromNorm(norm, 'sku', 'seller_sku', 'tsin', 'asin', 'variant_sku', 'product_id');
-      if (!skuRaw) {
-        throw new Error(`Row ${idx + 2} is missing a required SKU column (sku, seller_sku, tsin, asin, variant_sku, or product_id).`);
-      }
-      const sku = String(skuRaw).trim();
-      if (!sku) {
-        throw new Error(`Row ${idx + 2} contains an empty SKU value.`);
-      }
-      importedCount++;
-
-      const rawTitle = pickFromNorm(norm, 'title', 'product_title', 'name', 'product_name', 'item_name');
-      const rawCategory = pickFromNorm(norm, 'category', 'department', 'product_type', 'vertical');
-      const rawCollection = pickFromNorm(norm, 'collection', 'merch_collection', 'storefront_collection');
-      const rawBrand = pickFromNorm(norm, 'brand', 'brand_name');
-      const rawGtin = pickFromNorm(norm, 'gtin_barcode', 'gtin', 'barcode', 'ean', 'upc');
-      const rawDescChars = parseOptionalNum(pickFromNorm(norm, 'description_chars'));
-      const rawDescText = pickFromNorm(norm, 'description', 'body_html', 'description_html', 'product_description');
-      const descriptionChars =
-        rawDescChars !== undefined
-          ? Math.max(0, Math.round(rawDescChars))
-          : rawDescText !== undefined
-            ? String(rawDescText).trim().length
-            : undefined;
-
-      const sellingPriceRaw = parseOptionalNum(pickFromNorm(norm, 'selling_price', 'price', 'offer_price', 'retail_price'));
-      const sellingPrice = sellingPriceRaw !== undefined && sellingPriceRaw > 0 ? sellingPriceRaw : undefined;
-      const msrpRaw = parseOptionalNum(pickFromNorm(norm, 'msrp', 'rrp', 'list_price'));
-      const unitCostRaw = parseOptionalNum(pickFromNorm(norm, 'unit_cost', 'cost', 'cost_price', 'cogs', 'landed_cost'));
-      const feePctRaw = parseOptionalNum(pickFromNorm(norm, 'marketplace_fee_pct', 'fee_pct', 'commission_pct'));
-      const fulfillmentCostRaw = parseOptionalNum(pickFromNorm(norm, 'fulfillment_cost', 'pick_pack_cost'));
-      const shippingCostRaw = parseOptionalNum(pickFromNorm(norm, 'shipping_cost', 'courier_cost'));
-      const vatRatePctRaw = parseOptionalNum(pickFromNorm(norm, 'vat_rate_pct', 'vat_pct'));
-      const adCostRaw = parseOptionalNum(pickFromNorm(norm, 'ad_cost_per_unit', 'ad_cost'));
-      const minMarginPctRaw = parseOptionalNum(pickFromNorm(norm, 'min_margin_pct', 'margin_floor_pct'));
-
-      const buyBoxRaw = parseOptionalNum(pickFromNorm(norm, 'buy_box_price', 'buybox_price', 'competitor_price', 'lowest_offer'));
-      const buyBoxOwnedRaw = parseOptionalBool(pickFromNorm(norm, 'buy_box_owned', 'owns_buy_box', 'buybox_won'));
-      const listingStatus = parseListingStatus(pickFromNorm(norm, 'listing_status', 'offer_status', 'status', 'state'));
-      const imageCount = parseImageCount(pickFromNorm(norm, 'image_count', 'images', 'num_images'));
-      const hasBrandRaw = parseOptionalBool(pickFromNorm(norm, 'has_brand_attribute', 'has_brand', 'brand_ok'));
-      const hasBarcodeRaw = parseOptionalBool(pickFromNorm(norm, 'has_barcode_gtin', 'has_gtin', 'has_ean', 'barcode_ok'));
-      const attrPctRaw = parseOptionalNum(pickFromNorm(norm, 'attribute_completion_pct', 'completeness_pct'));
-      const categoryCompliantRaw = parseOptionalBool(pickFromNorm(norm, 'category_compliant', 'compliance_ok'));
-
-      const stockOnHandRaw = parseOptionalNum(pickFromNorm(norm, 'stock_on_hand', 'stock', 'current_stock', 'inventory', 'qty', 'available'));
-      const reservedStockRaw = parseOptionalNum(pickFromNorm(norm, 'reserved_stock', 'reserved'));
-      const inboundStockRaw = parseOptionalNum(pickFromNorm(norm, 'inbound_stock', 'inbound', 'on_order', 'po_qty'));
-      const leadTimeDaysRaw = parseOptionalNum(pickFromNorm(norm, 'lead_time_days', 'lead_time', 'replenishment_days'));
-      const reorderQtyRaw = parseOptionalNum(pickFromNorm(norm, 'recommended_reorder_qty', 'reorder_qty'));
-
-      const dailyVelocityRaw = parseOptionalNum(pickFromNorm(norm, 'daily_velocity', 'velocity', 'avg_daily_sales', 'units_per_day'));
-      const unitsSold30dRaw = parseOptionalNum(pickFromNorm(norm, 'units_sold_30d', 'sales_30d', 'monthly_units', 'orders_30d'));
-      const velocityChangeRaw = parseOptionalNum(pickFromNorm(norm, 'velocity_change_14d_pct', 'velocity_change'));
-      const returnRateRaw = parseOptionalNum(pickFromNorm(norm, 'return_rate_pct', 'returns_pct', 'return_rate'));
-      const reviewRatingRaw = parseOptionalNum(pickFromNorm(norm, 'review_rating', 'rating'));
-      const dispatchSlaRaw = parseOptionalNum(pickFromNorm(norm, 'dispatch_sla_breach_pct', 'late_dispatch_pct'));
-
-      const poFillRateRaw = parseOptionalNum(pickFromNorm(norm, 'po_fill_rate_pct', 'fill_rate_pct'));
-      const asnCompliantRaw = parseOptionalBool(pickFromNorm(norm, 'asn_compliance_ok', 'asn_ok'));
-      const chargebackRiskRaw = parseOptionalNum(pickFromNorm(norm, 'chargeback_risk_amount', 'chargeback_risk'));
-
-      const saleDateRaw = ownsOrders ? pickFromNorm(norm, 'sale_date', 'order_date', 'ordered_at', 'date') : undefined;
-      let parsedSaleDateMs: number | null = null;
-      let saleDate = todayDate;
-      let orderedAtIso = nowIso;
-      if (saleDateRaw) {
-        const parsedDate = new Date(String(saleDateRaw));
-        if (!Number.isNaN(parsedDate.getTime())) {
-          parsedSaleDateMs = Date.UTC(parsedDate.getUTCFullYear(), parsedDate.getUTCMonth(), parsedDate.getUTCDate());
-          saleDate = parsedDate.toISOString().slice(0, 10);
-          orderedAtIso = parsedDate.toISOString();
-        }
-      }
-
-      if (slotKind === 'orders') {
-        const orderIdRaw = pickFromNorm(norm, 'order_id', 'external_order_id');
-        const lineQty = parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units'));
-        if (orderIdRaw && lineQty !== undefined) {
-          const prevAgg = orderVelocityAgg.get(sku) ?? {
-            unitsFromLines: 0,
-            hasLineQty: false,
-            minDateMs: null,
-            maxDateMs: null,
-          };
-          prevAgg.unitsFromLines += Math.max(0, Math.round(lineQty));
-          prevAgg.hasLineQty = true;
-          if (parsedSaleDateMs !== null) {
-            prevAgg.minDateMs = prevAgg.minDateMs === null ? parsedSaleDateMs : Math.min(prevAgg.minDateMs, parsedSaleDateMs);
-            prevAgg.maxDateMs = prevAgg.maxDateMs === null ? parsedSaleDateMs : Math.max(prevAgg.maxDateMs, parsedSaleDateMs);
+    if (channel === 'shopify') {
+      if (slotId === 'shopify_products') {
+        const shopifyHandleMeta = new Map<
+          string,
+          {
+            title?: string;
+            descriptionChars?: number;
+            brand?: string;
+            category?: string;
+            productType?: string;
+            tags?: string;
+            collection?: string;
+            listingStatus?: string;
+            imageCount: number;
           }
-          orderVelocityAgg.set(sku, prevAgg);
+        >();
+
+        for (let idx = 0; idx < normRows.length; idx++) {
+          const norm = normRows[idx];
+          const handleVal = pickFromNorm(norm, 'handle');
+          const handle = handleVal !== undefined ? String(handleVal).trim() : undefined;
+
+          const rawTitleVal = pickFromNorm(norm, 'title');
+          const rawTitle = rawTitleVal !== undefined ? String(rawTitleVal).trim() : undefined;
+          const rawDescText = pickFromNorm(norm, 'body_(html)', 'body_html', 'description');
+          const rawDescChars = parseOptionalNum(pickFromNorm(norm, 'description_chars'));
+          const descriptionChars =
+            rawDescChars !== undefined
+              ? Math.max(0, Math.round(rawDescChars))
+              : rawDescText !== undefined
+                ? String(rawDescText).trim().length
+                : undefined;
+          const rawVendorVal = pickFromNorm(norm, 'vendor', 'brand');
+          const rawBrand = rawVendorVal !== undefined ? String(rawVendorVal).trim() : undefined;
+          const rawProdCatVal = pickFromNorm(norm, 'product_category', 'category');
+          const rawCategory = rawProdCatVal !== undefined ? String(rawProdCatVal).trim() : undefined;
+          const rawTypeVal = pickFromNorm(norm, 'type', 'product_type');
+          const productType = rawTypeVal !== undefined ? String(rawTypeVal).trim() : undefined;
+          const rawTagsVal = pickFromNorm(norm, 'tags');
+          const tags = rawTagsVal !== undefined ? String(rawTagsVal).trim() : undefined;
+          const rawCollectionVal = pickFromNorm(norm, 'collection');
+          const rawCollection = rawCollectionVal !== undefined ? String(rawCollectionVal).trim() : undefined;
+
+          const publishedRaw = parseOptionalBool(pickFromNorm(norm, 'published'));
+          const explicitStatusRaw = pickFromNorm(norm, 'listing_status', 'status');
+          const explicitStatusStr = explicitStatusRaw !== undefined ? String(explicitStatusRaw).trim().toLowerCase() : undefined;
+          const explicitListingStatus =
+            explicitStatusStr === 'archived' ? 'draft' : parseListingStatus(explicitStatusRaw);
+          const listingStatus =
+            explicitListingStatus ??
+            (publishedRaw !== undefined ? (publishedRaw ? 'active' : 'draft') : undefined);
+
+          const imageSrcVal = pickFromNorm(norm, 'image_src');
+          const imageUrl = imageSrcVal !== undefined ? String(imageSrcVal).trim() : undefined;
+          const imageAltVal = pickFromNorm(norm, 'image_alt_text');
+          const imageAltText = imageAltVal !== undefined ? String(imageAltVal).trim() : undefined;
+
+          if (handle) {
+            const hm = shopifyHandleMeta.get(handle) ?? { imageCount: 0 };
+            if (rawTitle && !hm.title) hm.title = rawTitle;
+            if (descriptionChars !== undefined && hm.descriptionChars === undefined) hm.descriptionChars = descriptionChars;
+            if (rawBrand && !hm.brand) hm.brand = rawBrand;
+            if (rawCategory && !hm.category) hm.category = rawCategory;
+            if (productType && !hm.productType) hm.productType = productType;
+            if (tags && !hm.tags) hm.tags = tags;
+            if (rawCollection && !hm.collection) hm.collection = rawCollection;
+            if (listingStatus && !hm.listingStatus) hm.listingStatus = listingStatus;
+            if (imageUrl) hm.imageCount += 1;
+            shopifyHandleMeta.set(handle, hm);
+          }
+
+          const skuRaw = pickFromNorm(norm, 'variant_sku', 'sku');
+          const sku = skuRaw !== undefined ? String(skuRaw).trim() : '';
+          if (!sku) {
+            skippedRows++;
+            continue;
+          }
+
+          validSkuRows++;
+          importedCount++;
+
+          const hm = handle ? shopifyHandleMeta.get(handle) : undefined;
+          const resolvedTitle = rawTitle ?? hm?.title;
+          const resolvedCategory = rawCategory ?? hm?.category ?? productType ?? hm?.productType;
+          const resolvedCollection =
+            rawCollection ?? hm?.collection ?? productType ?? hm?.productType ?? tags ?? hm?.tags;
+          const resolvedBrand = rawBrand ?? hm?.brand;
+          const resolvedDescChars = descriptionChars ?? hm?.descriptionChars;
+          const resolvedStatus = listingStatus ?? hm?.listingStatus;
+
+          const sellingPriceRaw = parseOptionalNum(pickFromNorm(norm, 'variant_price', 'selling_price', 'price'));
+          const sellingPrice = sellingPriceRaw !== undefined && sellingPriceRaw > 0 ? sellingPriceRaw : undefined;
+          const msrpRaw = parseOptionalNum(
+            pickFromNorm(norm, 'variant_compare_at_price', 'compare_at_price', 'msrp'),
+          );
+          const rawBarcodeVal = pickFromNorm(norm, 'variant_barcodes', 'variant_barcode', 'barcode', 'gtin');
+          const rawGtin = rawBarcodeVal !== undefined ? String(rawBarcodeVal).trim() : undefined;
+          const weightGrams = parseOptionalNum(pickFromNorm(norm, 'variant_grams'));
+          const explicitImageCount = parseImageCount(pickFromNorm(norm, 'image_count'));
+
+          const opt1Name = pickFromNorm(norm, 'option1_name');
+          const opt1Value = pickFromNorm(norm, 'option1_value');
+          const opt2Name = pickFromNorm(norm, 'option2_name');
+          const opt2Value = pickFromNorm(norm, 'option2_value');
+          const opt3Name = pickFromNorm(norm, 'option3_name');
+          const opt3Value = pickFromNorm(norm, 'option3_value');
+
+          const prevEntry = parsedBySku.get(sku);
+          parsedBySku.set(sku, {
+            sku,
+            handle: pickDef(handle, prevEntry?.handle),
+            rawTitle: pickDef(resolvedTitle, prevEntry?.rawTitle),
+            rawCategory: pickDef(resolvedCategory, prevEntry?.rawCategory),
+            rawCollection: pickDef(resolvedCollection, prevEntry?.rawCollection),
+            productType: pickDef(productType, prevEntry?.productType),
+            tags: pickDef(tags, prevEntry?.tags),
+            rawBrand: pickDef(resolvedBrand, prevEntry?.rawBrand),
+            rawGtin: pickDef(rawGtin, prevEntry?.rawGtin),
+            descriptionChars: pickDef(resolvedDescChars, prevEntry?.descriptionChars),
+            weightGrams: pickDef(weightGrams, prevEntry?.weightGrams),
+            imageUrl: pickDef(imageUrl, prevEntry?.imageUrl),
+            imageAltText: pickDef(imageAltText, prevEntry?.imageAltText),
+            option1Name: pickDef(opt1Name !== undefined ? String(opt1Name).trim() : undefined, prevEntry?.option1Name),
+            option1Value: pickDef(opt1Value !== undefined ? String(opt1Value).trim() : undefined, prevEntry?.option1Value),
+            option2Name: pickDef(opt2Name !== undefined ? String(opt2Name).trim() : undefined, prevEntry?.option2Name),
+            option2Value: pickDef(opt2Value !== undefined ? String(opt2Value).trim() : undefined, prevEntry?.option2Value),
+            option3Name: pickDef(opt3Name !== undefined ? String(opt3Name).trim() : undefined, prevEntry?.option3Name),
+            option3Value: pickDef(opt3Value !== undefined ? String(opt3Value).trim() : undefined, prevEntry?.option3Value),
+            sellingPrice: pickDef(sellingPrice, prevEntry?.sellingPrice),
+            msrpRaw: pickDef(msrpRaw, prevEntry?.msrpRaw),
+            listingStatus: pickDef(resolvedStatus, prevEntry?.listingStatus),
+            imageCount: pickDef(explicitImageCount ?? (imageUrl ? 1 : undefined), prevEntry?.imageCount),
+            hasBrandRaw: pickDef(resolvedBrand ? true : undefined, prevEntry?.hasBrandRaw),
+            hasBarcodeRaw: pickDef(rawGtin ? true : undefined, prevEntry?.hasBarcodeRaw),
+          });
+        }
+
+        for (const entry of parsedBySku.values()) {
+          if (entry.handle) {
+            const hm = shopifyHandleMeta.get(entry.handle);
+            if (hm && hm.imageCount > 0 && (entry.imageCount === undefined || hm.imageCount > entry.imageCount)) {
+              entry.imageCount = hm.imageCount;
+            }
+          }
+        }
+
+        if (skippedRows > 0) {
+          console.info(`[shopify_products] Skipped ${skippedRows} rows with blank Variant SKU.`);
+        }
+        if (validSkuRows === 0) {
+          throw new Error(`Shopify products export contains 0 valid Variant SKU rows (${skippedRows} skipped).`);
+        }
+      } else if (slotId === 'shopify_inventory') {
+        for (let idx = 0; idx < normRows.length; idx++) {
+          const norm = normRows[idx];
+          const skuRaw = pickFromNorm(norm, 'sku');
+          const sku = skuRaw !== undefined ? String(skuRaw).trim() : '';
+          if (!sku) {
+            skippedRows++;
+            continue;
+          }
+
+          validSkuRows++;
+          importedCount++;
+
+          const inboundStockRaw = parseOptionalNum(
+            pickFromNorm(norm, 'incoming_(not_editable)', 'incoming', 'inbound_stock'),
+          );
+          const availableInvRaw = parseOptionalNum(
+            pickFromNorm(norm, 'available_(not_editable)', 'available'),
+          );
+          const onHandCurrentRaw = parseOptionalNum(
+            pickFromNorm(norm, 'on_hand_(current)', 'stock_on_hand'),
+          );
+          const unavailableRaw = parseOptionalNum(pickFromNorm(norm, 'unavailable_(not_editable)'));
+          const committedRaw = parseOptionalNum(pickFromNorm(norm, 'committed_(not_editable)'));
+          const explicitReserved = parseOptionalNum(pickFromNorm(norm, 'reserved_stock'));
+          const reservedStockRaw =
+            explicitReserved !== undefined
+              ? explicitReserved
+              : unavailableRaw !== undefined || committedRaw !== undefined
+                ? Math.max(0, Math.round((unavailableRaw ?? 0) + (committedRaw ?? 0)))
+                : undefined;
+
+          const stockOnHandRaw =
+            onHandCurrentRaw !== undefined
+              ? onHandCurrentRaw
+              : availableInvRaw !== undefined
+                ? Math.max(0, availableInvRaw + (reservedStockRaw ?? 0))
+                : undefined;
+
+          const leadTimeDaysRaw = parseOptionalNum(pickFromNorm(norm, 'lead_time_days', 'lead_time'));
+          const reorderQtyRaw = parseOptionalNum(pickFromNorm(norm, 'recommended_reorder_qty', 'reorder_qty'));
+          const unitCostRaw = parseOptionalNum(pickFromNorm(norm, 'unit_cost', 'cost', 'cost_price', 'cogs'));
+
+          const locVal = pickFromNorm(norm, 'location');
+          const binVal = pickFromNorm(norm, 'bin_name');
+          const hsVal = pickFromNorm(norm, 'hs_code');
+          const cooVal = pickFromNorm(norm, 'coo');
+          const packedLength = parseOptionalNum(pickFromNorm(norm, 'variant_packed_length'));
+          const packedWidth = parseOptionalNum(pickFromNorm(norm, 'variant_packed_width'));
+          const packedHeight = parseOptionalNum(pickFromNorm(norm, 'variant_packed_height'));
+          const packedDimUnitVal = pickFromNorm(norm, 'variant_packed_dimension_unit');
+
+          const prevEntry = parsedBySku.get(sku);
+          // When multiple Shopify locations appear for the same SKU, aggregate stock counts rather than dropping locations
+          const aggStock =
+            prevEntry?.stockOnHandRaw !== undefined && stockOnHandRaw !== undefined
+              ? prevEntry.stockOnHandRaw + stockOnHandRaw
+              : pickDef(stockOnHandRaw, prevEntry?.stockOnHandRaw);
+          const aggInbound =
+            prevEntry?.inboundStockRaw !== undefined && inboundStockRaw !== undefined
+              ? prevEntry.inboundStockRaw + inboundStockRaw
+              : pickDef(inboundStockRaw, prevEntry?.inboundStockRaw);
+          const aggReserved =
+            prevEntry?.reservedStockRaw !== undefined && reservedStockRaw !== undefined
+              ? prevEntry.reservedStockRaw + reservedStockRaw
+              : pickDef(reservedStockRaw, prevEntry?.reservedStockRaw);
+
+          parsedBySku.set(sku, {
+            sku,
+            stockOnHandRaw: aggStock,
+            inboundStockRaw: aggInbound,
+            reservedStockRaw: aggReserved,
+            leadTimeDaysRaw: pickDef(leadTimeDaysRaw, prevEntry?.leadTimeDaysRaw),
+            reorderQtyRaw: pickDef(reorderQtyRaw, prevEntry?.reorderQtyRaw),
+            unitCostRaw: pickDef(unitCostRaw, prevEntry?.unitCostRaw),
+            warehouseLocation: pickDef(locVal !== undefined ? String(locVal).trim() : undefined, prevEntry?.warehouseLocation),
+            binName: pickDef(binVal !== undefined ? String(binVal).trim() : undefined, prevEntry?.binName),
+            hsCode: pickDef(hsVal !== undefined ? String(hsVal).trim() : undefined, prevEntry?.hsCode),
+            countryOfOrigin: pickDef(cooVal !== undefined ? String(cooVal).trim() : undefined, prevEntry?.countryOfOrigin),
+            packedLength: pickDef(packedLength, prevEntry?.packedLength),
+            packedWidth: pickDef(packedWidth, prevEntry?.packedWidth),
+            packedHeight: pickDef(packedHeight, prevEntry?.packedHeight),
+            packedDimensionUnit: pickDef(
+              packedDimUnitVal !== undefined ? String(packedDimUnitVal).trim() : undefined,
+              prevEntry?.packedDimensionUnit,
+            ),
+          });
+        }
+
+        if (skippedRows > 0) {
+          console.info(`[shopify_inventory] Skipped ${skippedRows} rows with blank SKU.`);
+        }
+        if (validSkuRows === 0) {
+          throw new Error(`Shopify inventory export contains 0 valid SKU rows (${skippedRows} skipped).`);
+        }
+      } else {
+        // shopify_orders
+        const shopifyOrderMetaById = new Map<
+          string,
+          {
+            orderNumber?: string;
+            createdAtIso?: string;
+            saleDate?: string;
+            saleDateMs?: number | null;
+            currency?: string;
+            total?: number;
+            shipping?: number;
+            financialStatus?: string;
+            fulfillmentStatus?: string;
+          }
+        >();
+
+        const mapShopifyOrderStatus = (
+          financialStatus?: string,
+          fulfillmentStatus?: string,
+        ): 'pending' | 'processing' | 'shipped' | 'fulfilled' | 'cancelled' | 'returned' => {
+          const fin = (financialStatus ?? '').toLowerCase();
+          const ful = (fulfillmentStatus ?? '').toLowerCase();
+          if (fin === 'refunded' || fin === 'partially_refunded') return 'returned';
+          if (fin === 'voided') return 'cancelled';
+          if (fin === 'pending' || fin === 'authorized') return 'pending';
+          if (ful === 'fulfilled') return 'fulfilled';
+          if (ful === 'partial') return 'shipped';
+          if (ful === 'unfulfilled' || ful === 'restocked') return 'processing';
+          return 'fulfilled';
+        };
+
+        for (let idx = 0; idx < normRows.length; idx++) {
+          const norm = normRows[idx];
+          const idRaw = pickFromNorm(norm, 'id', 'name', 'order_id', 'external_order_id');
+          const orderId = idRaw !== undefined ? String(idRaw).trim() : undefined;
+          const orderNumVal = pickFromNorm(norm, 'name');
+          const orderNumber = orderNumVal !== undefined ? String(orderNumVal).trim() : undefined;
+
+          const createdAtRaw = pickFromNorm(norm, 'created_at', 'sale_date', 'order_date', 'ordered_at');
+          let parsedSaleDateMs: number | null = null;
+          let parsedSaleDate: string | undefined;
+          let parsedOrderedAtIso: string | undefined;
+          if (createdAtRaw !== undefined) {
+            const d = new Date(String(createdAtRaw));
+            if (!Number.isNaN(d.getTime())) {
+              parsedSaleDateMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+              parsedSaleDate = d.toISOString().slice(0, 10);
+              parsedOrderedAtIso = d.toISOString();
+            }
+          }
+
+          const currencyVal = pickFromNorm(norm, 'currency');
+          const currency = currencyVal !== undefined ? String(currencyVal).trim().toUpperCase() : undefined;
+          const totalRaw = parseOptionalNum(pickFromNorm(norm, 'total', 'gross_amount'));
+          const shippingRaw = parseOptionalNum(pickFromNorm(norm, 'shipping', 'shipping_amount'));
+          const finVal = pickFromNorm(norm, 'financial_status');
+          const financialStatus = finVal !== undefined ? String(finVal).trim() : undefined;
+          const fulVal = pickFromNorm(norm, 'fulfillment_status');
+          const fulfillmentStatus = fulVal !== undefined ? String(fulVal).trim() : undefined;
+
+          if (orderId) {
+            const prevMeta = shopifyOrderMetaById.get(orderId) ?? {};
+            shopifyOrderMetaById.set(orderId, {
+              orderNumber: prevMeta.orderNumber ?? orderNumber,
+              createdAtIso: prevMeta.createdAtIso ?? parsedOrderedAtIso,
+              saleDate: prevMeta.saleDate ?? parsedSaleDate,
+              saleDateMs: prevMeta.saleDateMs ?? parsedSaleDateMs,
+              currency: prevMeta.currency ?? currency,
+              total: prevMeta.total ?? totalRaw,
+              shipping: prevMeta.shipping ?? shippingRaw,
+              financialStatus: prevMeta.financialStatus ?? financialStatus,
+              fulfillmentStatus: prevMeta.fulfillmentStatus ?? fulfillmentStatus,
+            });
+          }
+
+          const skuRaw = pickFromNorm(norm, 'lineitem_sku', 'sku');
+          const sku = skuRaw !== undefined ? String(skuRaw).trim() : '';
+          if (!sku) {
+            skippedRows++;
+            continue;
+          }
+
+          validSkuRows++;
+          importedCount++;
+
+          const meta = orderId ? shopifyOrderMetaById.get(orderId) : undefined;
+          const saleDate = parsedSaleDate ?? meta?.saleDate ?? todayDate;
+          const orderedAtIso = parsedOrderedAtIso ?? meta?.createdAtIso ?? nowIso;
+          const effectiveSaleDateMs = parsedSaleDateMs ?? meta?.saleDateMs ?? null;
+
+          const rawQty = parseOptionalNum(pickFromNorm(norm, 'lineitem_quantity', 'quantity', 'order_qty', 'units'));
+          const orderQty = rawQty !== undefined ? Math.max(0, Math.round(rawQty)) : 0;
+          const unitPrice = parseOptionalNum(pickFromNorm(norm, 'lineitem_price', 'unit_price', 'item_price'));
+          const lineTitleVal = pickFromNorm(norm, 'lineitem_name');
+          const lineTitle = lineTitleVal !== undefined ? String(lineTitleVal).trim() : undefined;
+          const vendorVal = pickFromNorm(norm, 'vendor');
+          const vendor = vendorVal !== undefined ? String(vendorVal).trim() : undefined;
+          const locVal = pickFromNorm(norm, 'location');
+          const fulfillmentLocation = locVal !== undefined ? String(locVal).trim() : undefined;
+
+          const dailyVelocityRaw = parseOptionalNum(pickFromNorm(norm, 'daily_velocity', 'velocity', 'avg_daily_sales'));
+          const unitsSold30dRaw = parseOptionalNum(pickFromNorm(norm, 'units_sold_30d', 'sales_30d'));
+          const velocityChangeRaw = parseOptionalNum(pickFromNorm(norm, 'velocity_change_14d_pct', 'velocity_change'));
+          const returnRateRaw = parseOptionalNum(pickFromNorm(norm, 'return_rate_pct', 'return_rate'));
+
+          if (orderId && rawQty !== undefined) {
+            const prevAgg = orderVelocityAgg.get(sku) ?? {
+              unitsFromLines: 0,
+              hasLineQty: false,
+              minDateMs: null,
+              maxDateMs: null,
+            };
+            prevAgg.unitsFromLines += orderQty;
+            prevAgg.hasLineQty = true;
+            if (effectiveSaleDateMs !== null) {
+              prevAgg.minDateMs =
+                prevAgg.minDateMs === null ? effectiveSaleDateMs : Math.min(prevAgg.minDateMs, effectiveSaleDateMs);
+              prevAgg.maxDateMs =
+                prevAgg.maxDateMs === null ? effectiveSaleDateMs : Math.max(prevAgg.maxDateMs, effectiveSaleDateMs);
+            }
+            orderVelocityAgg.set(sku, prevAgg);
+          }
+
+          const resolvedFin = financialStatus ?? meta?.financialStatus;
+          const resolvedFul = fulfillmentStatus ?? meta?.fulfillmentStatus;
+          const orderStatus = mapShopifyOrderStatus(resolvedFin, resolvedFul);
+          const isReturnedOrder = orderStatus === 'returned';
+
+          const prevEntry = parsedBySku.get(sku);
+          parsedBySku.set(sku, {
+            sku,
+            rawTitle: pickDef(lineTitle, prevEntry?.rawTitle),
+            rawBrand: pickDef(vendor, prevEntry?.rawBrand),
+            warehouseLocation: pickDef(fulfillmentLocation, prevEntry?.warehouseLocation),
+            dailyVelocityRaw: pickDef(dailyVelocityRaw, prevEntry?.dailyVelocityRaw),
+            unitsSold30dRaw: pickDef(unitsSold30dRaw, prevEntry?.unitsSold30dRaw),
+            velocityChangeRaw: pickDef(velocityChangeRaw, prevEntry?.velocityChangeRaw),
+            returnRateRaw: pickDef(returnRateRaw, prevEntry?.returnRateRaw),
+          });
+
+          const unitsForHistory = orderId
+            ? orderQty
+            : unitsSold30dRaw !== undefined
+              ? Math.max(0, Math.round(unitsSold30dRaw))
+              : dailyVelocityRaw !== undefined
+                ? Math.max(0, Math.round(dailyVelocityRaw))
+                : 0;
+          const rowRev =
+            orderId && unitPrice !== undefined
+              ? Number((orderQty * unitPrice).toFixed(2))
+              : parseOptionalNum(pickFromNorm(norm, 'gross_revenue', 'revenue'));
+          const rowRetUnits = isReturnedOrder
+            ? orderQty
+            : returnRateRaw !== undefined
+              ? Math.round(unitsForHistory * (returnRateRaw / 100))
+              : 0;
+
+          rawOrderLines.push({
+            sku,
+            saleDate,
+            orderId,
+            orderNumber: orderNumber ?? meta?.orderNumber,
+            orderQty,
+            unitPrice,
+            orderLevelTotal: totalRaw ?? meta?.total,
+            orderShippingAmount: shippingRaw ?? meta?.shipping,
+            orderCurrency: currency ?? meta?.currency,
+            orderStatus,
+            orderedAtIso,
+            slaBreached: false,
+            rowRev,
+            rowRetUnits,
+            unitsForHistory,
+          });
+        }
+
+        if (skippedRows > 0) {
+          console.info(`[shopify_orders] Skipped ${skippedRows} rows with blank Lineitem SKU.`);
+        }
+        if (validSkuRows === 0) {
+          throw new Error(`Shopify orders export contains 0 valid Lineitem SKU rows (${skippedRows} skipped).`);
         }
       }
+    } else {
+      for (let idx = 0; idx < normRows.length; idx++) {
+        const norm = normRows[idx];
+        const skuRaw = pickFromNorm(norm, 'sku', 'seller_sku', 'tsin', 'asin', 'variant_sku', 'product_id');
+        if (!skuRaw) {
+          throw new Error(`Row ${idx + 2} is missing a required SKU column (sku, seller_sku, tsin, asin, variant_sku, or product_id).`);
+        }
+        const sku = String(skuRaw).trim();
+        if (!sku) {
+          throw new Error(`Row ${idx + 2} contains an empty SKU value.`);
+        }
+        validSkuRows++;
+        importedCount++;
 
-      const prevEntry = parsedBySku.get(sku);
-      parsedBySku.set(sku, {
-        sku,
-        rawTitle: pickDef(rawTitle !== undefined ? String(rawTitle).trim() : undefined, prevEntry?.rawTitle),
-        rawCategory: pickDef(rawCategory !== undefined ? String(rawCategory).trim() : undefined, prevEntry?.rawCategory),
-        rawCollection: pickDef(rawCollection !== undefined ? String(rawCollection).trim() : undefined, prevEntry?.rawCollection),
-        rawBrand: pickDef(rawBrand !== undefined ? String(rawBrand).trim() : undefined, prevEntry?.rawBrand),
-        rawGtin: pickDef(rawGtin !== undefined ? String(rawGtin).trim() : undefined, prevEntry?.rawGtin),
-        descriptionChars: pickDef(descriptionChars, prevEntry?.descriptionChars),
-        sellingPrice: pickDef(sellingPrice, prevEntry?.sellingPrice),
-        msrpRaw: pickDef(msrpRaw, prevEntry?.msrpRaw),
-        unitCostRaw: pickDef(unitCostRaw, prevEntry?.unitCostRaw),
-        feePctRaw: pickDef(feePctRaw, prevEntry?.feePctRaw),
-        fulfillmentCostRaw: pickDef(fulfillmentCostRaw, prevEntry?.fulfillmentCostRaw),
-        shippingCostRaw: pickDef(shippingCostRaw, prevEntry?.shippingCostRaw),
-        vatRatePctRaw: pickDef(vatRatePctRaw, prevEntry?.vatRatePctRaw),
-        adCostRaw: pickDef(adCostRaw, prevEntry?.adCostRaw),
-        minMarginPctRaw: pickDef(minMarginPctRaw, prevEntry?.minMarginPctRaw),
-        buyBoxRaw: pickDef(buyBoxRaw, prevEntry?.buyBoxRaw),
-        buyBoxOwnedRaw: pickDef(buyBoxOwnedRaw, prevEntry?.buyBoxOwnedRaw),
-        listingStatus: pickDef(listingStatus, prevEntry?.listingStatus),
-        imageCount: pickDef(imageCount, prevEntry?.imageCount),
-        hasBrandRaw: pickDef(hasBrandRaw, prevEntry?.hasBrandRaw),
-        hasBarcodeRaw: pickDef(hasBarcodeRaw, prevEntry?.hasBarcodeRaw),
-        attrPctRaw: pickDef(attrPctRaw, prevEntry?.attrPctRaw),
-        categoryCompliantRaw: pickDef(categoryCompliantRaw, prevEntry?.categoryCompliantRaw),
-        stockOnHandRaw: pickDef(stockOnHandRaw, prevEntry?.stockOnHandRaw),
-        reservedStockRaw: pickDef(reservedStockRaw, prevEntry?.reservedStockRaw),
-        inboundStockRaw: pickDef(inboundStockRaw, prevEntry?.inboundStockRaw),
-        leadTimeDaysRaw: pickDef(leadTimeDaysRaw, prevEntry?.leadTimeDaysRaw),
-        reorderQtyRaw: pickDef(reorderQtyRaw, prevEntry?.reorderQtyRaw),
-        dailyVelocityRaw: pickDef(dailyVelocityRaw, prevEntry?.dailyVelocityRaw),
-        unitsSold30dRaw: pickDef(unitsSold30dRaw, prevEntry?.unitsSold30dRaw),
-        velocityChangeRaw: pickDef(velocityChangeRaw, prevEntry?.velocityChangeRaw),
-        returnRateRaw: pickDef(returnRateRaw, prevEntry?.returnRateRaw),
-        reviewRatingRaw: pickDef(reviewRatingRaw, prevEntry?.reviewRatingRaw),
-        dispatchSlaRaw: pickDef(dispatchSlaRaw, prevEntry?.dispatchSlaRaw),
-        poFillRateRaw: pickDef(poFillRateRaw, prevEntry?.poFillRateRaw),
-        asnCompliantRaw: pickDef(asnCompliantRaw, prevEntry?.asnCompliantRaw),
-        chargebackRiskRaw: pickDef(chargebackRiskRaw, prevEntry?.chargebackRiskRaw),
-      });
+        const rawTitle = pickFromNorm(norm, 'title', 'product_title', 'name', 'product_name', 'item_name');
+        const rawCategory = pickFromNorm(norm, 'category', 'department', 'product_type', 'vertical');
+        const rawCollection = pickFromNorm(norm, 'collection', 'merch_collection', 'storefront_collection');
+        const rawBrand = pickFromNorm(norm, 'brand', 'brand_name');
+        const rawGtin = pickFromNorm(norm, 'gtin_barcode', 'gtin', 'barcode', 'ean', 'upc');
+        const rawDescChars = parseOptionalNum(pickFromNorm(norm, 'description_chars'));
+        const rawDescText = pickFromNorm(norm, 'description', 'body_html', 'description_html', 'product_description');
+        const descriptionChars =
+          rawDescChars !== undefined
+            ? Math.max(0, Math.round(rawDescChars))
+            : rawDescText !== undefined
+              ? String(rawDescText).trim().length
+              : undefined;
 
-      if (ownsOrders) {
-        const orderIdRaw = pickFromNorm(norm, 'order_id', 'external_order_id');
-        const rawOrderQty = parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units'));
-        const orderQty = rawOrderQty !== undefined ? Math.max(0, Math.round(rawOrderQty)) : 0;
-        const unitPrice = parseOptionalNum(pickFromNorm(norm, 'unit_price', 'item_price'));
-        const grossAmount = parseOptionalNum(pickFromNorm(norm, 'gross_amount', 'order_total', 'total_amount', 'revenue'));
-        const slaBreached =
-          parseOptionalBool(pickFromNorm(norm, 'sla_breached', 'late_dispatch')) ??
-          (dispatchSlaRaw !== undefined ? dispatchSlaRaw > 4 : false);
-        const unitsForHistory = orderIdRaw
-          ? orderQty
-          : unitsSold30dRaw !== undefined
-            ? Math.max(0, Math.round(unitsSold30dRaw))
-            : dailyVelocityRaw !== undefined
-              ? Math.max(0, Math.round(dailyVelocityRaw))
-              : 0;
-        const rowRev = parseOptionalNum(pickFromNorm(norm, 'gross_revenue', 'revenue', 'gross_amount'));
-        const rowRetUnits =
-          parseOptionalNum(pickFromNorm(norm, 'returned_units', 'returns')) ??
-          (returnRateRaw !== undefined ? Math.round(unitsForHistory * (returnRateRaw / 100)) : 0);
+        const sellingPriceRaw = parseOptionalNum(pickFromNorm(norm, 'selling_price', 'price', 'offer_price', 'retail_price'));
+        const sellingPrice = sellingPriceRaw !== undefined && sellingPriceRaw > 0 ? sellingPriceRaw : undefined;
+        const msrpRaw = parseOptionalNum(pickFromNorm(norm, 'msrp', 'rrp', 'list_price'));
+        const unitCostRaw = parseOptionalNum(pickFromNorm(norm, 'unit_cost', 'cost', 'cost_price', 'cogs', 'landed_cost'));
+        const feePctRaw = parseOptionalNum(pickFromNorm(norm, 'marketplace_fee_pct', 'fee_pct', 'commission_pct'));
+        const fulfillmentCostRaw = parseOptionalNum(pickFromNorm(norm, 'fulfillment_cost', 'pick_pack_cost'));
+        const shippingCostRaw = parseOptionalNum(pickFromNorm(norm, 'shipping_cost', 'courier_cost'));
+        const vatRatePctRaw = parseOptionalNum(pickFromNorm(norm, 'vat_rate_pct', 'vat_pct'));
+        const adCostRaw = parseOptionalNum(pickFromNorm(norm, 'ad_cost_per_unit', 'ad_cost'));
+        const minMarginPctRaw = parseOptionalNum(pickFromNorm(norm, 'min_margin_pct', 'margin_floor_pct'));
 
-        rawOrderLines.push({
+        const buyBoxRaw = parseOptionalNum(pickFromNorm(norm, 'buy_box_price', 'buybox_price', 'competitor_price', 'lowest_offer'));
+        const buyBoxOwnedRaw = parseOptionalBool(pickFromNorm(norm, 'buy_box_owned', 'owns_buy_box', 'buybox_won'));
+        const listingStatus = parseListingStatus(pickFromNorm(norm, 'listing_status', 'offer_status', 'status', 'state'));
+        const imageCount = parseImageCount(pickFromNorm(norm, 'image_count', 'images', 'num_images'));
+        const hasBrandRaw = parseOptionalBool(pickFromNorm(norm, 'has_brand_attribute', 'has_brand', 'brand_ok'));
+        const hasBarcodeRaw = parseOptionalBool(pickFromNorm(norm, 'has_barcode_gtin', 'has_gtin', 'has_ean', 'barcode_ok'));
+        const attrPctRaw = parseOptionalNum(pickFromNorm(norm, 'attribute_completion_pct', 'completeness_pct'));
+        const categoryCompliantRaw = parseOptionalBool(pickFromNorm(norm, 'category_compliant', 'compliance_ok'));
+
+        const stockOnHandRaw = parseOptionalNum(pickFromNorm(norm, 'stock_on_hand', 'stock', 'current_stock', 'inventory', 'qty', 'available'));
+        const reservedStockRaw = parseOptionalNum(pickFromNorm(norm, 'reserved_stock', 'reserved'));
+        const inboundStockRaw = parseOptionalNum(pickFromNorm(norm, 'inbound_stock', 'inbound', 'on_order', 'po_qty'));
+        const leadTimeDaysRaw = parseOptionalNum(pickFromNorm(norm, 'lead_time_days', 'lead_time', 'replenishment_days'));
+        const reorderQtyRaw = parseOptionalNum(pickFromNorm(norm, 'recommended_reorder_qty', 'reorder_qty'));
+
+        const dailyVelocityRaw = parseOptionalNum(pickFromNorm(norm, 'daily_velocity', 'velocity', 'avg_daily_sales', 'units_per_day'));
+        const unitsSold30dRaw = parseOptionalNum(pickFromNorm(norm, 'units_sold_30d', 'sales_30d', 'monthly_units', 'orders_30d'));
+        const velocityChangeRaw = parseOptionalNum(pickFromNorm(norm, 'velocity_change_14d_pct', 'velocity_change'));
+        const returnRateRaw = parseOptionalNum(pickFromNorm(norm, 'return_rate_pct', 'returns_pct', 'return_rate'));
+        const reviewRatingRaw = parseOptionalNum(pickFromNorm(norm, 'review_rating', 'rating'));
+        const dispatchSlaRaw = parseOptionalNum(pickFromNorm(norm, 'dispatch_sla_breach_pct', 'late_dispatch_pct'));
+
+        const poFillRateRaw = parseOptionalNum(pickFromNorm(norm, 'po_fill_rate_pct', 'fill_rate_pct'));
+        const asnCompliantRaw = parseOptionalBool(pickFromNorm(norm, 'asn_compliance_ok', 'asn_ok'));
+        const chargebackRiskRaw = parseOptionalNum(pickFromNorm(norm, 'chargeback_risk_amount', 'chargeback_risk'));
+
+        const saleDateRaw = ownsOrders ? pickFromNorm(norm, 'sale_date', 'order_date', 'ordered_at', 'date') : undefined;
+        let parsedSaleDateMs: number | null = null;
+        let saleDate = todayDate;
+        let orderedAtIso = nowIso;
+        if (saleDateRaw) {
+          const parsedDate = new Date(String(saleDateRaw));
+          if (!Number.isNaN(parsedDate.getTime())) {
+            parsedSaleDateMs = Date.UTC(parsedDate.getUTCFullYear(), parsedDate.getUTCMonth(), parsedDate.getUTCDate());
+            saleDate = parsedDate.toISOString().slice(0, 10);
+            orderedAtIso = parsedDate.toISOString();
+          }
+        }
+
+        if (slotKind === 'orders') {
+          const orderIdRaw = pickFromNorm(norm, 'order_id', 'external_order_id');
+          const lineQty = parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units'));
+          if (orderIdRaw && lineQty !== undefined) {
+            const prevAgg = orderVelocityAgg.get(sku) ?? {
+              unitsFromLines: 0,
+              hasLineQty: false,
+              minDateMs: null,
+              maxDateMs: null,
+            };
+            prevAgg.unitsFromLines += Math.max(0, Math.round(lineQty));
+            prevAgg.hasLineQty = true;
+            if (parsedSaleDateMs !== null) {
+              prevAgg.minDateMs = prevAgg.minDateMs === null ? parsedSaleDateMs : Math.min(prevAgg.minDateMs, parsedSaleDateMs);
+              prevAgg.maxDateMs = prevAgg.maxDateMs === null ? parsedSaleDateMs : Math.max(prevAgg.maxDateMs, parsedSaleDateMs);
+            }
+            orderVelocityAgg.set(sku, prevAgg);
+          }
+        }
+
+        const prevEntry = parsedBySku.get(sku);
+        parsedBySku.set(sku, {
           sku,
-          saleDate,
-          orderId: orderIdRaw ? String(orderIdRaw).trim() : undefined,
-          orderQty,
-          unitPrice,
-          grossAmount,
-          orderedAtIso,
-          slaBreached,
-          rowRev,
-          rowRetUnits,
-          unitsForHistory,
+          rawTitle: pickDef(rawTitle !== undefined ? String(rawTitle).trim() : undefined, prevEntry?.rawTitle),
+          rawCategory: pickDef(rawCategory !== undefined ? String(rawCategory).trim() : undefined, prevEntry?.rawCategory),
+          rawCollection: pickDef(rawCollection !== undefined ? String(rawCollection).trim() : undefined, prevEntry?.rawCollection),
+          rawBrand: pickDef(rawBrand !== undefined ? String(rawBrand).trim() : undefined, prevEntry?.rawBrand),
+          rawGtin: pickDef(rawGtin !== undefined ? String(rawGtin).trim() : undefined, prevEntry?.rawGtin),
+          descriptionChars: pickDef(descriptionChars, prevEntry?.descriptionChars),
+          sellingPrice: pickDef(sellingPrice, prevEntry?.sellingPrice),
+          msrpRaw: pickDef(msrpRaw, prevEntry?.msrpRaw),
+          unitCostRaw: pickDef(unitCostRaw, prevEntry?.unitCostRaw),
+          feePctRaw: pickDef(feePctRaw, prevEntry?.feePctRaw),
+          fulfillmentCostRaw: pickDef(fulfillmentCostRaw, prevEntry?.fulfillmentCostRaw),
+          shippingCostRaw: pickDef(shippingCostRaw, prevEntry?.shippingCostRaw),
+          vatRatePctRaw: pickDef(vatRatePctRaw, prevEntry?.vatRatePctRaw),
+          adCostRaw: pickDef(adCostRaw, prevEntry?.adCostRaw),
+          minMarginPctRaw: pickDef(minMarginPctRaw, prevEntry?.minMarginPctRaw),
+          buyBoxRaw: pickDef(buyBoxRaw, prevEntry?.buyBoxRaw),
+          buyBoxOwnedRaw: pickDef(buyBoxOwnedRaw, prevEntry?.buyBoxOwnedRaw),
+          listingStatus: pickDef(listingStatus, prevEntry?.listingStatus),
+          imageCount: pickDef(imageCount, prevEntry?.imageCount),
+          hasBrandRaw: pickDef(hasBrandRaw, prevEntry?.hasBrandRaw),
+          hasBarcodeRaw: pickDef(hasBarcodeRaw, prevEntry?.hasBarcodeRaw),
+          attrPctRaw: pickDef(attrPctRaw, prevEntry?.attrPctRaw),
+          categoryCompliantRaw: pickDef(categoryCompliantRaw, prevEntry?.categoryCompliantRaw),
+          stockOnHandRaw: pickDef(stockOnHandRaw, prevEntry?.stockOnHandRaw),
+          reservedStockRaw: pickDef(reservedStockRaw, prevEntry?.reservedStockRaw),
+          inboundStockRaw: pickDef(inboundStockRaw, prevEntry?.inboundStockRaw),
+          leadTimeDaysRaw: pickDef(leadTimeDaysRaw, prevEntry?.leadTimeDaysRaw),
+          reorderQtyRaw: pickDef(reorderQtyRaw, prevEntry?.reorderQtyRaw),
+          dailyVelocityRaw: pickDef(dailyVelocityRaw, prevEntry?.dailyVelocityRaw),
+          unitsSold30dRaw: pickDef(unitsSold30dRaw, prevEntry?.unitsSold30dRaw),
+          velocityChangeRaw: pickDef(velocityChangeRaw, prevEntry?.velocityChangeRaw),
+          returnRateRaw: pickDef(returnRateRaw, prevEntry?.returnRateRaw),
+          reviewRatingRaw: pickDef(reviewRatingRaw, prevEntry?.reviewRatingRaw),
+          dispatchSlaRaw: pickDef(dispatchSlaRaw, prevEntry?.dispatchSlaRaw),
+          poFillRateRaw: pickDef(poFillRateRaw, prevEntry?.poFillRateRaw),
+          asnCompliantRaw: pickDef(asnCompliantRaw, prevEntry?.asnCompliantRaw),
+          chargebackRiskRaw: pickDef(chargebackRiskRaw, prevEntry?.chargebackRiskRaw),
         });
+
+        if (ownsOrders) {
+          const orderIdRaw = pickFromNorm(norm, 'order_id', 'external_order_id');
+          const rawOrderQty = parseOptionalNum(pickFromNorm(norm, 'order_qty', 'quantity', 'units'));
+          const orderQty = rawOrderQty !== undefined ? Math.max(0, Math.round(rawOrderQty)) : 0;
+          const unitPrice = parseOptionalNum(pickFromNorm(norm, 'unit_price', 'item_price'));
+          const grossAmount = parseOptionalNum(pickFromNorm(norm, 'gross_amount', 'order_total', 'total_amount', 'revenue'));
+          const slaBreached =
+            parseOptionalBool(pickFromNorm(norm, 'sla_breached', 'late_dispatch')) ??
+            (dispatchSlaRaw !== undefined ? dispatchSlaRaw > 4 : false);
+          const unitsForHistory = orderIdRaw
+            ? orderQty
+            : unitsSold30dRaw !== undefined
+              ? Math.max(0, Math.round(unitsSold30dRaw))
+              : dailyVelocityRaw !== undefined
+                ? Math.max(0, Math.round(dailyVelocityRaw))
+                : 0;
+          const rowRev = parseOptionalNum(pickFromNorm(norm, 'gross_revenue', 'revenue', 'gross_amount'));
+          const rowRetUnits =
+            parseOptionalNum(pickFromNorm(norm, 'returned_units', 'returns')) ??
+            (returnRateRaw !== undefined ? Math.round(unitsForHistory * (returnRateRaw / 100)) : 0);
+
+          rawOrderLines.push({
+            sku,
+            saleDate,
+            orderId: orderIdRaw ? String(orderIdRaw).trim() : undefined,
+            orderQty,
+            unitPrice,
+            grossAmount,
+            orderedAtIso,
+            slaBreached,
+            rowRev,
+            rowRetUnits,
+            unitsForHistory,
+          });
+        }
       }
     }
 
@@ -1162,6 +1625,7 @@ export async function processMarketplaceUpload(params: {
         { product_channel_id: string; sale_date: string; units_sold: number; gross_revenue: number; returned_units: number }
       >();
 
+      const orderHasExplicitTotal = new Set<string>();
       for (const line of rawOrderLines) {
         const pc = channelBySku.get(line.sku);
         if (!pc) continue;
@@ -1173,18 +1637,32 @@ export async function processMarketplaceUpload(params: {
           const lineTotal = line.grossAmount ?? Number((line.orderQty * unitPriceForOrder).toFixed(2));
           const prevOrd = orderMap.get(line.orderId);
           if (!prevOrd) {
+            const initialGross =
+              line.orderLevelTotal !== undefined ? Math.max(0, line.orderLevelTotal) : Math.max(0, lineTotal);
+            if (line.orderLevelTotal !== undefined) {
+              orderHasExplicitTotal.add(line.orderId);
+            }
             orderMap.set(line.orderId, {
               workspace_id: workspaceId,
               channel,
               external_order_id: line.orderId,
-              order_status: 'fulfilled',
-              gross_amount: Math.max(0, lineTotal),
+              order_status: line.orderStatus ?? 'fulfilled',
+              currency: line.orderCurrency ?? 'ZAR',
+              gross_amount: initialGross,
+              shipping_amount: line.orderShippingAmount !== undefined ? Math.max(0, line.orderShippingAmount) : 0,
               ordered_at: line.orderedAtIso,
               sla_breached: line.slaBreached,
               upload_id: uploadId,
             });
           } else {
-            prevOrd.gross_amount = Number((Number(prevOrd.gross_amount) + Math.max(0, lineTotal)).toFixed(2));
+            if (line.orderLevelTotal !== undefined) {
+              if (!orderHasExplicitTotal.has(line.orderId)) {
+                prevOrd.gross_amount = Math.max(0, line.orderLevelTotal);
+                orderHasExplicitTotal.add(line.orderId);
+              }
+            } else if (!orderHasExplicitTotal.has(line.orderId)) {
+              prevOrd.gross_amount = Number((Number(prevOrd.gross_amount) + Math.max(0, lineTotal)).toFixed(2));
+            }
             prevOrd.sla_breached = Boolean(prevOrd.sla_breached) || line.slaBreached;
           }
         }
@@ -1198,7 +1676,7 @@ export async function processMarketplaceUpload(params: {
             gross_revenue: 0,
             returned_units: 0,
           };
-          const rev = line.rowRev ?? Number((line.unitsForHistory * effectiveSellingPrice).toFixed(2));
+          const rev = line.rowRev ?? Number((line.unitsForHistory * unitPriceForOrder).toFixed(2));
           prevHist.units_sold += line.unitsForHistory;
           prevHist.gross_revenue = Number((prevHist.gross_revenue + Math.max(0, rev)).toFixed(2));
           prevHist.returned_units += Math.max(0, Math.round(line.rowRetUnits ?? 0));
@@ -1333,6 +1811,9 @@ export async function processMarketplaceUpload(params: {
       uploadId,
       channel,
       slotId,
+      processedRows,
+      skippedRows,
+      failedRows,
       recordsImported: importedCount,
       readinessScore: readiness,
       affectedSkusCount: affectedSkus.length,
@@ -2739,12 +3220,15 @@ export async function executeVerifiedMarketplaceUpload(params: {
     actor_email: auth.email,
     action_type: 'upload_processed',
     target_email: null,
-    details: `Processed ${channel} (${slotId}) upload "${fileName}" (${result.recordsImported} rows; queued async analysis for ${result.affectedSkusCount} SKUs)`,
+    details: `Processed ${channel} (${slotId}) upload "${fileName}" (${result.recordsImported} rows imported, ${result.skippedRows} skipped; queued async analysis for ${result.affectedSkusCount} SKUs)`,
     metadata: {
       channel,
       slotId,
       uploadId,
       storagePath,
+      processedRows: result.processedRows,
+      skippedRows: result.skippedRows,
+      failedRows: result.failedRows,
       recordsImported: result.recordsImported,
       affectedSkusCount: result.affectedSkusCount,
       analysisJobId: result.analysisJobId,
