@@ -8,6 +8,7 @@ import {
   MAX_UPLOAD_BYTES,
   requireWorkspaceAuth,
   ResponseError,
+  runInBatches,
 } from './supabase.ts';
 
 export type MarketplaceChannel =
@@ -84,52 +85,120 @@ export function getSlotOwnershipKind(slotId: string): SlotOwnershipKind {
   return 'vendor_edi';
 }
 
-function parseCsvText(csvText: string): Record<string, string>[] {
-  const rows: string[][] = [];
-  let currentField = '';
-  let currentRow: string[] = [];
-  let inQuotes = false;
+function normalizeColumnName(name: string): string {
+  return name.trim().toLowerCase().replace(/[\s-]+/g, '_');
+}
 
-  for (let i = 0; i < csvText.length; i++) {
-    const ch = csvText[i];
-    const next = csvText[i + 1];
-    if (inQuotes) {
-      if (ch === '"' && next === '"') {
-        currentField += '"';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        currentField += ch;
+function parseCsvToNormalizedRows(csvText: string): Record<string, unknown>[] {
+  const len = csvText.length;
+  const rows: Record<string, unknown>[] = [];
+  let normHeaders: string[] | null = null;
+  let colIdx = 0;
+  let currentRowObj: Record<string, unknown> = {};
+  let rawRow: string[] = [];
+  let hasNonEmpty = false;
+
+  let inQuotes = false;
+  let fieldStart = 0;
+  let quoteBuf: string[] | null = null;
+
+  const finalizeField = (endIdx: number): string => {
+    const slice = csvText.slice(fieldStart, endIdx);
+    const val = quoteBuf ? quoteBuf.join('') + slice : slice;
+    quoteBuf = null;
+    return val.trim();
+  };
+
+  const commitField = (endIdx: number) => {
+    const val = finalizeField(endIdx);
+    if (val.length > 0) hasNonEmpty = true;
+    if (!normHeaders) {
+      rawRow.push(val);
+    } else if (colIdx < normHeaders.length) {
+      const key = normHeaders[colIdx];
+      if (key && val.length > 0) currentRowObj[key] = val;
+    }
+    colIdx++;
+  };
+
+  const commitRow = () => {
+    if (!normHeaders) {
+      if (hasNonEmpty) {
+        normHeaders = rawRow.map((h) => normalizeColumnName(h));
       }
-    } else if (ch === '"') {
+      rawRow = [];
+    } else if (hasNonEmpty) {
+      rows.push(currentRowObj);
+      currentRowObj = {};
+    }
+    colIdx = 0;
+    hasNonEmpty = false;
+  };
+
+  for (let i = 0; i < len; i++) {
+    const ch = csvText.charCodeAt(i);
+    if (inQuotes) {
+      if (ch === 34) {
+        // '"'
+        if (i + 1 < len && csvText.charCodeAt(i + 1) === 34) {
+          if (!quoteBuf) quoteBuf = [];
+          quoteBuf.push(csvText.slice(fieldStart, i), '"');
+          i++;
+          fieldStart = i + 1;
+        } else {
+          if (!quoteBuf) quoteBuf = [];
+          quoteBuf.push(csvText.slice(fieldStart, i));
+          inQuotes = false;
+          fieldStart = i + 1;
+        }
+      }
+    } else if (ch === 34) {
       inQuotes = true;
-    } else if (ch === ',') {
-      currentRow.push(currentField.trim());
-      currentField = '';
-    } else if (ch === '\n' || ch === '\r') {
-      if (ch === '\r' && next === '\n') i++;
-      currentRow.push(currentField.trim());
-      if (currentRow.some((cell) => cell.length > 0)) rows.push(currentRow);
-      currentRow = [];
-      currentField = '';
-    } else {
-      currentField += ch;
+      fieldStart = i + 1;
+    } else if (ch === 44) {
+      // ','
+      commitField(i);
+      fieldStart = i + 1;
+    } else if (ch === 10 || ch === 13) {
+      // '\n' or '\r'
+      commitField(i);
+      if (ch === 13 && i + 1 < len && csvText.charCodeAt(i + 1) === 10) i++;
+      commitRow();
+      fieldStart = i + 1;
     }
   }
-  if (currentField.length > 0 || currentRow.length > 0) {
-    currentRow.push(currentField.trim());
-    if (currentRow.some((cell) => cell.length > 0)) rows.push(currentRow);
+
+  if (fieldStart <= len && (colIdx > 0 || fieldStart < len || quoteBuf !== null)) {
+    commitField(len);
+    commitRow();
   }
-  if (rows.length < 2) return [];
-  const headers = rows[0].map((h) => h.trim());
-  return rows.slice(1).map((row) => {
-    const obj: Record<string, string> = {};
-    headers.forEach((h, idx) => {
-      if (h) obj[h] = row[idx] ?? '';
-    });
-    return obj;
-  });
+
+  return rows;
+}
+
+function normalizeJsonRows(rawRows: Record<string, unknown>[]): Record<string, unknown>[] {
+  const keyCache = new Map<string, string>();
+  const out = new Array<Record<string, unknown>>(rawRows.length);
+  for (let i = 0; i < rawRows.length; i++) {
+    const row = rawRows[i];
+    const norm: Record<string, unknown> = {};
+    for (const k in row) {
+      if (!Object.prototype.hasOwnProperty.call(row, k)) continue;
+      let nk = keyCache.get(k);
+      if (nk === undefined) {
+        nk = normalizeColumnName(k);
+        keyCache.set(k, nk);
+      }
+      if (nk) {
+        const v = row[k];
+        if (v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '')) {
+          norm[nk] = v;
+        }
+      }
+    }
+    out[i] = norm;
+  }
+  return out;
 }
 
 function parseOptionalNum(v: unknown): number | undefined {
@@ -189,19 +258,10 @@ function normalizeMatchKey(title: string): string {
   return key || title.toLowerCase().trim() || 'sku';
 }
 
-function buildNormalizedRow(row: Record<string, unknown>): Record<string, unknown> {
-  const map: Record<string, unknown> = {};
-  for (const [k, val] of Object.entries(row)) {
-    const normKey = k.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    if (normKey) map[normKey] = val;
-  }
-  return map;
-}
-
 function pickFromNorm(normRow: Record<string, unknown>, ...keys: string[]): unknown {
-  for (const k of keys) {
-    const v = normRow[k];
-    if (v !== undefined && v !== null && String(v).trim() !== '') return v;
+  for (let i = 0; i < keys.length; i++) {
+    const v = normRow[keys[i]];
+    if (v !== undefined) return v;
   }
   return undefined;
 }
@@ -357,63 +417,22 @@ export async function processMarketplaceUpload(params: {
     }
 
     const rawText = await blob.text();
-    const rawRows: Record<string, unknown>[] =
+    const normRows: Record<string, unknown>[] =
       fileFormat === 'json'
         ? (() => {
             const parsed = JSON.parse(rawText);
-            return Array.isArray(parsed) ? parsed : [parsed];
+            const arr = (Array.isArray(parsed) ? parsed : [parsed]) as Record<string, unknown>[];
+            return normalizeJsonRows(arr);
           })()
-        : parseCsvText(rawText);
+        : parseCsvToNormalizedRows(rawText);
 
-    if (rawRows.length === 0) {
+    if (normRows.length === 0) {
       throw new Error('Uploaded file contains zero parsable SKU rows.');
     }
 
     const nowIso = new Date().toISOString();
     const todayDate = nowIso.slice(0, 10);
     const slotKind = getSlotOwnershipKind(slotId);
-
-    // Paginated preload so 1,000 - 10,000+ SKU workspaces never silently truncate at 1,000 rows
-    const [existingProds, existingChannels, existingSnaps] = await Promise.all([
-      fetchAllPaged<ExistingProductRow>((from, to) =>
-        adminClient
-          .from('products')
-          .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
-          .eq('workspace_id', workspaceId)
-          .range(from, to),
-      ),
-      fetchAllPaged<ExistingProductChannelRow>((from, to) =>
-        adminClient
-          .from('product_channels')
-          .select(PC_SELECT_COLUMNS)
-          .eq('workspace_id', workspaceId)
-          .eq('channel', channel)
-          .range(from, to),
-      ),
-      fetchAllPaged<ExistingSnapshotRow>((from, to) =>
-        adminClient
-          .from('inventory_snapshots')
-          .select(SNAP_SELECT_COLUMNS)
-          .eq('workspace_id', workspaceId)
-          .eq('is_current', true)
-          .range(from, to),
-      ),
-    ]);
-
-    const productBySku = new Map<string, ExistingProductRow>();
-    for (const p of existingProds) {
-      productBySku.set(String(p.master_sku), p);
-    }
-
-    const channelBySku = new Map<string, ExistingProductChannelRow>();
-    for (const pc of existingChannels) {
-      channelBySku.set(String(pc.channel_sku), pc);
-    }
-
-    const snapByChannelId = new Map<string, ExistingSnapshotRow>();
-    for (const s of existingSnaps) {
-      snapByChannelId.set(String(s.product_channel_id), s);
-    }
 
     const ownsCatalogMetadata = slotKind === 'products' || slotKind === 'vendor_edi';
     const ownsPricing = slotKind === 'products' || slotKind === 'pricing' || slotKind === 'vendor_edi';
@@ -485,8 +504,8 @@ export async function processMarketplaceUpload(params: {
 
     let importedCount = 0;
 
-    for (let idx = 0; idx < rawRows.length; idx++) {
-      const norm = buildNormalizedRow(rawRows[idx]);
+    for (let idx = 0; idx < normRows.length; idx++) {
+      const norm = normRows[idx];
       const skuRaw = pickFromNorm(norm, 'sku', 'seller_sku', 'tsin', 'asin', 'variant_sku', 'product_id');
       if (!skuRaw) {
         throw new Error(`Row ${idx + 2} is missing a required SKU column (sku, seller_sku, tsin, asin, variant_sku, or product_id).`);
@@ -661,6 +680,65 @@ export async function processMarketplaceUpload(params: {
     }
 
     // ------------------------------------------------------------------------
+    // STEP 0: SCOPED AFFECTED-SKU PRELOADS (ZERO FULL-WORKSPACE SCANS)
+    // ------------------------------------------------------------------------
+    const affectedSkus = Array.from(parsedBySku.keys());
+    const skuChunks = chunkArray(affectedSkus, 500);
+
+    const [prodGroups, channelGroups] = await Promise.all([
+      runInBatches(skuChunks, 5, async (chunk) => {
+        const { data, error } = await adminClient
+          .from('products')
+          .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
+          .eq('workspace_id', workspaceId)
+          .in('master_sku', chunk);
+        if (error) throw error;
+        return (data ?? []) as ExistingProductRow[];
+      }),
+      runInBatches(skuChunks, 5, async (chunk) => {
+        const { data, error } = await adminClient
+          .from('product_channels')
+          .select(PC_SELECT_COLUMNS)
+          .eq('workspace_id', workspaceId)
+          .eq('channel', channel)
+          .in('channel_sku', chunk);
+        if (error) throw error;
+        return (data ?? []) as ExistingProductChannelRow[];
+      }),
+    ]);
+
+    const existingProds = prodGroups.flat();
+    const existingChannels = channelGroups.flat();
+    const existingPcIds = existingChannels.map((pc) => pc.id);
+
+    const snapGroups = await runInBatches(chunkArray(existingPcIds, 500), 5, async (chunk) => {
+      const { data, error } = await adminClient
+        .from('inventory_snapshots')
+        .select(SNAP_SELECT_COLUMNS)
+        .eq('workspace_id', workspaceId)
+        .eq('is_current', true)
+        .in('product_channel_id', chunk);
+      if (error) throw error;
+      return (data ?? []) as ExistingSnapshotRow[];
+    });
+    const existingSnaps = snapGroups.flat();
+
+    const productBySku = new Map<string, ExistingProductRow>();
+    for (const p of existingProds) {
+      productBySku.set(String(p.master_sku), p);
+    }
+
+    const channelBySku = new Map<string, ExistingProductChannelRow>();
+    for (const pc of existingChannels) {
+      channelBySku.set(String(pc.channel_sku), pc);
+    }
+
+    const snapByChannelId = new Map<string, ExistingSnapshotRow>();
+    for (const s of existingSnaps) {
+      snapByChannelId.set(String(s.product_channel_id), s);
+    }
+
+    // ------------------------------------------------------------------------
     // STEP 1: BULK UPSERT `products` (NON-DESTRUCTIVE CROSS-CHANNEL PROTECTION)
     // ------------------------------------------------------------------------
     // Channel B must NEVER overwrite Channel A's master product metadata; only insert missing SKUs or fill NULL master fields.
@@ -729,14 +807,17 @@ export async function processMarketplaceUpload(params: {
       }
     }
 
-    for (const chunk of chunkArray(productUpserts, 250)) {
+    const upsertedProdPages = await runInBatches(chunkArray(productUpserts, 500), 5, async (chunk) => {
       const { data: upsertedProds, error: pErr } = await adminClient
         .from('products')
         .upsert(chunk, { onConflict: 'workspace_id,master_sku' })
         .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost');
       if (pErr) throw pErr;
-      for (const p of upsertedProds ?? []) {
-        productBySku.set(String(p.master_sku), p as ExistingProductRow);
+      return (upsertedProds ?? []) as ExistingProductRow[];
+    });
+    for (const upsertedProds of upsertedProdPages) {
+      for (const p of upsertedProds) {
+        productBySku.set(String(p.master_sku), p);
       }
     }
 
@@ -943,14 +1024,17 @@ export async function processMarketplaceUpload(params: {
       }
     }
 
-    for (const chunk of chunkArray(pcUpserts, 250)) {
+    const upsertedPcPages = await runInBatches(chunkArray(pcUpserts, 500), 5, async (chunk) => {
       const { data: upsertedPcs, error: pcErr } = await adminClient
         .from('product_channels')
         .upsert(chunk, { onConflict: 'workspace_id,channel,channel_sku' })
         .select(PC_SELECT_COLUMNS);
       if (pcErr) throw pcErr;
-      for (const pc of upsertedPcs ?? []) {
-        channelBySku.set(String(pc.channel_sku), pc as ExistingProductChannelRow);
+      return (upsertedPcs ?? []) as ExistingProductChannelRow[];
+    });
+    for (const upsertedPcs of upsertedPcPages) {
+      for (const pc of upsertedPcs) {
+        channelBySku.set(String(pc.channel_sku), pc);
       }
     }
 
@@ -1053,19 +1137,20 @@ export async function processMarketplaceUpload(params: {
       }
     }
 
-    for (const chunk of chunkArray(snapIdsToDeactivate, 250)) {
-      const { error: deactErr } = await adminClient
-        .from('inventory_snapshots')
-        .update({ is_current: false })
-        .eq('workspace_id', workspaceId)
-        .in('id', chunk);
-      if (deactErr) throw deactErr;
+    if (snapIdsToDeactivate.length > 0) {
+      await runInBatches(chunkArray(snapIdsToDeactivate, 2500), 4, async (idChunk) => {
+        const { error: deactErr } = await adminClient.rpc('deactivate_inventory_snapshots_batch', {
+          p_workspace_id: workspaceId,
+          p_snapshot_ids: idChunk,
+        });
+        if (deactErr) throw deactErr;
+      });
     }
 
-    for (const chunk of chunkArray(newSnapshots, 250)) {
+    await runInBatches(chunkArray(newSnapshots, 500), 5, async (chunk) => {
       const { error: snapInsErr } = await adminClient.from('inventory_snapshots').insert(chunk);
       if (snapInsErr) throw snapInsErr;
-    }
+    });
 
     // ------------------------------------------------------------------------
     // STEP 4: BULK ORDERS, ORDER ITEMS & SALES HISTORY (OWNED BY ORDERS SLOTS)
@@ -1122,27 +1207,33 @@ export async function processMarketplaceUpload(params: {
       }
 
       const orderIdByExternal = new Map<string, string>();
-      for (const chunk of chunkArray(Array.from(orderMap.values()), 250)) {
-        const { data: upsertedOrds, error: ordErr } = await adminClient
-          .from('orders')
-          .upsert(chunk, { onConflict: 'workspace_id,channel,external_order_id' })
-          .select('id, external_order_id');
-        if (ordErr) throw ordErr;
-        for (const o of upsertedOrds ?? []) {
+      const upsertedOrderPages = await runInBatches(
+        chunkArray(Array.from(orderMap.values()), 500),
+        5,
+        async (chunk) => {
+          const { data: upsertedOrds, error: ordErr } = await adminClient
+            .from('orders')
+            .upsert(chunk, { onConflict: 'workspace_id,channel,external_order_id' })
+            .select('id, external_order_id');
+          if (ordErr) throw ordErr;
+          return upsertedOrds ?? [];
+        },
+      );
+      for (const upsertedOrds of upsertedOrderPages) {
+        for (const o of upsertedOrds) {
           orderIdByExternal.set(String(o.external_order_id), String(o.id));
         }
       }
 
       if (orderIdByExternal.size > 0) {
         const ordUuids = Array.from(orderIdByExternal.values());
-        for (const chunk of chunkArray(ordUuids, 250)) {
-          const { error: delItemsErr } = await adminClient
-            .from('order_items')
-            .delete()
-            .eq('workspace_id', workspaceId)
-            .in('order_id', chunk);
+        await runInBatches(chunkArray(ordUuids, 2500), 4, async (idChunk) => {
+          const { error: delItemsErr } = await adminClient.rpc('delete_order_items_by_orders_batch', {
+            p_workspace_id: workspaceId,
+            p_order_ids: idChunk,
+          });
           if (delItemsErr) throw delItemsErr;
-        }
+        });
 
         const itemRows: Record<string, unknown>[] = [];
         for (const line of rawOrderLines) {
@@ -1163,10 +1254,10 @@ export async function processMarketplaceUpload(params: {
           });
         }
 
-        for (const chunk of chunkArray(itemRows, 250)) {
+        await runInBatches(chunkArray(itemRows, 500), 5, async (chunk) => {
           const { error: insItemsErr } = await adminClient.from('order_items').insert(chunk);
           if (insItemsErr) throw insItemsErr;
-        }
+        });
       }
 
       if (salesAggMap.size > 0) {
@@ -1179,12 +1270,12 @@ export async function processMarketplaceUpload(params: {
           returned_units: s.returned_units,
           upload_id: uploadId,
         }));
-        for (const chunk of chunkArray(salesRows, 250)) {
+        await runInBatches(chunkArray(salesRows, 500), 5, async (chunk) => {
           const { error: salesErr } = await adminClient
             .from('sales_history')
             .upsert(chunk, { onConflict: 'workspace_id,product_channel_id,sale_date' });
           if (salesErr) throw salesErr;
-        }
+        });
       }
     }
 
@@ -1212,16 +1303,31 @@ export async function processMarketplaceUpload(params: {
         records_imported: importedCount,
         readiness_score: readiness,
         processed_at: nowIso,
+        analysis_status: 'pending',
+        affected_skus_count: affectedSkus.length,
+        analysis_error: null,
       })
       .eq('id', uploadId)
       .eq('workspace_id', workspaceId);
     if (doneErr) throw doneErr;
 
-    const warRoomResult = await rebuildWorkspaceWarRoom(adminClient, workspaceId, {
-      uploadedChannel: channel,
-      userId,
-      affectedSkus: Array.from(parsedBySku.keys()),
-    });
+    // Split ingestion from War Room regeneration: enqueue async analysis job for affected SKUs only
+    const { data: jobRow, error: jobErr } = await adminClient
+      .from('workspace_analysis_jobs')
+      .insert({
+        workspace_id: workspaceId,
+        upload_id: uploadId,
+        requested_by: userId,
+        channel,
+        slot_id: slotId,
+        affected_skus: affectedSkus,
+        total_skus: affectedSkus.length,
+        processed_skus: 0,
+        status: 'pending',
+      })
+      .select('id')
+      .single();
+    if (jobErr || !jobRow) throw jobErr ?? new Error('Failed to queue async War Room analysis job.');
 
     return {
       uploadId,
@@ -1229,7 +1335,9 @@ export async function processMarketplaceUpload(params: {
       slotId,
       recordsImported: importedCount,
       readinessScore: readiness,
-      warRoom: warRoomResult,
+      affectedSkusCount: affectedSkus.length,
+      analysisJobId: String(jobRow.id),
+      analysisStatus: 'pending' as const,
     };
   } catch (err) {
     await adminClient
@@ -1321,7 +1429,12 @@ function buildEdgePlaybook(
 export async function rebuildWorkspaceWarRoom(
   adminClient: SupabaseClient,
   workspaceId: string,
-  options?: { uploadedChannel?: MarketplaceChannel; userId?: string; affectedSkus?: string[] },
+  options?: {
+    uploadedChannel?: MarketplaceChannel;
+    userId?: string;
+    affectedSkus?: string[];
+    skipKpiRebuild?: boolean;
+  },
 ) {
   const scopedSkus =
     options?.uploadedChannel && options?.affectedSkus && options.affectedSkus.length > 0
@@ -1383,60 +1496,52 @@ export async function rebuildWorkspaceWarRoom(
   let existingTasks: TaskSummaryRow[] = [];
 
   if (scopedSkus && options?.uploadedChannel) {
-    const skuChunks = chunkArray(scopedSkus, 250);
+    const skuChunks = chunkArray(scopedSkus, 500);
     const [pcGroups, issGroups, recGroups, tskGroups] = await Promise.all([
-      Promise.all(
-        skuChunks.map(async (chunk) => {
-          const { data, error } = await adminClient
-            .from('product_channels')
-            .select(PC_SELECT_COLUMNS)
-            .eq('workspace_id', workspaceId)
-            .eq('channel', options.uploadedChannel!)
-            .in('channel_sku', chunk);
-          if (error) throw error;
-          return (data ?? []) as ExistingProductChannelRow[];
-        }),
-      ),
-      Promise.all(
-        skuChunks.map(async (chunk) => {
-          const { data, error } = await adminClient
-            .from('issues')
-            .select('id, decision_key, status, channel, sku, product_title, category, title, root_cause')
-            .eq('workspace_id', workspaceId)
-            .eq('channel', options.uploadedChannel!)
-            .in('sku', chunk);
-          if (error) throw error;
-          return (data ?? []) as IssueSummaryRow[];
-        }),
-      ),
-      Promise.all(
-        skuChunks.map(async (chunk) => {
-          const { data, error } = await adminClient
-            .from('recommendations')
-            .select(
-              'id, issue_id, decision_key, channel, sku, category, recommended_action, owner_role, lifecycle_status, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, verified_revenue_recovered',
-            )
-            .eq('workspace_id', workspaceId)
-            .eq('channel', options.uploadedChannel!)
-            .in('sku', chunk);
-          if (error) throw error;
-          return (data ?? []) as RecSummaryRow[];
-        }),
-      ),
-      Promise.all(
-        skuChunks.map(async (chunk) => {
-          const { data, error } = await adminClient
-            .from('tasks')
-            .select(
-              'id, task_code, issue_id, recommendation_id, status, assigned_role, assigned_user_id, due_date, resolution_time_hours, notes, evidence_file_name, evidence_path',
-            )
-            .eq('workspace_id', workspaceId)
-            .eq('channel', options.uploadedChannel!)
-            .in('sku', chunk);
-          if (error) throw error;
-          return (data ?? []) as TaskSummaryRow[];
-        }),
-      ),
+      runInBatches(skuChunks, 5, async (chunk) => {
+        const { data, error } = await adminClient
+          .from('product_channels')
+          .select(PC_SELECT_COLUMNS)
+          .eq('workspace_id', workspaceId)
+          .eq('channel', options.uploadedChannel!)
+          .in('channel_sku', chunk);
+        if (error) throw error;
+        return (data ?? []) as ExistingProductChannelRow[];
+      }),
+      runInBatches(skuChunks, 5, async (chunk) => {
+        const { data, error } = await adminClient
+          .from('issues')
+          .select('id, decision_key, status, channel, sku, product_title, category, title, root_cause')
+          .eq('workspace_id', workspaceId)
+          .eq('channel', options.uploadedChannel!)
+          .in('sku', chunk);
+        if (error) throw error;
+        return (data ?? []) as IssueSummaryRow[];
+      }),
+      runInBatches(skuChunks, 5, async (chunk) => {
+        const { data, error } = await adminClient
+          .from('recommendations')
+          .select(
+            'id, issue_id, decision_key, channel, sku, category, recommended_action, owner_role, lifecycle_status, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, verified_revenue_recovered',
+          )
+          .eq('workspace_id', workspaceId)
+          .eq('channel', options.uploadedChannel!)
+          .in('sku', chunk);
+        if (error) throw error;
+        return (data ?? []) as RecSummaryRow[];
+      }),
+      runInBatches(skuChunks, 5, async (chunk) => {
+        const { data, error } = await adminClient
+          .from('tasks')
+          .select(
+            'id, task_code, issue_id, recommendation_id, status, assigned_role, assigned_user_id, due_date, resolution_time_hours, notes, evidence_file_name, evidence_path',
+          )
+          .eq('workspace_id', workspaceId)
+          .eq('channel', options.uploadedChannel!)
+          .in('sku', chunk);
+        if (error) throw error;
+        return (data ?? []) as TaskSummaryRow[];
+      }),
     ]);
 
     productChannels = pcGroups.flat();
@@ -1448,29 +1553,25 @@ export async function rebuildWorkspaceWarRoom(
     const pcIds = Array.from(new Set(productChannels.map((pc) => pc.id)));
 
     const [prodGroups, snapGroups] = await Promise.all([
-      Promise.all(
-        chunkArray(prodIds, 250).map(async (chunk) => {
-          const { data, error } = await adminClient
-            .from('products')
-            .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
-            .eq('workspace_id', workspaceId)
-            .in('id', chunk);
-          if (error) throw error;
-          return (data ?? []) as ExistingProductRow[];
-        }),
-      ),
-      Promise.all(
-        chunkArray(pcIds, 250).map(async (chunk) => {
-          const { data, error } = await adminClient
-            .from('inventory_snapshots')
-            .select(SNAP_SELECT_COLUMNS)
-            .eq('workspace_id', workspaceId)
-            .eq('is_current', true)
-            .in('product_channel_id', chunk);
-          if (error) throw error;
-          return (data ?? []) as ExistingSnapshotRow[];
-        }),
-      ),
+      runInBatches(chunkArray(prodIds, 500), 5, async (chunk) => {
+        const { data, error } = await adminClient
+          .from('products')
+          .select('id, master_sku, normalized_match_key, title, category, collection, brand, gtin_barcode, base_unit_cost')
+          .eq('workspace_id', workspaceId)
+          .in('id', chunk);
+        if (error) throw error;
+        return (data ?? []) as ExistingProductRow[];
+      }),
+      runInBatches(chunkArray(pcIds, 500), 5, async (chunk) => {
+        const { data, error } = await adminClient
+          .from('inventory_snapshots')
+          .select(SNAP_SELECT_COLUMNS)
+          .eq('workspace_id', workspaceId)
+          .eq('is_current', true)
+          .in('product_channel_id', chunk);
+        if (error) throw error;
+        return (data ?? []) as ExistingSnapshotRow[];
+      }),
     ]);
 
     products = prodGroups.flat();
@@ -2091,13 +2192,16 @@ export async function rebuildWorkspaceWarRoom(
     return payload;
   });
 
-  for (const chunk of chunkArray(issueUpserts, 250)) {
+  const upIssPages = await runInBatches(chunkArray(issueUpserts, 500), 4, async (chunk) => {
     const { data: upIss, error: issErr } = await adminClient
       .from('issues')
       .upsert(chunk, { onConflict: 'workspace_id,decision_key' })
       .select('id, decision_key');
     if (issErr) throw issErr;
-    for (const iss of upIss ?? []) {
+    return upIss ?? [];
+  });
+  for (const upIss of upIssPages) {
+    for (const iss of upIss) {
       issueIdByKey.set(String(iss.decision_key), String(iss.id));
     }
   }
@@ -2141,13 +2245,16 @@ export async function rebuildWorkspaceWarRoom(
     return payload;
   });
 
-  for (const chunk of chunkArray(recUpserts, 250)) {
+  const upRecPages = await runInBatches(chunkArray(recUpserts, 500), 4, async (chunk) => {
     const { data: upRecs, error: recErr } = await adminClient
       .from('recommendations')
       .upsert(chunk, { onConflict: 'workspace_id,decision_key' })
       .select('id, decision_key');
     if (recErr) throw recErr;
-    for (const r of upRecs ?? []) {
+    return upRecs ?? [];
+  });
+  for (const upRecs of upRecPages) {
+    for (const r of upRecs) {
       recIdByKey.set(String(r.decision_key), String(r.id));
     }
   }
@@ -2177,13 +2284,6 @@ export async function rebuildWorkspaceWarRoom(
       if_act: c.expectedResult,
     };
   });
-
-  for (const chunk of chunkArray(auditUpserts, 250)) {
-    const { error: auditErr } = await adminClient
-      .from('trust_audits')
-      .upsert(chunk, { onConflict: 'recommendation_id' });
-    if (auditErr) throw auditErr;
-  }
 
   const regressedTaskIds: string[] = [];
   const taskUpserts = allCandidates.map((c) => {
@@ -2229,15 +2329,23 @@ export async function rebuildWorkspaceWarRoom(
     return payload;
   });
 
-  for (const chunk of chunkArray(taskUpserts, 250)) {
-    const { error: taskErr } = await adminClient
-      .from('tasks')
-      .upsert(chunk, { onConflict: 'workspace_id,task_code' });
-    if (taskErr) throw taskErr;
-  }
+  await Promise.all([
+    runInBatches(chunkArray(auditUpserts, 500), 4, async (chunk) => {
+      const { error: auditErr } = await adminClient
+        .from('trust_audits')
+        .upsert(chunk, { onConflict: 'recommendation_id' });
+      if (auditErr) throw auditErr;
+    }),
+    runInBatches(chunkArray(taskUpserts, 500), 4, async (chunk) => {
+      const { error: taskErr } = await adminClient
+        .from('tasks')
+        .upsert(chunk, { onConflict: 'workspace_id,task_code' });
+      if (taskErr) throw taskErr;
+    }),
+  ]);
 
   // Data Integrity #7: Mark prior verified resolution_history rows as 'superseded' on verified regressions
-  for (const chunk of chunkArray(regressedTaskIds, 250)) {
+  await runInBatches(chunkArray(regressedTaskIds, 500), 4, async (chunk) => {
     const { error: supErr } = await adminClient
       .from('resolution_history')
       .update({
@@ -2249,7 +2357,7 @@ export async function rebuildWorkspaceWarRoom(
       .in('task_id', chunk)
       .eq('status', 'verified');
     if (supErr) throw supErr;
-  }
+  });
 
   // ------------------------------------------------------------------------
   // LIFECYCLE RECONCILIATION: CLOSE FIXED ISSUES/TASKS & EVIDENCE-GATED VERIFICATION
@@ -2261,23 +2369,26 @@ export async function rebuildWorkspaceWarRoom(
     }
   }
 
-  for (const chunk of chunkArray(issueIdsToClose, 250)) {
-    const { error: closeIssErr } = await adminClient
-      .from('issues')
-      .update({ status: 'resolved', resolved_at: nowIso })
-      .eq('workspace_id', workspaceId)
-      .in('id', chunk);
+  await runInBatches(chunkArray(issueIdsToClose, 500), 4, async (chunk) => {
+    const [{ error: closeIssErr }, { error: closeTaskErr }] = await Promise.all([
+      adminClient
+        .from('issues')
+        .update({ status: 'resolved', resolved_at: nowIso })
+        .eq('workspace_id', workspaceId)
+        .in('id', chunk),
+      adminClient
+        .from('tasks')
+        .update({ status: 'Resolved', resolved_at: nowIso })
+        .eq('workspace_id', workspaceId)
+        .in('issue_id', chunk)
+        .in('status', ['Open', 'In Progress', 'Blocked', 'Waiting']),
+    ]);
     if (closeIssErr) throw closeIssErr;
-
-    const { error: closeTaskErr } = await adminClient
-      .from('tasks')
-      .update({ status: 'Resolved', resolved_at: nowIso })
-      .eq('workspace_id', workspaceId)
-      .in('issue_id', chunk)
-      .in('status', ['Open', 'In Progress', 'Blocked', 'Waiting']);
     if (closeTaskErr) throw closeTaskErr;
-  }
+  });
 
+  const recIdsToVerify: string[] = [];
+  const recAmountsToVerify: number[] = [];
   const feedbackInserts: Record<string, unknown>[] = [];
   const historyUpserts: Record<string, unknown>[] = [];
 
@@ -2292,16 +2403,8 @@ export async function rebuildWorkspaceWarRoom(
           ? Number(rec.verified_revenue_recovered)
           : Number(rec.estimated_recoverable_margin_14d);
 
-      const { error: verRecErr } = await adminClient
-        .from('recommendations')
-        .update({
-          lifecycle_status: 'verified',
-          verified_at: nowIso,
-          verified_revenue_recovered: recovered,
-        })
-        .eq('id', rec.id)
-        .eq('workspace_id', workspaceId);
-      if (verRecErr) throw verRecErr;
+      recIdsToVerify.push(rec.id);
+      recAmountsToVerify.push(recovered);
 
       feedbackInserts.push({
         workspace_id: workspaceId,
@@ -2345,25 +2448,39 @@ export async function rebuildWorkspaceWarRoom(
     }
   }
 
-  for (const chunk of chunkArray(feedbackInserts, 250)) {
-    const { error: fbErr } = await adminClient.from('recommendation_feedback').insert(chunk);
-    if (fbErr) throw fbErr;
+  if (recIdsToVerify.length > 0) {
+    const { error: verRecErr } = await adminClient.rpc('verify_recommendations_batch', {
+      p_workspace_id: workspaceId,
+      p_rec_ids: recIdsToVerify,
+      p_recovered: recAmountsToVerify,
+      p_verified_at: nowIso,
+    });
+    if (verRecErr) throw verRecErr;
   }
 
-  for (const chunk of chunkArray(historyUpserts, 250)) {
-    const { error: histErr } = await adminClient
-      .from('resolution_history')
-      .upsert(chunk, { onConflict: 'workspace_id,task_id' });
-    if (histErr) throw histErr;
+  await Promise.all([
+    runInBatches(chunkArray(feedbackInserts, 500), 4, async (chunk) => {
+      const { error: fbErr } = await adminClient.from('recommendation_feedback').insert(chunk);
+      if (fbErr) throw fbErr;
+    }),
+    runInBatches(chunkArray(historyUpserts, 500), 4, async (chunk) => {
+      const { error: histErr } = await adminClient
+        .from('resolution_history')
+        .upsert(chunk, { onConflict: 'workspace_id,task_id' });
+      if (histErr) throw histErr;
+    }),
+  ]);
+
+  let kpi: Record<string, unknown> = {};
+  if (!options?.skipKpiRebuild) {
+    // Recompute workspace-wide KPIs from live SQL state (essential for incremental SKU-scoped rebuilds)
+    const { data: kpiSummary, error: kpiRpcErr } = await adminClient.rpc('rebuild_workspace_kpis_from_db', {
+      p_workspace_id: workspaceId,
+    });
+    if (kpiRpcErr) throw kpiRpcErr;
+    kpi = (kpiSummary ?? {}) as Record<string, unknown>;
   }
 
-  // Recompute workspace-wide KPIs from live SQL state (essential for incremental SKU-scoped rebuilds)
-  const { data: kpiSummary, error: kpiRpcErr } = await adminClient.rpc('rebuild_workspace_kpis_from_db', {
-    p_workspace_id: workspaceId,
-  });
-  if (kpiRpcErr) throw kpiRpcErr;
-
-  const kpi = (kpiSummary ?? {}) as Record<string, unknown>;
   return {
     generatedCount,
     total14dRevRisk: Number(kpi.revenueAtRisk14d ?? total14dRevRisk),
@@ -2379,7 +2496,7 @@ export async function reconcileClearedSlotData(
   adminClient: SupabaseClient,
   workspaceId: string,
   opts: { channel?: string; slotId?: string; userId?: string; remainingSlotsExist: boolean; details: string },
-) {
+): Promise<{ analysisJobId?: string }> {
   // Data Integrity #6: Never mark cleared-slot issues as 'resolved' or synthesize recovered revenue.
   // Remove non-resolved issues (and cascading non-verified recs/tasks) while preserving genuine resolved history.
   let delQuery = adminClient
@@ -2393,11 +2510,53 @@ export async function reconcileClearedSlotData(
   const { error: delIssErr } = await delQuery;
   if (delIssErr) throw delIssErr;
 
+  let queuedJobId: string | undefined;
+
   if (opts.remainingSlotsExist && opts.channel) {
-    await rebuildWorkspaceWarRoom(adminClient, workspaceId, {
-      uploadedChannel: opts.channel as MarketplaceChannel,
-      userId: opts.userId,
-    });
+    const { count: chCount } = await adminClient
+      .from('product_channels')
+      .select('id', { count: 'exact', head: true })
+      .eq('workspace_id', workspaceId)
+      .eq('channel', opts.channel);
+
+    if ((chCount ?? 0) <= 500) {
+      await rebuildWorkspaceWarRoom(adminClient, workspaceId, {
+        uploadedChannel: opts.channel as MarketplaceChannel,
+        userId: opts.userId,
+      });
+    } else {
+      const chSkus = await fetchAllPaged<{ channel_sku: string }>((from, to) =>
+        adminClient
+          .from('product_channels')
+          .select('channel_sku')
+          .eq('workspace_id', workspaceId)
+          .eq('channel', opts.channel!)
+          .range(from, to),
+      );
+      const affectedSkus = Array.from(new Set(chSkus.map((r) => r.channel_sku)));
+      if (affectedSkus.length > 0) {
+        const { data: jobRow, error: jobErr } = await adminClient
+          .from('workspace_analysis_jobs')
+          .insert({
+            workspace_id: workspaceId,
+            requested_by: opts.userId ?? null,
+            channel: opts.channel,
+            slot_id: opts.slotId ?? 'slot_clear_rebuild',
+            affected_skus: affectedSkus,
+            total_skus: affectedSkus.length,
+            processed_skus: 0,
+            status: 'pending',
+          })
+          .select('id')
+          .single();
+        if (jobErr) throw jobErr;
+        if (jobRow?.id) queuedJobId = String(jobRow.id);
+      }
+      const { error: kpiErr } = await adminClient.rpc('rebuild_workspace_kpis_from_db', {
+        p_workspace_id: workspaceId,
+      });
+      if (kpiErr) throw kpiErr;
+    }
   } else {
     const { error: kpiErr } = await adminClient.rpc('rebuild_workspace_kpis_from_db', {
       p_workspace_id: workspaceId,
@@ -2412,8 +2571,48 @@ export async function reconcileClearedSlotData(
     action_type: 'slot_cleared',
     target_email: null,
     details: opts.details,
-    metadata: { channel: opts.channel ?? null, slotId: opts.slotId ?? null },
+    metadata: { channel: opts.channel ?? null, slotId: opts.slotId ?? null, analysisJobId: queuedJobId ?? null },
   });
+
+  return { analysisJobId: queuedJobId };
+}
+
+export function triggerAsyncWarRoomAnalysis(
+  req: Request,
+  workspaceId: string,
+  analysisJobId: string,
+) {
+  const supabaseUrl = Deno.env.get('SUPABASE_URL');
+  const anonKey = Deno.env.get('SUPABASE_ANON_KEY');
+  const authHeader = req.headers.get('Authorization');
+  if (!supabaseUrl || !anonKey || !authHeader || !analysisJobId) return;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2500);
+
+  const bgPromise = fetch(`${supabaseUrl}/functions/v1/generate-war-room`, {
+    method: 'POST',
+    signal: controller.signal,
+    headers: {
+      Authorization: authHeader,
+      apikey: anonKey,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      workspaceId,
+      analysisJobId,
+      batchSize: 400,
+      runAsyncChain: true,
+      returnSnapshot: false,
+    }),
+  })
+    .catch(() => undefined)
+    .finally(() => clearTimeout(timeout));
+
+  const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+  if (runtime?.waitUntil) {
+    runtime.waitUntil(bgPromise);
+  }
 }
 
 export async function executeVerifiedMarketplaceUpload(params: {
@@ -2514,6 +2713,7 @@ export async function executeVerifiedMarketplaceUpload(params: {
         file_format: fileFormat,
         file_size_bytes: Math.round(fileSizeBytes),
         processing_status: 'queued',
+        analysis_status: 'pending',
       })
       .select('id')
       .single();
@@ -2539,9 +2739,19 @@ export async function executeVerifiedMarketplaceUpload(params: {
     actor_email: auth.email,
     action_type: 'upload_processed',
     target_email: null,
-    details: `Processed ${channel} (${slotId}) upload "${fileName}" (${result.recordsImported} rows)`,
-    metadata: { channel, slotId, uploadId, storagePath, recordsImported: result.recordsImported },
+    details: `Processed ${channel} (${slotId}) upload "${fileName}" (${result.recordsImported} rows; queued async analysis for ${result.affectedSkusCount} SKUs)`,
+    metadata: {
+      channel,
+      slotId,
+      uploadId,
+      storagePath,
+      recordsImported: result.recordsImported,
+      affectedSkusCount: result.affectedSkusCount,
+      analysisJobId: result.analysisJobId,
+    },
   });
+
+  triggerAsyncWarRoomAnalysis(params.req, auth.workspaceId, result.analysisJobId);
 
   return { auth, result };
 }

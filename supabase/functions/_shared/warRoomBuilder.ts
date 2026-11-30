@@ -1,5 +1,5 @@
 import { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
-import { fetchAllPaged } from './supabase.ts';
+import { fetchAllPaged, fetchAllPagedParallel } from './supabase.ts';
 import { calculateUnitEconomics, MarketplaceChannel } from './uploadProcessor.ts';
 
 const CHANNEL_NAMES: Record<MarketplaceChannel, string> = {
@@ -261,6 +261,10 @@ export async function buildWarRoomSnapshotFromDb(
   const nowIso = now.toISOString();
   const todayDate = nowIso.slice(0, 10);
   const monthStartIso = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+
+  if (pageOpts && (pageOpts.page !== undefined || pageOpts.pageSize !== undefined)) {
+    return buildPagedWarRoomSnapshotFromDb(adminClient, workspaceId, pageOpts, nowIso, todayDate);
+  }
 
   const [
     wsRes,
@@ -1023,5 +1027,669 @@ export async function buildWarRoomSnapshotFromDb(
     },
     records,
     pagination: paginationMeta,
+  };
+}
+
+async function buildPagedWarRoomSnapshotFromDb(
+  adminClient: SupabaseClient,
+  workspaceId: string,
+  pageOpts: WarRoomPageOptions,
+  nowIso: string,
+  todayDate: string,
+) {
+  const reqPage = Math.max(1, pageOpts.page ?? 1);
+  const reqPageSize = Math.min(250, Math.max(1, pageOpts.pageSize ?? 250));
+
+  const [
+    wsRes,
+    uploadsRes,
+    pageRpcRes,
+    rollupsRpcRes,
+    historyRes,
+    ledgerRes,
+    rejectedRes,
+    pcCountRes,
+    prodCountRes,
+    snapCountRes,
+  ] = await Promise.all([
+    adminClient.from('workspaces').select('id, name, default_currency').eq('id', workspaceId).single(),
+    adminClient
+      .from('marketplace_uploads')
+      .select('slot_id, channel, processing_status, uploaded_at, records_imported, file_name')
+      .eq('workspace_id', workspaceId)
+      .order('uploaded_at', { ascending: false })
+      .limit(200),
+    adminClient.rpc('get_war_room_page', {
+      p_workspace_id: workspaceId,
+      p_page: reqPage,
+      p_page_size: reqPageSize,
+      p_channel: pageOpts.channel ?? null,
+      p_severity: pageOpts.severity ?? null,
+      p_category: pageOpts.category ?? null,
+      p_search: pageOpts.search ?? null,
+    }),
+    adminClient.rpc('get_war_room_rollups', {
+      p_workspace_id: workspaceId,
+    }),
+    adminClient
+      .from('resolution_history')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('resolved_at', { ascending: false })
+      .limit(250),
+    adminClient
+      .from('recommendations')
+      .select(
+        'decision_key, sku, channel, category, action_type, lifecycle_status, presented_at, updated_at, accepted_at, rejected_at, implemented_at, verified_at, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, verified_revenue_recovered, issues(title, product_title)',
+      )
+      .eq('workspace_id', workspaceId)
+      .order('priority_score', { ascending: false })
+      .limit(250),
+    adminClient
+      .from('recommendations')
+      .select(
+        'decision_key, sku, channel, category, action_type, recommended_action, expected_result, owner_role, due_date, estimated_revenue_at_risk_14d, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, working_capital_trapped, storage_fee_exposure, return_cost_exposure_14d, confidence_score, priority_score, unit_economics, safety_blocked_price_cut, suggested_target_price, suggested_reorder_units, presented_at, lifecycle_status, calibration_adjustment_pct, issues(title, product_title, root_cause, severity, detected_at, root_cause_metrics)',
+      )
+      .eq('workspace_id', workspaceId)
+      .eq('lifecycle_status', 'rejected')
+      .order('rejected_at', { ascending: false })
+      .limit(100),
+    adminClient.from('product_channels').select('id', { count: 'exact', head: true }).eq('workspace_id', workspaceId),
+    adminClient.from('products').select('id', { count: 'exact', head: true }).eq('workspace_id', workspaceId),
+    adminClient
+      .from('inventory_snapshots')
+      .select('id', { count: 'exact', head: true })
+      .eq('workspace_id', workspaceId)
+      .eq('is_current', true),
+  ]);
+
+  if (wsRes.error) throw wsRes.error;
+  if (uploadsRes.error) throw uploadsRes.error;
+  if (pageRpcRes.error) throw pageRpcRes.error;
+  if (rollupsRpcRes.error) throw rollupsRpcRes.error;
+  if (historyRes.error) throw historyRes.error;
+  if (ledgerRes.error) throw ledgerRes.error;
+  if (rejectedRes.error) throw rejectedRes.error;
+
+  const pcCount = pcCountRes.count ?? 0;
+  const prodCount = prodCountRes.count ?? 0;
+  const snapCount = snapCountRes.count ?? 0;
+
+  const [productChannelsData, productsData, snapshotsData] = await Promise.all([
+    fetchAllPagedParallel<Record<string, unknown>>(
+      pcCount,
+      (from, to) =>
+        adminClient
+          .from('product_channels')
+          .select(
+            'id, product_id, channel, channel_sku, source_origin, channel_title, category, collection, selling_price, unit_cost, marketplace_fee_pct, fulfillment_cost, shipping_cost, vat_rate_pct, ad_cost_per_unit, min_margin_pct, msrp, buy_box_price, buy_box_owned, listing_status, image_count, title_length, has_brand_attribute, has_barcode_gtin, attribute_completion_pct, category_compliant, description_chars, review_rating, return_rate_pct, last_synced_at',
+          )
+          .eq('workspace_id', workspaceId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      1000,
+      4,
+    ),
+    fetchAllPagedParallel<Record<string, unknown>>(
+      prodCount,
+      (from, to) =>
+        adminClient
+          .from('products')
+          .select('id, title, category, collection')
+          .eq('workspace_id', workspaceId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      1000,
+      4,
+    ),
+    fetchAllPagedParallel<Record<string, unknown>>(
+      snapCount,
+      (from, to) =>
+        adminClient
+          .from('inventory_snapshots')
+          .select(
+            'product_channel_id, stock_on_hand, reserved_stock, inbound_stock, recommended_reorder_qty, lead_time_days, daily_velocity, velocity_change_14d_pct, units_sold_30d, po_fill_rate_pct, asn_compliance_ok, chargeback_risk_amount, dispatch_sla_breach_pct, sync_latency_minutes',
+          )
+          .eq('workspace_id', workspaceId)
+          .eq('is_current', true)
+          .order('id', { ascending: true })
+          .range(from, to),
+      1000,
+      4,
+    ),
+  ]);
+
+  const workspace = wsRes.data;
+  const uploadsData = (uploadsRes.data ?? []) as Record<string, unknown>[];
+  const latestSlotUpload = new Map<string, Record<string, unknown>>();
+  for (const u of uploadsData) {
+    if (u.processing_status === 'processed' && !latestSlotUpload.has(String(u.slot_id))) {
+      latestSlotUpload.set(String(u.slot_id), u);
+    }
+  }
+
+  const channelsOrder: MarketplaceChannel[] = [
+    'shopify',
+    'takealot',
+    'amazon_sp',
+    'makro',
+    'leroy_merlin',
+    'amazon_vendor',
+  ];
+
+  const dataCenters = channelsOrder.map((channel) => {
+    const channelDefs = SLOT_DEFINITIONS.filter((s) => s.channel === channel);
+    const missingRequiredFiles = channelDefs
+      .filter((d) => d.required && !latestSlotUpload.has(d.slotId))
+      .map((d) => d.title.replace(/^Upload\s+/i, ''));
+
+    const slots = channelDefs.map((def) => {
+      const persisted = latestSlotUpload.get(def.slotId);
+      const uploaded = Boolean(persisted);
+      const otherMissing = channelDefs
+        .filter((other) => other.required && other.slotId !== def.slotId && !latestSlotUpload.has(other.slotId))
+        .map((other) => other.title.replace(/^Upload\s+/i, ''));
+
+      return {
+        ...def,
+        status: uploaded ? 'uploaded' : 'missing',
+        lastUploadedAt: (persisted?.uploaded_at as string) ?? null,
+        recordsImported: Number(persisted?.records_imported ?? 0),
+        fileName: (persisted?.file_name as string) ?? undefined,
+        sectionReadinessScore: uploaded ? 100 : 0,
+        missingRequiredFiles: uploaded ? otherMissing : [def.title.replace(/^Upload\s+/i, ''), ...otherMissing],
+      };
+    });
+
+    const totalWeight = channelDefs.reduce((s, d) => s + d.weightPct, 0) || 100;
+    const earnedWeight = slots.reduce((s, slot) => s + (slot.status === 'uploaded' ? slot.weightPct : 0), 0);
+    const readinessScore = Math.round((earnedWeight / totalWeight) * 100);
+
+    const analyses = ANALYSIS_RULES.filter((r) => r.channel === channel).map((rule) => {
+      const missingIds = rule.requiredSlotIds.filter((id) => !latestSlotUpload.has(id));
+      const requiredFileLabels = rule.requiredSlotIds.map((id) =>
+        (SLOT_DEFINITIONS.find((s) => s.slotId === id)?.title || id).replace(/^Upload\s+/i, ''),
+      );
+      const missingFileLabels = missingIds.map((id) =>
+        (SLOT_DEFINITIONS.find((s) => s.slotId === id)?.title || id).replace(/^Upload\s+/i, ''),
+      );
+      const available = missingIds.length === 0;
+      return {
+        id: rule.id,
+        channel,
+        title: rule.title,
+        description: rule.description,
+        requiredSlotIds: rule.requiredSlotIds,
+        requiredFileLabels,
+        missingFileLabels,
+        status: available ? 'available' : 'blocked',
+        blockedReason: available ? undefined : `Blocked: Missing ${missingFileLabels.join(' & ')}`,
+      };
+    });
+
+    return {
+      channel,
+      name: CHANNEL_NAMES[channel],
+      readinessScore,
+      uploadedCount: slots.filter((s) => s.status === 'uploaded').length,
+      totalSlotsCount: slots.length,
+      missingRequiredFiles,
+      slots,
+      analyses,
+      availableAnalysesCount: analyses.filter((a) => a.status === 'available').length,
+      blockedAnalysesCount: analyses.filter((a) => a.status === 'blocked').length,
+    };
+  });
+
+  const prodById = new Map<string, Record<string, unknown>>();
+  for (const p of productsData) prodById.set(String(p.id), p);
+
+  const snapByPcId = new Map<string, Record<string, unknown>>();
+  for (const s of snapshotsData) snapByPcId.set(String(s.product_channel_id), s);
+
+  const records = productChannelsData.map((pc) => {
+    const prod = prodById.get(String(pc.product_id));
+    const snap = snapByPcId.get(String(pc.id));
+
+    const hasPricingData = pc.selling_price !== null && Number(pc.selling_price) > 0;
+    const hasInventoryData = snap?.stock_on_hand !== null && snap?.stock_on_hand !== undefined;
+    const hasOrdersData = snap?.daily_velocity !== null && snap?.daily_velocity !== undefined;
+    const hasCatalogData = Boolean(pc.channel_title || pc.listing_status);
+
+    return {
+      sku: String(pc.channel_sku),
+      title: String(pc.channel_title ?? prod?.title ?? pc.channel_sku),
+      category: String(pc.category ?? prod?.category ?? ''),
+      collection: String(pc.collection ?? prod?.collection ?? ''),
+      channel: pc.channel as MarketplaceChannel,
+      sourceOrigin: pc.source_origin,
+      hasCatalogData,
+      hasInventoryData,
+      hasOrdersData,
+      hasPricingData,
+      stockOnHand: hasInventoryData ? Number(snap!.stock_on_hand) : 0,
+      reservedStock: snap?.reserved_stock !== null && snap?.reserved_stock !== undefined ? Number(snap.reserved_stock) : 0,
+      inboundStock: snap?.inbound_stock !== null && snap?.inbound_stock !== undefined ? Number(snap.inbound_stock) : 0,
+      recommendedReorderQty:
+        snap?.recommended_reorder_qty !== null && snap?.recommended_reorder_qty !== undefined
+          ? Number(snap.recommended_reorder_qty)
+          : 0,
+      leadTimeDays: snap?.lead_time_days !== null && snap?.lead_time_days !== undefined ? Number(snap.lead_time_days) : 0,
+      dailyVelocity: hasOrdersData ? Number(snap!.daily_velocity) : 0,
+      velocityChange14dPct:
+        snap?.velocity_change_14d_pct !== null && snap?.velocity_change_14d_pct !== undefined
+          ? Number(snap.velocity_change_14d_pct)
+          : 0,
+      unitsSold30d: snap?.units_sold_30d !== null && snap?.units_sold_30d !== undefined ? Number(snap.units_sold_30d) : 0,
+      sellingPrice: hasPricingData ? Number(pc.selling_price) : 0,
+      unitCost: pc.unit_cost !== null && pc.unit_cost !== undefined ? Number(pc.unit_cost) : 0,
+      marketplaceFeePct: Number(pc.marketplace_fee_pct ?? 0),
+      fulfillmentCost: Number(pc.fulfillment_cost ?? 0),
+      shippingCost: Number(pc.shipping_cost ?? 0),
+      vatRatePct: Number(pc.vat_rate_pct ?? 15),
+      adCostPerUnit: Number(pc.ad_cost_per_unit ?? 0),
+      minMarginPct: Number(pc.min_margin_pct ?? 10),
+      msrp: pc.msrp !== null && pc.msrp !== undefined ? Number(pc.msrp) : 0,
+      buyBoxPrice: pc.buy_box_price !== null && pc.buy_box_price !== undefined ? Number(pc.buy_box_price) : null,
+      buyBoxOwned: pc.buy_box_owned !== null && pc.buy_box_owned !== undefined ? Boolean(pc.buy_box_owned) : true,
+      listingStatus: (pc.listing_status as string) ?? 'active',
+      imageCount: pc.image_count !== null && pc.image_count !== undefined ? Number(pc.image_count) : 0,
+      titleLength: pc.title_length !== null && pc.title_length !== undefined ? Number(pc.title_length) : 0,
+      hasBrandAttribute: pc.has_brand_attribute !== null ? Boolean(pc.has_brand_attribute) : true,
+      hasBarcodeGtin: pc.has_barcode_gtin !== null ? Boolean(pc.has_barcode_gtin) : true,
+      attributeCompletionPct:
+        pc.attribute_completion_pct !== null && pc.attribute_completion_pct !== undefined
+          ? Number(pc.attribute_completion_pct)
+          : 0,
+      categoryCompliant: pc.category_compliant !== null ? Boolean(pc.category_compliant) : true,
+      descriptionChars:
+        pc.description_chars !== null && pc.description_chars !== undefined ? Number(pc.description_chars) : 0,
+      reviewRating: pc.review_rating !== null && pc.review_rating !== undefined ? Number(pc.review_rating) : 0,
+      returnRatePct: pc.return_rate_pct !== null && pc.return_rate_pct !== undefined ? Number(pc.return_rate_pct) : 0,
+      poFillRatePct: snap?.po_fill_rate_pct !== null && snap?.po_fill_rate_pct !== undefined ? Number(snap.po_fill_rate_pct) : 0,
+      asnComplianceOk: snap?.asn_compliance_ok !== null && snap?.asn_compliance_ok !== undefined ? Boolean(snap.asn_compliance_ok) : true,
+      chargebackRiskAmount:
+        snap?.chargeback_risk_amount !== null && snap?.chargeback_risk_amount !== undefined
+          ? Number(snap.chargeback_risk_amount)
+          : 0,
+      dispatchSlaBreachPct:
+        snap?.dispatch_sla_breach_pct !== null && snap?.dispatch_sla_breach_pct !== undefined
+          ? Number(snap.dispatch_sla_breach_pct)
+          : 0,
+      syncLatencyMinutes:
+        snap?.sync_latency_minutes !== null && snap?.sync_latency_minutes !== undefined
+          ? Number(snap.sync_latency_minutes)
+          : 0,
+      lastSyncedAt: String(pc.last_synced_at),
+    };
+  });
+
+  const pageData = (pageRpcRes.data ?? {}) as {
+    page?: number;
+    pageSize?: number;
+    totalDecisions?: number;
+    totalTasks?: number;
+    decisions?: Array<Record<string, unknown>>;
+    tasks?: Array<Record<string, unknown>>;
+  };
+  const pagedDecisions = Array.isArray(pageData.decisions) ? pageData.decisions : [];
+  const pagedTasks = Array.isArray(pageData.tasks) ? pageData.tasks : [];
+
+  const rollups = (rollupsRpcRes.data ?? {}) as Record<string, unknown>;
+  const kpis = (rollups.kpis ?? {}) as Record<string, unknown>;
+  const taskCounts = (rollups.taskCounts ?? {}) as Record<string, unknown>;
+  const historyAgg = (rollups.historyAgg ?? {}) as Record<string, unknown>;
+  const accuracyRaw = (rollups.accuracy ?? {}) as Record<string, unknown>;
+
+  const revenueAtRisk = Number(kpis.revenueAtRisk ?? 0);
+  const netMarginRisk14d = Number(kpis.netMarginRisk14d ?? 0);
+  const revenueRecoverable = Number(kpis.revenueRecoverable ?? 0);
+  const workingCapitalTrapped = Number(kpis.workingCapitalTrapped ?? 0);
+  const storageFeeExposure = Number(kpis.storageFeeExposure ?? 0);
+  const returnCostExposure = Number(kpis.returnCostExposure ?? 0);
+  const criticalIssuesCount = Number(kpis.criticalIssuesCount ?? 0);
+  const highIssuesCount = Number(kpis.highIssuesCount ?? 0);
+  const openDecisionsCount = Number(kpis.openDecisionsCount ?? pageData.totalDecisions ?? pagedDecisions.length);
+
+  const completedTasksCount = Number(taskCounts.completedTasksCount ?? 0);
+  const tasksDueTodayCount = Number(taskCounts.tasksDueTodayCount ?? 0);
+  const overdueTasksCount = Number(taskCounts.overdueTasksCount ?? 0);
+  const revenueRecoveredThisMonth = Number(historyAgg.revenueRecoveredThisMonth ?? 0);
+  const activeHistoryCount = Number(historyAgg.activeHistoryCount ?? 0);
+  const avgResHours = Number(historyAgg.avgResHours ?? 0);
+
+  const learningHistory = ((historyRes.data ?? []) as Record<string, unknown>[]).map((h) => ({
+    id: String(h.id),
+    taskId: String(h.task_id),
+    issueType: String(h.issue_type),
+    category: String(h.category),
+    marketplace: h.channel as MarketplaceChannel,
+    sku: String(h.sku),
+    productTitle: String(h.product_title),
+    rootCause: String(h.root_cause),
+    actionTaken: String(h.action_taken),
+    assignedTeam: String(h.assigned_team),
+    timeToResolveHours: Number(h.time_to_resolve_hours),
+    timeToResolveLabel: `${Number(h.time_to_resolve_hours)} hours`,
+    revenueAtRisk: Number(h.revenue_at_risk),
+    recoveredRevenue: Number(h.recovered_revenue),
+    status: String(h.status ?? 'verified') as 'verified' | 'superseded',
+    supersededAt: (h.superseded_at as string) ?? undefined,
+    supersededReason: (h.superseded_reason as string) ?? undefined,
+    notes: String(h.notes),
+    evidenceFileName: (h.evidence_file_name as string) ?? undefined,
+    resolvedAt: String(h.resolved_at),
+  }));
+
+  const recommendationLedger = ((ledgerRes.data ?? []) as Record<string, unknown>[]).map((rec) => {
+    const issueJoin = Array.isArray(rec.issues) ? rec.issues[0] : (rec.issues as Record<string, unknown> | null);
+    return {
+      decisionId: String(rec.decision_key),
+      sku: String(rec.sku),
+      productTitle: String(issueJoin?.product_title ?? rec.sku),
+      channel: rec.channel as MarketplaceChannel,
+      category: String(rec.category),
+      actionType: String(rec.action_type),
+      issue: String(issueJoin?.title ?? rec.category),
+      status: String(rec.lifecycle_status),
+      presentedAt: String(rec.presented_at),
+      lastUpdatedAt: String(rec.updated_at),
+      acceptedAt: (rec.accepted_at as string) ?? undefined,
+      rejectedAt: (rec.rejected_at as string) ?? undefined,
+      implementedAt: (rec.implemented_at as string) ?? undefined,
+      verifiedAt: (rec.verified_at as string) ?? undefined,
+      predictedMarginRisk14d: Number(rec.estimated_net_margin_risk_14d),
+      predictedRecoverableMargin: Number(rec.estimated_recoverable_margin_14d),
+      verifiedRevenueRecovered: Number(rec.verified_revenue_recovered),
+    };
+  });
+
+  const totalPresented = Number(accuracyRaw.totalPresented ?? 0);
+  const acceptedCount = Number(accuracyRaw.acceptedCount ?? 0);
+  const rejectedCount = Number(accuracyRaw.rejectedCount ?? 0);
+  const implementedCount = Number(accuracyRaw.implementedCount ?? 0);
+  const verifiedCount = Number(accuracyRaw.verifiedCount ?? 0);
+  const decidedCount = acceptedCount + rejectedCount;
+  const acceptanceRatePct = decidedCount > 0 ? Math.round((acceptedCount / decidedCount) * 100) : 0;
+  const implementationRatePct = acceptedCount > 0 ? Math.round((implementedCount / acceptedCount) * 100) : 0;
+  const verificationRatePct = implementedCount > 0 ? Math.round((verifiedCount / implementedCount) * 100) : 0;
+  const predictedRecoveryOnVerified = Number(accuracyRaw.predictedRecoveryOnVerified ?? 0);
+  const verifiedRevenueRecoveredTotal = Number(accuracyRaw.verifiedRevenueRecoveredTotal ?? 0);
+  const revenueValidationAccuracyPct =
+    predictedRecoveryOnVerified > 0
+      ? Math.min(130, Math.round((verifiedRevenueRecoveredTotal / predictedRecoveryOnVerified) * 100))
+      : 0;
+  const issueResolutionVerifiedCount = Number(accuracyRaw.issueResolutionVerifiedCount ?? 0);
+  const issueResolutionValidationRatePct =
+    verifiedCount > 0 ? Math.round((issueResolutionVerifiedCount / verifiedCount) * 100) : 0;
+
+  const rejectionReasons = (
+    (accuracyRaw.rejectionReasons as Array<{ reason: string; count: number }>) ?? []
+  ).map((r) => ({
+    reason: r.reason,
+    label: REJECTION_REASON_LABELS[r.reason] ?? r.reason,
+    count: Number(r.count),
+    sharePct: rejectedCount > 0 ? Math.round((Number(r.count) / rejectedCount) * 100) : 0,
+  }));
+
+  const categoryPerformance = (
+    (accuracyRaw.categoryPerformance as Array<Record<string, unknown>>) ?? []
+  ).map((c) => {
+    const acc = Number(c.accepted ?? 0);
+    const rej = Number(c.rejected ?? 0);
+    const imp = Number(c.implemented ?? 0);
+    const ver = Number(c.verified ?? 0);
+    const predRec = Number(c.predictedRecoveryTotal ?? 0);
+    const verRec = Number(c.verifiedRecoveryTotal ?? 0);
+    const dec = acc + rej;
+    return {
+      key: String(c.key),
+      channel: c.channel as MarketplaceChannel,
+      category: String(c.category),
+      categoryLabel: CATEGORY_LABELS[String(c.category)] ?? String(c.category),
+      presented: Number(c.presented ?? 0),
+      accepted: acc,
+      rejected: rej,
+      implemented: imp,
+      verified: ver,
+      acceptanceRatePct: dec > 0 ? Math.round((acc / dec) * 100) : 0,
+      verificationRatePct: imp > 0 ? Math.round((ver / imp) * 100) : 0,
+      predictedRecoveryTotal: predRec,
+      verifiedRecoveryTotal: verRec,
+      recoveryAccuracyPct: predRec > 0 ? Math.min(130, Math.round((verRec / predRec) * 100)) : 0,
+      learnedPriorityMultiplier: rej > acc ? 0.8 : ver > 0 ? 1.15 : 1.0,
+      adjustmentNote:
+        rej > acc
+          ? 'Priority down-weighted after merchant rejections'
+          : ver > 0
+            ? 'Boosted by verified margin recovery'
+            : 'Baseline model calibration',
+    };
+  });
+
+  const avgDataReadiness = Math.round(
+    dataCenters.reduce((s, d) => s + d.readinessScore, 0) / Math.max(1, dataCenters.length),
+  );
+  const benchmarks = [
+    {
+      id: 'bm_acceptance',
+      metric: 'Recommendation Acceptance Rate',
+      merchantValue: decidedCount > 0 ? `${acceptanceRatePct}%` : 'Awaiting Feedback',
+      industryBenchmark: '74%',
+      topQuartileTarget: '86%',
+      deltaLabel: decidedCount > 0 ? `${acceptanceRatePct - 74 >= 0 ? '+' : ''}${acceptanceRatePct - 74} pts` : 'No votes yet',
+      status: decidedCount === 0 ? 'on_track' : acceptanceRatePct >= 74 ? 'ahead' : 'lagging',
+      sourceNote: 'Live Supabase feedback funnel',
+    },
+    {
+      id: 'bm_recovery',
+      metric: 'Verified Margin Recovery Realization',
+      merchantValue: verifiedCount > 0 ? `${revenueValidationAccuracyPct}%` : 'Awaiting Verification',
+      industryBenchmark: '81%',
+      topQuartileTarget: '92%',
+      deltaLabel: verifiedCount > 0 ? `${revenueValidationAccuracyPct - 81 >= 0 ? '+' : ''}${revenueValidationAccuracyPct - 81} pts` : 'Pending verified outcomes',
+      status: verifiedCount === 0 ? 'on_track' : revenueValidationAccuracyPct >= 81 ? 'ahead' : 'lagging',
+      sourceNote: 'Predicted 14d recoverable vs verified recovery',
+    },
+    {
+      id: 'bm_readiness',
+      metric: 'Marketplace Data Readiness',
+      merchantValue: `${avgDataReadiness}%`,
+      industryBenchmark: '78%',
+      topQuartileTarget: '95%',
+      deltaLabel: `${avgDataReadiness - 78 >= 0 ? '+' : ''}${avgDataReadiness - 78} pts`,
+      status: avgDataReadiness >= 78 ? 'ahead' : 'lagging',
+      sourceNote: 'Across 6 connected marketplace data centers',
+    },
+  ];
+
+  const marketplaceStats = ((rollups.marketplaceStats as Array<Record<string, unknown>>) ?? []).map((ms) => ({
+    channel: ms.channel as MarketplaceChannel,
+    name: CHANNEL_NAMES[ms.channel as MarketplaceChannel] ?? String(ms.channel),
+    openIssues: Number(ms.openIssues ?? 0),
+    criticalIssues: Number(ms.criticalIssues ?? 0),
+    revenueAtRisk: Number(ms.revenueAtRisk ?? 0),
+    recoverableRevenue: Number(ms.recoverableRevenue ?? 0),
+    resolvedCount: Number(ms.resolvedCount ?? 0),
+    recoveredRevenue: Number(ms.recoveredRevenue ?? 0),
+    topFocus: String(ms.topFocus ?? 'Channel healthy — monitoring active'),
+  }));
+
+  const topTeamPerformance = ((rollups.topTeamPerformance as Array<Record<string, unknown>>) ?? []).map((tp) => ({
+    team: String(tp.team),
+    openTasks: Number(tp.openTasks ?? 0),
+    resolvedTasks: Number(tp.resolvedTasks ?? 0),
+    avgResolutionHours: Number(tp.avgResolutionHours ?? 0),
+    recoveredRevenue: Number(tp.recoveredRevenue ?? 0),
+  }));
+
+  const topOperationalRisks = ((rollups.topOperationalRisks as Array<Record<string, unknown>>) ?? []).map((rc) => ({
+    label: CATEGORY_LABELS[String(rc.category)] ?? String(rc.category),
+    count: Number(rc.count ?? 0),
+    revenueAtRisk: Number(rc.revenueAtRisk ?? 0),
+  }));
+
+  const topDecision = pagedDecisions[0] as Record<string, unknown> | undefined;
+  const topTask = topDecision
+    ? (pagedTasks.find((t) => String(t.decisionId) === String(topDecision.id)) as Record<string, unknown> | undefined)
+    : undefined;
+  const mostProblematic = [...marketplaceStats].sort((a, b) => b.revenueAtRisk - a.revenueAtRisk)[0];
+  const fastestTeam = [...topTeamPerformance]
+    .filter((t) => t.resolvedTasks > 0)
+    .sort((a, b) => a.avgResolutionHours - b.avgResolutionHours)[0];
+
+  const totalIssuesCount = openDecisionsCount + activeHistoryCount;
+  const resolutionRatePct = totalIssuesCount > 0 ? Math.round((activeHistoryCount / totalIssuesCount) * 100) : 0;
+  const operationalPerformanceScore = Math.max(
+    15,
+    Math.min(100, Math.round(88 - criticalIssuesCount * 4 - overdueTasksCount * 3 + completedTasksCount * 4)),
+  );
+
+  const rejectedDecisions = ((rejectedRes.data ?? []) as Record<string, unknown>[]).map((rec, index) => {
+    const issueJoin = Array.isArray(rec.issues) ? rec.issues[0] : (rec.issues as Record<string, unknown> | null);
+    const econ =
+      rec.unit_economics && Object.keys(rec.unit_economics as Record<string, unknown>).length > 0
+        ? rec.unit_economics
+        : calculateUnitEconomics({
+            selling_price: 0,
+            unit_cost: 0,
+            marketplace_fee_pct: 14.5,
+            fulfillment_cost: 0,
+            shipping_cost: 0,
+            vat_rate_pct: 15,
+            ad_cost_per_unit: 0,
+            min_margin_pct: 10,
+          });
+    return {
+      id: String(rec.decision_key),
+      sku: String(rec.sku),
+      productTitle: String(issueJoin?.product_title ?? rec.sku),
+      channel: rec.channel as MarketplaceChannel,
+      category: String(rec.category),
+      severity: (issueJoin?.severity as 'critical' | 'high' | 'medium') ?? 'high',
+      priorityRank: index + 1,
+      priorityScore: Number(rec.priority_score),
+      issue: String(issueJoin?.title ?? rec.category),
+      whyItHappened: String(issueJoin?.root_cause ?? ''),
+      whatMustBeDone: String(rec.recommended_action),
+      whoShouldDoIt: String(rec.owner_role),
+      whenItShouldBeDone: String(rec.due_date),
+      expectedResult: String(rec.expected_result),
+      estimatedRevenueAtRisk: Number(rec.estimated_revenue_at_risk_14d),
+      estimatedNetMarginRisk14d: Number(rec.estimated_net_margin_risk_14d),
+      estimatedRecoverableRevenue: Number(rec.estimated_recoverable_margin_14d),
+      estimatedRecoverableMargin: Number(rec.estimated_recoverable_margin_14d),
+      workingCapitalTrapped: Number(rec.working_capital_trapped),
+      storageFeeExposure: Number(rec.storage_fee_exposure),
+      returnCostExposure: Number(rec.return_cost_exposure_14d),
+      confidenceScore: Number(rec.confidence_score),
+      unitEconomics: econ,
+      trustAudit: {
+        dataUsed: '',
+        ruleTriggered: '',
+        calculation: '',
+        confidence: `${rec.confidence_score}%`,
+        ifDoNothing: '',
+        ifAct: String(rec.expected_result),
+      },
+      safetyBlockedPriceCut: Boolean(rec.safety_blocked_price_cut),
+      playbook: {
+        title: `${CHANNEL_NAMES[rec.channel as MarketplaceChannel] || rec.channel} Execution Playbook`,
+        steps: [{ stepNumber: 1, instruction: String(rec.recommended_action), completed: false }],
+        expectedOutcome: String(rec.expected_result),
+        estimatedTimeLabel: '25 mins',
+      },
+      rootCauseMetrics: Array.isArray(issueJoin?.root_cause_metrics) ? issueJoin.root_cause_metrics : [],
+      actionType: String(rec.action_type),
+      suggestedTargetPrice: rec.suggested_target_price !== null ? Number(rec.suggested_target_price) : undefined,
+      suggestedReorderUnits: rec.suggested_reorder_units !== null ? Number(rec.suggested_reorder_units) : undefined,
+      detectedAt: String(issueJoin?.detected_at ?? rec.presented_at),
+      lifecycleStatus: String(rec.lifecycle_status),
+      calibrationAdjustmentPct: Number(rec.calibration_adjustment_pct ?? 0),
+    };
+  });
+
+  return {
+    generatedAt: nowIso,
+    merchantName: workspace.name,
+    currency: workspace.default_currency ?? 'ZAR',
+    sourceLabel: `Supabase PostgreSQL (${records.length} live SKUs)`,
+    todayDate,
+    revenueAtRisk,
+    netMarginRisk14d,
+    revenueRecoverable,
+    workingCapitalTrapped,
+    storageFeeExposure,
+    returnCostExposure,
+    criticalIssuesCount,
+    highIssuesCount,
+    tasksDueTodayCount,
+    overdueTasksCount,
+    completedTasksCount,
+    revenueRecoveredThisMonth,
+    operationalPerformanceScore,
+    mostImportantAction: topDecision
+      ? {
+          headline: `${String(topDecision.issue)} — ${String(topDecision.productTitle)} (${CHANNEL_NAMES[topDecision.channel as MarketplaceChannel] ?? String(topDecision.channel)})`,
+          detail: `${String(topDecision.whatMustBeDone)} Assigned to ${String(topDecision.whoShouldDoIt)}.`,
+          expectedRecovery: Number(topDecision.estimatedRecoverableMargin ?? 0),
+          channel: topDecision.channel as MarketplaceChannel,
+          taskId: topTask ? String(topTask.taskId) : undefined,
+        }
+      : null,
+    decisions: pagedDecisions,
+    rejectedDecisions,
+    tasks: pagedTasks,
+    learningHistory,
+    recommendationLedger,
+    recommendationAccuracy: {
+      totalPresented,
+      acceptedCount,
+      rejectedCount,
+      implementedCount,
+      verifiedCount,
+      pendingDecisionCount: Math.max(0, totalPresented - decidedCount),
+      acceptanceRatePct,
+      implementationRatePct,
+      verificationRatePct,
+      predictedRecoveryOnVerified,
+      verifiedRevenueRecoveredTotal,
+      revenueValidationAccuracyPct,
+      issueResolutionVerifiedCount,
+      issueResolutionValidationRatePct,
+      rejectionReasons,
+      categoryPerformance,
+      benchmarks,
+      continuousImprovementSummary:
+        totalPresented === 0
+          ? 'Upload marketplace exports in Data Centers to populate live Supabase decisions and feedback tracking.'
+          : `${totalPresented} live recommendations tracked in Supabase (${acceptedCount} accepted, ${verifiedCount} verified).`,
+    },
+    marketplaceStats,
+    dataCenters,
+    ceoSummary: {
+      revenueProtected: revenueRecoveredThisMonth,
+      revenueRecoveredThisMonth,
+      mostProblematicMarketplace: mostProblematic?.revenueAtRisk > 0 ? mostProblematic.name : 'No active channel risk',
+      fastestResolvingTeam: fastestTeam ? `${fastestTeam.team} (${fastestTeam.avgResolutionHours}h avg)` : 'Awaiting first resolution',
+      mostFrequentWeakness: topOperationalRisks[0]?.label ?? 'No active operational weaknesses',
+    },
+    monthlyImpact: {
+      issuesDetected: totalIssuesCount,
+      issuesResolved: activeHistoryCount,
+      resolutionRatePct,
+      avgResolutionTimeHours: avgResHours,
+      revenueAtRisk: netMarginRisk14d,
+      revenueRecovered: revenueRecoveredThisMonth,
+      topOperationalRisks,
+      topTeamPerformance,
+    },
+    records,
+    pagination: {
+      page: Number(pageData.page ?? reqPage),
+      pageSize: Number(pageData.pageSize ?? reqPageSize),
+      totalDecisions: Number(pageData.totalDecisions ?? pagedDecisions.length),
+      totalTasks: Number(pageData.totalTasks ?? pagedTasks.length),
+    },
   };
 }

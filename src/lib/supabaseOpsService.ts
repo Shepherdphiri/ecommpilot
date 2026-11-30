@@ -51,9 +51,47 @@ export async function fetchSupabaseWarRoomSnapshot(
 ): Promise<WarRoomSnapshot> {
   const res = await invokeEdgeFunction<{ ok: boolean; snapshot: WarRoomSnapshot }>('generate-war-room', {
     workspaceId,
+    page: 1,
+    pageSize: 250,
     ...(opts ?? {}),
   });
   return res.snapshot;
+}
+
+interface AnalysisBatchResponse {
+  ok: boolean;
+  analysis?: {
+    done: boolean;
+    status: string;
+    errorMessage?: string | null;
+    totalSkus?: number;
+    processedSkus?: number;
+    batchSkus?: string[];
+  };
+}
+
+async function runAnalysisJobToCompletion(workspaceId: string, analysisJobId: string): Promise<void> {
+  const maxIterations = 200;
+  for (let i = 0; i < maxIterations; i++) {
+    const res = await invokeEdgeFunction<AnalysisBatchResponse>('generate-war-room', {
+      workspaceId,
+      analysisJobId,
+      batchSize: 400,
+      returnSnapshot: false,
+    });
+    const analysis = res.analysis;
+    if (!analysis) break;
+    if (analysis.status === 'failed') {
+      throw new Error(analysis.errorMessage || 'War Room analysis job failed.');
+    }
+    if (analysis.done) {
+      return;
+    }
+    if (!analysis.batchSkus || analysis.batchSkus.length === 0) {
+      // Another worker is completing the final batch; wait briefly before re-checking status.
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+  }
 }
 
 export async function uploadSlotToSupabase(params: {
@@ -111,7 +149,11 @@ export async function uploadSlotToSupabase(params: {
   }
 
   try {
-    const processed = await invokeEdgeFunction<{ ok: boolean; snapshot: WarRoomSnapshot }>(fnName, {
+    const processed = await invokeEdgeFunction<{
+      ok: boolean;
+      result?: { analysisJobId?: string };
+      snapshot?: WarRoomSnapshot;
+    }>(fnName, {
       workspaceId: params.workspaceId,
       slotId: params.slotId,
       uploadId: uploadLog.id,
@@ -122,7 +164,16 @@ export async function uploadSlotToSupabase(params: {
       fileSizeBytes: fileBlob.size,
     });
 
-    return processed.snapshot;
+    if (processed.result?.analysisJobId) {
+      await runAnalysisJobToCompletion(params.workspaceId, processed.result.analysisJobId);
+      return await fetchSupabaseWarRoomSnapshot(params.workspaceId, { page: 1, pageSize: 250 });
+    }
+
+    if (processed.snapshot) {
+      return processed.snapshot;
+    }
+
+    return await fetchSupabaseWarRoomSnapshot(params.workspaceId, { page: 1, pageSize: 250 });
   } catch (err) {
     await sb
       .from('marketplace_uploads')
@@ -140,11 +191,23 @@ export async function clearSlotInSupabase(
   workspaceId: string,
   params: { slotId?: MarketplaceFeedSlotId; channel?: ChannelId },
 ): Promise<WarRoomSnapshot> {
-  const res = await invokeEdgeFunction<{ ok: boolean; snapshot: WarRoomSnapshot }>('generate-war-room', {
+  const res = await invokeEdgeFunction<{
+    ok: boolean;
+    analysisJobId?: string;
+    snapshot: WarRoomSnapshot;
+  }>('generate-war-room', {
     workspaceId,
     clearSlotId: params.slotId,
     clearChannel: params.channel,
+    page: 1,
+    pageSize: 250,
   });
+
+  if (res.analysisJobId) {
+    await runAnalysisJobToCompletion(workspaceId, res.analysisJobId);
+    return await fetchSupabaseWarRoomSnapshot(workspaceId, { page: 1, pageSize: 250 });
+  }
+
   return res.snapshot;
 }
 

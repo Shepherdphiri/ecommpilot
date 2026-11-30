@@ -90,6 +90,48 @@ export async function fetchAllPaged<T>(
   return all;
 }
 
+export async function runInBatches<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, concurrency);
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+
+  async function runWorker() {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => runWorker());
+  await Promise.all(workers);
+  return results;
+}
+
+export async function fetchAllPagedParallel<T>(
+  totalCount: number,
+  fetchPage: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>,
+  pageSize = 1000,
+  concurrency = 4,
+): Promise<T[]> {
+  if (totalCount <= 0) return [];
+  const ranges: Array<{ from: number; to: number }> = [];
+  for (let from = 0; from < totalCount; from += pageSize) {
+    ranges.push({ from, to: Math.min(totalCount - 1, from + pageSize - 1) });
+  }
+  const pages = await runInBatches(ranges, concurrency, async (r) => {
+    const { data, error } = await fetchPage(r.from, r.to);
+    if (error) throw error;
+    return data ?? [];
+  });
+  return pages.flat();
+}
+
 export interface AuthContext {
   userId: string;
   email: string;
