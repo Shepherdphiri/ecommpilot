@@ -1,5 +1,5 @@
 import { handleCors, jsonResponse } from '../_shared/cors.ts';
-import { requireWorkspaceAuth, ResponseError, WorkspaceRole } from '../_shared/supabase.ts';
+import { AuthContext, requireWorkspaceAuth, ResponseError, WorkspaceRole } from '../_shared/supabase.ts';
 
 const VALID_ROLES: WorkspaceRole[] = [
   'Owner',
@@ -436,13 +436,7 @@ Deno.serve(async (req) => {
   }
 });
 
-async function buildSaasStateResponse(ctx: {
-  userId: string;
-  email: string;
-  workspaceId: string;
-  role: WorkspaceRole;
-  adminClient: ReturnType<typeof import('https://esm.sh/@supabase/supabase-js@2.49.1').createClient>;
-}) {
+async function buildSaasStateResponse(ctx: AuthContext) {
   const [wsRes, membersRes, invitesRes, logsRes, profileRes, uploadsRes] = await Promise.all([
     ctx.adminClient
       .from('workspaces')
