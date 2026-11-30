@@ -52,3 +52,7 @@ verify_jwt = true
 
 [functions.operations-director]
 verify_jwt = true
+
+[functions.manage-team-workspace]
+verify_jwt = true
+

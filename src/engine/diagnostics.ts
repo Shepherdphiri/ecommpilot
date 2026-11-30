@@ -1406,7 +1406,12 @@ export function buildWarRoomSnapshot(
 
     if (lifecycleStatus === 'rejected') {
       rejectedDecisions.push(enrichedDecision);
-    } else if (status !== 'Resolved' && status !== 'Cancelled') {
+    } else if (
+      lifecycleStatus !== 'implemented' &&
+      lifecycleStatus !== 'verified' &&
+      status !== 'Resolved' &&
+      status !== 'Cancelled'
+    ) {
       activeDecisions.push(enrichedDecision);
     }
   }

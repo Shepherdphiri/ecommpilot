@@ -29,10 +29,19 @@ Deno.serve(async (req: Request) => {
       auth.adminClient.from('product_channels').select('id, channel, channel_sku, selling_price, unit_cost, listing_status, buy_box_owned, return_rate_pct').eq('workspace_id', workspaceId).limit(100),
       auth.adminClient.from('inventory_snapshots').select('product_channel_id, available_inventory, days_cover, lead_time_days, daily_velocity, dispatch_sla_breach_pct').eq('workspace_id', workspaceId).eq('is_current', true).limit(100),
       auth.adminClient.from('orders').select('channel, order_status, gross_amount, sla_breached, ordered_at').eq('workspace_id', workspaceId).order('ordered_at', { ascending: false }).limit(50),
-      auth.adminClient.from('issues').select('decision_key, channel, sku, product_title, category, severity, title, root_cause, status').eq('workspace_id', workspaceId).eq('status', 'open').limit(40),
+      auth.adminClient.from('issues').select('decision_key, channel, sku, product_title, category, severity, title, root_cause, status').eq('workspace_id', workspaceId).in('status', ['open', 'in_progress']).limit(40),
       auth.adminClient.from('tasks').select('task_code, channel, sku, product_title, priority, assigned_role, status, due_date').eq('workspace_id', workspaceId).neq('status', 'Resolved').neq('status', 'Cancelled').limit(40),
-      auth.adminClient.from('recommendations').select('decision_key, channel, sku, recommended_action, expected_result, owner_role, estimated_revenue_at_risk_14d, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, confidence_score, lifecycle_status').eq('workspace_id', workspaceId).neq('lifecycle_status', 'rejected').order('priority_score', { ascending: false }).limit(25),
+      auth.adminClient.from('recommendations').select('decision_key, channel, sku, recommended_action, expected_result, owner_role, estimated_revenue_at_risk_14d, estimated_net_margin_risk_14d, estimated_recoverable_margin_14d, confidence_score, lifecycle_status').eq('workspace_id', workspaceId).in('lifecycle_status', ['presented', 'accepted']).order('priority_score', { ascending: false }).limit(25),
     ]);
+
+    if (wsRes.error) throw wsRes.error;
+    if (productsRes.error) throw productsRes.error;
+    if (channelsRes.error) throw channelsRes.error;
+    if (inventoryRes.error) throw inventoryRes.error;
+    if (ordersRes.error) throw ordersRes.error;
+    if (issuesRes.error) throw issuesRes.error;
+    if (tasksRes.error) throw tasksRes.error;
+    if (recsRes.error) throw recsRes.error;
 
     const workspace = wsRes.data;
     const currency = workspace?.default_currency ?? 'ZAR';
@@ -97,51 +106,56 @@ Deno.serve(async (req: Request) => {
       activeTasks: tasks.slice(0, 12),
     };
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [
-        'You are the Head of Ecommerce Operations Director for EcomPilot AI.',
-        'Base your answer STRICTLY on the live Supabase PostgreSQL records below. Never invent SKUs or numbers.',
-        `Live Database State:\n${JSON.stringify(liveContext)}`,
-        `Merchant Question: ${question}`,
-      ].join('\n\n'),
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            headlineDecision: { type: Type.STRING },
-            directAnswer: { type: Type.STRING },
-            actionPlan: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  step: { type: Type.INTEGER },
-                  marketplace: { type: Type.STRING },
-                  action: { type: Type.STRING },
-                  owner: { type: Type.STRING },
-                  expectedRecovery: { type: Type.STRING },
+    let answer = buildDeterministicLiveAnswer();
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: [
+          'You are the Head of Ecommerce Operations Director for EcomPilot AI.',
+          'Base your answer STRICTLY on the live Supabase PostgreSQL records below. Never invent SKUs or numbers.',
+          `Live Database State:\n${JSON.stringify(liveContext)}`,
+          `Merchant Question: ${question}`,
+        ].join('\n\n'),
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              headlineDecision: { type: Type.STRING },
+              directAnswer: { type: Type.STRING },
+              actionPlan: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    step: { type: Type.INTEGER },
+                    marketplace: { type: Type.STRING },
+                    action: { type: Type.STRING },
+                    owner: { type: Type.STRING },
+                    expectedRecovery: { type: Type.STRING },
+                  },
+                  required: ['step', 'marketplace', 'action', 'owner', 'expectedRecovery'],
                 },
-                required: ['step', 'marketplace', 'action', 'owner', 'expectedRecovery'],
               },
             },
+            required: ['headlineDecision', 'directAnswer', 'actionPlan'],
           },
-          required: ['headlineDecision', 'directAnswer', 'actionPlan'],
         },
-      },
-    });
+      });
 
-    const parsed = JSON.parse(response.text || '{}');
-    const answer = {
-      question,
-      headlineDecision: parsed.headlineDecision || buildDeterministicLiveAnswer().headlineDecision,
-      directAnswer: parsed.directAnswer || buildDeterministicLiveAnswer().directAnswer,
-      actionPlan: Array.isArray(parsed.actionPlan) && parsed.actionPlan.length > 0
-        ? parsed.actionPlan
-        : buildDeterministicLiveAnswer().actionPlan,
-      generatedAt: new Date().toISOString(),
-    };
+      const parsed = JSON.parse(response.text || '{}');
+      answer = {
+        question,
+        headlineDecision: parsed.headlineDecision || answer.headlineDecision,
+        directAnswer: parsed.directAnswer || answer.directAnswer,
+        actionPlan: Array.isArray(parsed.actionPlan) && parsed.actionPlan.length > 0
+          ? parsed.actionPlan
+          : answer.actionPlan,
+        generatedAt: new Date().toISOString(),
+      };
+    } catch (aiErr) {
+      console.warn('Operations Director Gemini fallback triggered:', aiErr instanceof Error ? aiErr.message : aiErr);
+    }
 
     return new Response(JSON.stringify({ ok: true, answer }), {
       status: 200,

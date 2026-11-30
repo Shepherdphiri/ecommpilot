@@ -66,6 +66,9 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
   const [completedSteps, setCompletedSteps] = useState<number[]>([]);
   const [saving, setSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [validationBusyId, setValidationBusyId] = useState<string | null>(null);
   const [validatingId, setValidatingId] = useState<string | null>(null);
   const [validateAmount, setValidateAmount] = useState<number>(0);
   const [validateNotes, setValidateNotes] = useState('');
@@ -81,18 +84,26 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
       selectedTask.playbook.steps.filter((s) => s.completed).map((s) => s.stepNumber),
     );
     setStatusMessage(null);
+    setErrorMsg(null);
   }, [selectedTask?.taskId]);
 
   const handleToggleStep = async (stepNumber: number) => {
     if (!selectedTask) return;
+    const prevSteps = completedSteps;
     const next = completedSteps.includes(stepNumber)
       ? completedSteps.filter((n) => n !== stepNumber)
       : [...completedSteps, stepNumber];
     setCompletedSteps(next);
-    await onSaveProgress(selectedTask.taskId, {
-      completedStepNumbers: next,
-      status: selectedTask.status === 'Open' ? 'In Progress' : selectedTask.status,
-    });
+    setErrorMsg(null);
+    try {
+      await onSaveProgress(selectedTask.taskId, {
+        completedStepNumbers: next,
+        status: selectedTask.status === 'Open' ? 'In Progress' : selectedTask.status,
+      });
+    } catch (err) {
+      setCompletedSteps(prevSteps);
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save step progress.');
+    }
   };
 
   const handleEvidencePick = (file: File | undefined) => {
@@ -105,6 +116,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
     if (!selectedTask) return;
     setSaving(true);
     setStatusMessage(null);
+    setErrorMsg(null);
     try {
       await onResolveTask(selectedTask.taskId, {
         status: 'Resolved',
@@ -119,6 +131,8 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
       setStatusMessage(
         `Task ${selectedTask.taskId} marked fixed. ${formatMoney(recoveredAmount, currency)} logged to Historical Learning Engine.`,
       );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to mark task fixed.');
     } finally {
       setSaving(false);
     }
@@ -127,6 +141,8 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
   const handleSaveNotes = async () => {
     if (!selectedTask) return;
     setSaving(true);
+    setStatusMessage(null);
+    setErrorMsg(null);
     try {
       await onSaveProgress(selectedTask.taskId, {
         notes,
@@ -136,6 +152,8 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
       });
       setEvidenceFile(undefined);
       setStatusMessage('Progress notes and evidence saved.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save progress notes.');
     } finally {
       setSaving(false);
     }
@@ -174,7 +192,9 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
           <div className="divide-y divide-slate-200 max-h-[600px] overflow-y-auto">
             {activeTasks.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
-                All active tasks have been resolved.
+                {tasks.length === 0
+                  ? 'No tasks yet — upload marketplace exports to generate tasks.'
+                  : 'All active tasks have been resolved.'}
               </div>
             ) : (
               activeTasks.map((t) => {
@@ -347,6 +367,7 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,.csv,.txt"
                   onChange={(e) => handleEvidencePick(e.target.files?.[0])}
                   className="hidden"
                 />
@@ -358,6 +379,19 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                   Upload Evidence
                 </button>
               </div>
+
+              {errorMsg && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-900">
+                  <span>{errorMsg}</span>
+                  <button
+                    type="button"
+                    onClick={() => setErrorMsg(null)}
+                    className="underline shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
 
               {statusMessage && (
                 <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
@@ -612,6 +646,18 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
         </div>
 
         {/* Per-Recommendation Lifecycle & Outcome Validation Table */}
+        {validationError && (
+          <div className="mx-6 my-3 flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-900">
+            <span>{validationError}</span>
+            <button
+              type="button"
+              onClick={() => setValidationError(null)}
+              className="underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
@@ -691,10 +737,23 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                     {entry.status === 'rejected' ? (
                       <button
                         type="button"
-                        onClick={() =>
-                          onRecommendationFeedback(entry.decisionId, { outcome: 'restore' })
-                        }
-                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                        disabled={validationBusyId === entry.decisionId}
+                        onClick={async () => {
+                          setValidationError(null);
+                          setValidationBusyId(entry.decisionId);
+                          try {
+                            await onRecommendationFeedback(entry.decisionId, { outcome: 'restore' });
+                          } catch (err) {
+                            setValidationError(
+                              err instanceof Error
+                                ? err.message
+                                : 'Failed to restore recommendation.',
+                            );
+                          } finally {
+                            setValidationBusyId(null);
+                          }
+                        }}
+                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                       >
                         Restore
                       </button>
@@ -716,16 +775,29 @@ export const ResolutionCenter: React.FC<ResolutionCenterProps> = ({
                         <div className="flex gap-1.5">
                           <button
                             type="button"
+                            disabled={validationBusyId === entry.decisionId}
                             onClick={async () => {
-                              await onValidateRecommendation(entry.decisionId, {
-                                verifiedRevenueRecovered: validateAmount,
-                                validationNotes: validateNotes,
-                                issueResolvedConfirmed: true,
-                              });
-                              setValidatingId(null);
-                              setValidateNotes('');
+                              setValidationError(null);
+                              setValidationBusyId(entry.decisionId);
+                              try {
+                                await onValidateRecommendation(entry.decisionId, {
+                                  verifiedRevenueRecovered: validateAmount,
+                                  validationNotes: validateNotes,
+                                  issueResolvedConfirmed: true,
+                                });
+                                setValidatingId(null);
+                                setValidateNotes('');
+                              } catch (err) {
+                                setValidationError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Failed to validate recommendation outcome.',
+                                );
+                              } finally {
+                                setValidationBusyId(null);
+                              }
                             }}
-                            className="rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800"
+                            className="rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
                           >
                             Confirm
                           </button>

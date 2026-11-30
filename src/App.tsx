@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   Building2,
   Check,
@@ -185,6 +186,15 @@ function createFallbackSaasState(snapshot: WarRoomSnapshot): SaaSWorkspaceState 
   };
 }
 
+function createEmptySupabaseSnapshot(): WarRoomSnapshot {
+  return buildWarRoomSnapshot([], {
+    merchantName: 'Workspace',
+    currency: 'ZAR',
+    sourceLabel: 'Supabase PostgreSQL',
+    learningHistory: [],
+  });
+}
+
 export default function App() {
   const {
     supabaseEnabled,
@@ -194,6 +204,7 @@ export default function App() {
     memberships,
     activeWorkspaceId,
     activeWorkspaceRole,
+    canWriteOperations,
     setActiveWorkspaceId,
     createWorkspace,
     refreshMemberships,
@@ -213,17 +224,27 @@ export default function App() {
   const [newWorkspaceCurrency, setNewWorkspaceCurrency] = useState<CurrencyCode>('ZAR');
   const [creatingWorkspace, setCreatingWorkspace] = useState(false);
   const [createWsError, setCreateWsError] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
   // Local onboarding overlay overrides for Supabase mode
   const [supabaseOnboardingMap, setSupabaseOnboardingMap] = useState<
     Record<string, OnboardingState>
   >({});
 
+  const membershipsRef = useRef(memberships);
+  membershipsRef.current = memberships;
+  const supabaseOnboardingMapRef = useRef(supabaseOnboardingMap);
+  supabaseOnboardingMapRef.current = supabaseOnboardingMap;
+
   const [snapshot, setSnapshot] = useState<WarRoomSnapshot>(() =>
-    buildWarRoomSnapshot(DEFAULT_MERCHANT_RECORDS),
+    supabaseEnabled ? createEmptySupabaseSnapshot() : buildWarRoomSnapshot(DEFAULT_MERCHANT_RECORDS),
   );
   const [saasState, setSaasState] = useState<SaaSWorkspaceState>(() =>
-    createFallbackSaasState(buildWarRoomSnapshot(DEFAULT_MERCHANT_RECORDS)),
+    createFallbackSaasState(
+      supabaseEnabled
+        ? createEmptySupabaseSnapshot()
+        : buildWarRoomSnapshot(DEFAULT_MERCHANT_RECORDS),
+    ),
   );
   const [loadingInitial, setLoadingInitial] = useState(true);
 
@@ -234,15 +255,25 @@ export default function App() {
         return;
       }
       setLoadingInitial(true);
+      setWorkspaceError(null);
       try {
-        const [liveSnapshot, edgeSaas] = await Promise.all([
-          fetchSupabaseWarRoomSnapshot(activeWorkspaceId),
-          fetchSaasStateFromSupabase(activeWorkspaceId).catch(() => null),
-        ]);
+        const liveSnapshot = await fetchSupabaseWarRoomSnapshot(activeWorkspaceId);
         setSnapshot(liveSnapshot);
 
+        let saasErrMsg: string | null = null;
+        const edgeSaas = await fetchSaasStateFromSupabase(activeWorkspaceId).catch((err) => {
+          saasErrMsg =
+            err instanceof Error
+              ? err.message
+              : 'Failed to load workspace team & settings.';
+          return null;
+        });
+        if (saasErrMsg) {
+          setWorkspaceError(saasErrMsg);
+        }
+
         const hasUploads = liveSnapshot.dataCenters.some((dc) => dc.uploadedCount > 0);
-        const existingOnboarding = supabaseOnboardingMap[activeWorkspaceId] ?? {
+        const existingOnboarding = supabaseOnboardingMapRef.current[activeWorkspaceId] ?? {
           workspaceCreated: true,
           selectedMarketplace: null,
           firstExportUploaded: hasUploads,
@@ -252,12 +283,14 @@ export default function App() {
           showMarketplaceSetupModal: !hasUploads && liveSnapshot.records.length === 0,
         };
 
+        const currentMemberships = membershipsRef.current;
         if (edgeSaas) {
           setSaasState({
             workspace: edgeSaas.workspace,
-            workspaces: memberships.map((m) => ({
+            workspaces: currentMemberships.map((m) => ({
               id: m.workspaceId,
-              name: m.workspaceId === edgeSaas.workspace.id ? edgeSaas.workspace.name : m.workspaceName,
+              name:
+                m.workspaceId === edgeSaas.workspace.id ? edgeSaas.workspace.name : m.workspaceName,
               currency:
                 m.workspaceId === edgeSaas.workspace.id
                   ? edgeSaas.workspace.currency
@@ -275,45 +308,119 @@ export default function App() {
             onboarding: {
               ...existingOnboarding,
               firstExportUploaded: existingOnboarding.firstExportUploaded || hasUploads,
-              analysisGenerated: existingOnboarding.analysisGenerated || liveSnapshot.records.length > 0,
+              analysisGenerated:
+                existingOnboarding.analysisGenerated || liveSnapshot.records.length > 0,
             },
           });
         } else {
-          setSaasState(createFallbackSaasState(liveSnapshot));
+          const activeMem = currentMemberships.find((m) => m.workspaceId === activeWorkspaceId);
+          const resolvedName = profile?.fullName || user.email || 'Account User';
+          const resolvedEmail = user.email || '';
+          const resolvedRole = activeMem?.role || activeWorkspaceRole || 'Owner';
+          setSaasState({
+            workspace: {
+              id: activeWorkspaceId,
+              name: activeMem?.workspaceName || liveSnapshot.merchantName,
+              currency: activeMem?.defaultCurrency || liveSnapshot.currency,
+              createdAt: activeMem?.createdAt || liveSnapshot.generatedAt,
+              ownerName: resolvedName,
+              ownerEmail: resolvedEmail,
+              role: resolvedRole,
+              hasUploads,
+            },
+            workspaces: currentMemberships.map((m) => ({
+              id: m.workspaceId,
+              name: m.workspaceName,
+              currency: m.defaultCurrency,
+              createdAt: m.createdAt || liveSnapshot.generatedAt,
+              ownerName: resolvedName,
+              ownerEmail: resolvedEmail,
+              role: m.role,
+              hasUploads: m.workspaceId === activeWorkspaceId ? hasUploads : undefined,
+            })),
+            currentUser: {
+              id: user.id,
+              name: resolvedName,
+              email: resolvedEmail,
+              role: resolvedRole,
+              notificationPreferences: {
+                dailyBrief: true,
+                criticalAlerts: true,
+                stockoutAlerts: true,
+                weeklyDigest: true,
+                briefTime: '06:30',
+              },
+            },
+            teamMembers: [],
+            pendingInvites: [],
+            auditLogs: [],
+            onboarding: {
+              ...existingOnboarding,
+              firstExportUploaded: existingOnboarding.firstExportUploaded || hasUploads,
+              analysisGenerated:
+                existingOnboarding.analysisGenerated || liveSnapshot.records.length > 0,
+            },
+          });
         }
+      } catch (err) {
+        setSnapshot(createEmptySupabaseSnapshot());
+        setWorkspaceError(
+          err instanceof Error ? err.message : 'Failed to load workspace data from Supabase.',
+        );
       } finally {
         setLoadingInitial(false);
       }
       return;
     }
 
+    setWorkspaceError(null);
     try {
       const [opsRes, saasRes] = await Promise.all([
         fetch('/api/ops/state'),
         fetch('/api/saas/state'),
       ]);
-      if (opsRes.ok) {
-        const opsData = await opsRes.json();
-        if (opsData.snapshot) {
-          setSnapshot(opsData.snapshot as WarRoomSnapshot);
-        }
+      if (!opsRes.ok) {
+        throw new Error(`Failed to load operations state (HTTP ${opsRes.status}).`);
       }
-      if (saasRes.ok) {
-        const saasData = await saasRes.json();
-        if (saasData.saasState) {
-          setSaasState(saasData.saasState as SaaSWorkspaceState);
-        }
+      const opsData = await opsRes.json();
+      if (opsData.snapshot) {
+        setSnapshot(opsData.snapshot as WarRoomSnapshot);
       }
-    } catch {
-      // Fallback already initialized deterministically
+      if (!saasRes.ok) {
+        throw new Error(`Failed to load workspace state (HTTP ${saasRes.status}).`);
+      }
+      const saasData = await saasRes.json();
+      if (saasData.saasState) {
+        setSaasState(saasData.saasState as SaaSWorkspaceState);
+      }
+    } catch (err) {
+      setWorkspaceError(
+        err instanceof Error ? err.message : 'Failed to connect to operations backend.',
+      );
     } finally {
       setLoadingInitial(false);
     }
-  }, [supabaseEnabled, authLoading, user?.id, activeWorkspaceId, memberships, supabaseOnboardingMap]);
+  }, [supabaseEnabled, authLoading, user?.id, activeWorkspaceId]);
 
   useEffect(() => {
     void loadWorkspaceBundle();
   }, [loadWorkspaceBundle]);
+
+  useEffect(() => {
+    if (!supabaseEnabled) return;
+    setSaasState((prev) => ({
+      ...prev,
+      workspaces: memberships.map((m) => ({
+        id: m.workspaceId,
+        name: m.workspaceName,
+        currency: m.defaultCurrency,
+        createdAt: m.createdAt || prev.workspace.createdAt,
+        ownerName: prev.workspace.ownerName,
+        ownerEmail: prev.workspace.ownerEmail,
+        role: m.role,
+      })),
+    }));
+  }, [supabaseEnabled, memberships]);
 
   if (supabaseEnabled && authLoading) {
     return (
@@ -329,10 +436,19 @@ export default function App() {
 
   // ==================== OPERATIONS HANDLERS ====================
 
+  const assertCanWriteOperations = () => {
+    if (supabaseEnabled && !canWriteOperations) {
+      throw new Error(
+        `Your role (${activeWorkspaceRole ?? 'Executive'}) has read-only access. Ask a Workspace Owner or Admin for operational write permissions.`,
+      );
+    }
+  };
+
   const handleUpdateTask = async (
     taskId: string,
     patch: TaskOverride & { resolutionHoursOverride?: number },
   ) => {
+    assertCanWriteOperations();
     if (supabaseEnabled && activeWorkspaceId && user) {
       const next = await updateTaskInSupabase({
         workspaceId: activeWorkspaceId,
@@ -349,21 +465,22 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
     });
-    if (res.ok) {
-      const data = await res.json();
-      setSnapshot(data.snapshot as WarRoomSnapshot);
-      setSaasState((prev) => ({
-        ...prev,
-        onboarding: { ...prev.onboarding, tasksReviewed: true },
-      }));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || 'Failed to update task.');
     }
+    setSnapshot(data.snapshot as WarRoomSnapshot);
+    setSaasState((prev) => ({
+      ...prev,
+      onboarding: { ...prev.onboarding, tasksReviewed: true },
+    }));
   };
 
-  const handleTaskQuickUpdate = (
+  const handleTaskQuickUpdate = async (
     taskId: string,
     patch: { status?: TaskStatus; assignedTo?: SmartOwnerRole; dueDate?: string },
   ) => {
-    void handleUpdateTask(taskId, patch);
+    await handleUpdateTask(taskId, patch);
   };
 
   const handleRecommendationFeedback = async (
@@ -374,6 +491,7 @@ export default function App() {
       rejectionNote?: string;
     },
   ) => {
+    assertCanWriteOperations();
     if (supabaseEnabled && activeWorkspaceId && user) {
       const next = await submitRecommendationFeedbackToSupabase({
         workspaceId: activeWorkspaceId,
@@ -393,10 +511,11 @@ export default function App() {
         body: JSON.stringify(payload),
       },
     );
-    if (res.ok) {
-      const data = await res.json();
-      setSnapshot(data.snapshot as WarRoomSnapshot);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || 'Failed to save recommendation feedback.');
     }
+    setSnapshot(data.snapshot as WarRoomSnapshot);
   };
 
   const handleValidateRecommendation = async (
@@ -407,6 +526,7 @@ export default function App() {
       issueResolvedConfirmed?: boolean;
     },
   ) => {
+    assertCanWriteOperations();
     if (supabaseEnabled && activeWorkspaceId && user) {
       const next = await validateRecommendationInSupabase({
         workspaceId: activeWorkspaceId,
@@ -426,10 +546,11 @@ export default function App() {
         body: JSON.stringify(payload),
       },
     );
-    if (res.ok) {
-      const data = await res.json();
-      setSnapshot(data.snapshot as WarRoomSnapshot);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || 'Failed to validate recommendation.');
     }
+    setSnapshot(data.snapshot as WarRoomSnapshot);
   };
 
   const handleOpenResolution = (task: ExecutionTask) => {
@@ -459,6 +580,7 @@ export default function App() {
     fileName?: string,
     sourceOrigin: 'csv_upload' | 'json_upload' | 'api_connector' = 'csv_upload',
   ) => {
+    assertCanWriteOperations();
     if (supabaseEnabled && activeWorkspaceId && user) {
       const next = await uploadSlotToSupabase({
         workspaceId: activeWorkspaceId,
@@ -492,9 +614,9 @@ export default function App() {
         sourceOrigin,
       }),
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || 'Marketplace upload failed.');
+      throw new Error((data as { error?: string }).error || 'Marketplace upload failed.');
     }
     setSnapshot(data.snapshot as WarRoomSnapshot);
     if (data.saasState) setSaasState(data.saasState as SaaSWorkspaceState);
@@ -504,6 +626,7 @@ export default function App() {
     slotId?: MarketplaceFeedSlotId;
     channel?: ChannelId;
   }) => {
+    assertCanWriteOperations();
     if (supabaseEnabled && activeWorkspaceId) {
       const next = await clearSlotInSupabase(activeWorkspaceId, params);
       setSnapshot(next);
@@ -515,10 +638,11 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
-    if (res.ok) {
-      const data = await res.json();
-      setSnapshot(data.snapshot as WarRoomSnapshot);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || 'Failed to clear uploaded slot.');
     }
+    setSnapshot(data.snapshot as WarRoomSnapshot);
   };
 
   const handleResetDemo = async () => {
@@ -530,15 +654,17 @@ export default function App() {
     }
 
     const res = await fetch('/api/ops/reset', { method: 'POST' });
-    if (res.ok) {
-      const data = await res.json();
-      setSnapshot(data.snapshot as WarRoomSnapshot);
-      if (data.saasState) setSaasState(data.saasState as SaaSWorkspaceState);
-      setFocusedTaskId(null);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || 'Failed to refresh workspace data.');
     }
+    setSnapshot(data.snapshot as WarRoomSnapshot);
+    if (data.saasState) setSaasState(data.saasState as SaaSWorkspaceState);
+    setFocusedTaskId(null);
   };
 
   const handleCurrencyChange = async (currency: CurrencyCode) => {
+    assertCanWriteOperations();
     if (supabaseEnabled && activeWorkspaceId) {
       const next = await updateWorkspaceCurrencyInSupabase(activeWorkspaceId, currency);
       setSnapshot(next);
@@ -551,11 +677,12 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ currency }),
     });
-    if (res.ok) {
-      const data = await res.json();
-      setSnapshot(data.snapshot as WarRoomSnapshot);
-      if (data.saasState) setSaasState(data.saasState as SaaSWorkspaceState);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || 'Failed to update reporting currency.');
     }
+    setSnapshot(data.snapshot as WarRoomSnapshot);
+    if (data.saasState) setSaasState(data.saasState as SaaSWorkspaceState);
   };
 
   // ==================== SAAS WORKSPACE, TEAM & ONBOARDING HANDLERS ====================
@@ -796,11 +923,15 @@ export default function App() {
       ...prev,
       onboarding: { ...prev.onboarding, ...patch },
     }));
-    await fetch('/api/saas/onboarding', {
+    const res = await fetch('/api/saas/onboarding', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data as { error?: string }).error || 'Failed to update onboarding status.');
+    }
   };
 
   const handleSelectOnboardingMarketplace = (ch: ChannelId) => {
@@ -1151,6 +1282,31 @@ export default function App() {
 
         <main className="flex-1 p-6 lg:p-8 print:p-0">
           <div className="mx-auto max-w-[1280px] print:max-w-none">
+            {workspaceError && (
+              <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900 print:hidden">
+                <div className="flex items-center gap-2.5">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-red-700" />
+                  <span className="font-medium">{workspaceError}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void loadWorkspaceBundle()}
+                    className="rounded-md border border-red-300 bg-white px-2.5 py-1 font-semibold text-red-800 hover:bg-red-100"
+                  >
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWorkspaceError(null)}
+                    className="font-medium text-red-700 underline"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
             {showGettingStarted && (
               <GettingStartedChecklist
                 workspaceName={displayWorkspaceName}

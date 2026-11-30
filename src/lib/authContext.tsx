@@ -209,6 +209,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (error) throw error;
 
     if (data.session?.user) {
+      try {
+        await sb.rpc('accept_pending_workspace_invites');
+      } catch {
+        // Safe no-op if no pending invites
+      }
+
+      const { data: existingMems } = await sb
+        .from('workspace_members')
+        .select('workspace_id')
+        .eq('user_id', data.session.user.id)
+        .eq('status', 'active');
+
+      if ((existingMems ?? []).length > 0) {
+        await loadUserWorkspaceData(data.session.user.id);
+        return { requiresEmailConfirmation: false };
+      }
+
       const wsName = params.workspaceName?.trim() || `${params.fullName.trim() || 'Merchant'} Operations`;
       await createWorkspace(wsName, params.currency ?? 'ZAR');
       return { requiresEmailConfirmation: false };

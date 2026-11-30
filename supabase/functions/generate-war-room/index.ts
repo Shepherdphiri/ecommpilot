@@ -22,23 +22,55 @@ Deno.serve(async (req: Request) => {
       }
 
       if (clearSlotId) {
-        await auth.adminClient
+        const { data: slotUploads, error: lookupErr } = await auth.adminClient
+          .from('marketplace_uploads')
+          .select('channel')
+          .eq('workspace_id', workspaceId)
+          .eq('slot_id', clearSlotId)
+          .limit(1);
+        if (lookupErr) throw lookupErr;
+
+        const targetChannel = slotUploads?.[0]?.channel ? String(slotUploads[0].channel) : undefined;
+
+        const { error: delSlotErr } = await auth.adminClient
           .from('marketplace_uploads')
           .delete()
           .eq('workspace_id', workspaceId)
           .eq('slot_id', clearSlotId);
+        if (delSlotErr) throw delSlotErr;
+
+        if (targetChannel) {
+          const { count: remainingCount, error: remErr } = await auth.adminClient
+            .from('marketplace_uploads')
+            .select('id', { count: 'exact', head: true })
+            .eq('workspace_id', workspaceId)
+            .eq('channel', targetChannel)
+            .eq('processing_status', 'processed');
+          if (remErr) throw remErr;
+
+          if ((remainingCount ?? 0) === 0) {
+            const { error: delPcErr } = await auth.adminClient
+              .from('product_channels')
+              .delete()
+              .eq('workspace_id', workspaceId)
+              .eq('channel', targetChannel);
+            if (delPcErr) throw delPcErr;
+          }
+        }
       } else if (clearChannel) {
-        await auth.adminClient
+        const { error: delUploadsErr } = await auth.adminClient
           .from('marketplace_uploads')
           .delete()
           .eq('workspace_id', workspaceId)
           .eq('channel', clearChannel);
+        if (delUploadsErr) throw delUploadsErr;
 
-        await auth.adminClient
+        const { error: delChannelsErr } = await auth.adminClient
           .from('product_channels')
           .delete()
           .eq('workspace_id', workspaceId)
           .eq('channel', clearChannel);
+        if (delChannelsErr) throw delChannelsErr;
       }
 
       await rebuildWorkspaceWarRoom(auth.adminClient, workspaceId);

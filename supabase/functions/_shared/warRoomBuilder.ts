@@ -261,9 +261,8 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
     adminClient.from('marketplace_uploads').select('*').eq('workspace_id', workspaceId).order('uploaded_at', { ascending: false }),
     adminClient
       .from('product_channels')
-      .select('*, products!inner(title, category, collection), inventory_snapshots!inner(*)')
-      .eq('workspace_id', workspaceId)
-      .eq('inventory_snapshots.is_current', true),
+      .select('*, products(title, category, collection), inventory_snapshots(*)')
+      .eq('workspace_id', workspaceId),
     adminClient.from('issues').select('*').eq('workspace_id', workspaceId),
     adminClient.from('recommendations').select('*').eq('workspace_id', workspaceId).order('priority_score', { ascending: false }),
     adminClient.from('trust_audits').select('*').eq('workspace_id', workspaceId),
@@ -273,6 +272,14 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
   ]);
 
   if (wsRes.error) throw wsRes.error;
+  if (uploadsRes.error) throw uploadsRes.error;
+  if (catalogRes.error) throw catalogRes.error;
+  if (issuesRes.error) throw issuesRes.error;
+  if (recsRes.error) throw recsRes.error;
+  if (auditsRes.error) throw auditsRes.error;
+  if (tasksRes.error) throw tasksRes.error;
+  if (feedbackRes.error) throw feedbackRes.error;
+  if (historyRes.error) throw historyRes.error;
   const workspace = wsRes.data;
 
   // Map latest processed upload per slot
@@ -351,7 +358,12 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
   // Records formatted for UI
   const records = (catalogRes.data ?? []).map((pc) => {
     const prod = Array.isArray(pc.products) ? pc.products[0] : pc.products;
-    const snap = Array.isArray(pc.inventory_snapshots) ? pc.inventory_snapshots[0] : pc.inventory_snapshots;
+    const snapList = Array.isArray(pc.inventory_snapshots)
+      ? pc.inventory_snapshots
+      : pc.inventory_snapshots
+        ? [pc.inventory_snapshots]
+        : [];
+    const snap = snapList.find((s: { is_current?: boolean }) => s.is_current) ?? snapList[0];
     return {
       sku: pc.channel_sku,
       title: prod?.title ?? pc.channel_sku,
@@ -472,12 +484,23 @@ export async function buildWarRoomSnapshotFromDb(adminClient: SupabaseClient, wo
       suggestedReorderUnits: rec.suggested_reorder_units !== null ? Number(rec.suggested_reorder_units) : undefined,
       detectedAt: String(issue?.detected_at ?? rec.presented_at),
       lifecycleStatus: rec.lifecycle_status,
+      issueStatus: String(issue?.status ?? 'open'),
+      taskStatus: String(taskRow?.status ?? 'Open'),
       calibrationAdjustmentPct: Number(rec.calibration_adjustment_pct ?? 0),
     };
   });
 
   const decisions = allMappedDecisions
-    .filter((d) => d.lifecycleStatus !== 'rejected')
+    .filter(
+      (d) =>
+        d.lifecycleStatus !== 'rejected' &&
+        d.lifecycleStatus !== 'implemented' &&
+        d.lifecycleStatus !== 'verified' &&
+        d.issueStatus !== 'resolved' &&
+        d.issueStatus !== 'dismissed' &&
+        d.taskStatus !== 'Resolved' &&
+        d.taskStatus !== 'Cancelled',
+    )
     .map((d, idx) => ({ ...d, priorityRank: idx + 1 }));
   const rejectedDecisions = allMappedDecisions.filter((d) => d.lifecycleStatus === 'rejected');
 

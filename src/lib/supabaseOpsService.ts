@@ -88,18 +88,30 @@ export async function uploadSlotToSupabase(params: {
     throw new Error(logErr?.message || 'Failed to record upload in marketplace_uploads table.');
   }
 
-  const processed = await invokeEdgeFunction<{ ok: boolean; snapshot: WarRoomSnapshot }>(fnName, {
-    workspaceId: params.workspaceId,
-    slotId: params.slotId,
-    uploadId: uploadLog.id,
-    storageBucket,
-    storagePath,
-    fileFormat: params.format,
-    fileName: effectiveName,
-    fileSizeBytes: fileBlob.size,
-  });
+  try {
+    const processed = await invokeEdgeFunction<{ ok: boolean; snapshot: WarRoomSnapshot }>(fnName, {
+      workspaceId: params.workspaceId,
+      slotId: params.slotId,
+      uploadId: uploadLog.id,
+      storageBucket,
+      storagePath,
+      fileFormat: params.format,
+      fileName: effectiveName,
+      fileSizeBytes: fileBlob.size,
+    });
 
-  return processed.snapshot;
+    return processed.snapshot;
+  } catch (err) {
+    await sb
+      .from('marketplace_uploads')
+      .update({
+        processing_status: 'failed',
+        error_message: err instanceof Error ? err.message : 'Edge processor invocation failed.',
+      })
+      .eq('id', uploadLog.id)
+      .eq('workspace_id', params.workspaceId);
+    throw err;
+  }
 }
 
 export async function clearSlotInSupabase(
@@ -164,7 +176,7 @@ export async function updateTaskInSupabase(params: {
   if (evidencePath) taskUpdate.evidence_path = evidencePath;
   if (evidenceFileName) taskUpdate.evidence_file_name = evidenceFileName;
 
-  if (nextStatus === 'Resolved') {
+  if (nextStatus === 'Resolved' && taskRow.status !== 'Resolved') {
     const recMeta = Array.isArray(taskRow.recommendations) ? taskRow.recommendations[0] : taskRow.recommendations;
     const issueMeta = Array.isArray(taskRow.issues) ? taskRow.issues[0] : taskRow.issues;
     const resolvedHours = patch.resolutionHoursOverride ?? 6;
@@ -175,13 +187,14 @@ export async function updateTaskInSupabase(params: {
     taskUpdate.resolution_time_hours = resolvedHours;
     taskUpdate.recovered_revenue_actual = recoveredVal;
 
-    await sb
+    const { error: issErr } = await sb
       .from('issues')
       .update({ status: 'resolved', resolved_at: nowIso })
       .eq('id', taskRow.issue_id)
       .eq('workspace_id', workspaceId);
+    if (issErr) throw issErr;
 
-    await sb
+    const { error: recUpdErr } = await sb
       .from('recommendations')
       .update({
         lifecycle_status: 'implemented',
@@ -190,8 +203,9 @@ export async function updateTaskInSupabase(params: {
       })
       .eq('id', taskRow.recommendation_id)
       .eq('workspace_id', workspaceId);
+    if (recUpdErr) throw recUpdErr;
 
-    await sb.from('recommendation_feedback').insert({
+    const { error: fbErr } = await sb.from('recommendation_feedback').insert({
       workspace_id: workspaceId,
       recommendation_id: taskRow.recommendation_id,
       actor_user_id: userId,
@@ -200,8 +214,9 @@ export async function updateTaskInSupabase(params: {
       issue_validation_status: 'pending_reupload',
       issue_validation_detail: 'Marked fixed in Resolution Center; awaiting updated marketplace upload to confirm metric resolution.',
     });
+    if (fbErr) throw fbErr;
 
-    await sb.from('resolution_history').insert({
+    const { error: histErr } = await sb.from('resolution_history').insert({
       workspace_id: workspaceId,
       task_id: taskRow.id,
       recommendation_id: taskRow.recommendation_id,
@@ -224,6 +239,21 @@ export async function updateTaskInSupabase(params: {
       evidence_storage_path: evidencePath ?? null,
       resolved_at: nowIso,
     });
+    if (histErr) throw histErr;
+  } else if (nextStatus === 'Cancelled' && taskRow.status !== 'Cancelled') {
+    const { error: issErr } = await sb
+      .from('issues')
+      .update({ status: 'dismissed' })
+      .eq('id', taskRow.issue_id)
+      .eq('workspace_id', workspaceId);
+    if (issErr) throw issErr;
+
+    const { error: recErr } = await sb
+      .from('recommendations')
+      .update({ lifecycle_status: 'rejected', rejected_at: nowIso })
+      .eq('id', taskRow.recommendation_id)
+      .eq('workspace_id', workspaceId);
+    if (recErr) throw recErr;
   }
 
   const { error: updErr } = await sb
@@ -251,7 +281,7 @@ export async function submitRecommendationFeedbackToSupabase(params: {
 
   const { data: rec, error: recErr } = await sb
     .from('recommendations')
-    .select('id, lifecycle_status')
+    .select('id, issue_id, lifecycle_status')
     .eq('workspace_id', workspaceId)
     .eq('decision_key', decisionKey)
     .single();
@@ -263,14 +293,57 @@ export async function submitRecommendationFeedbackToSupabase(params: {
   if (payload.outcome === 'accepted') recPatch.accepted_at = nowIso;
   if (payload.outcome === 'rejected') recPatch.rejected_at = nowIso;
   if (payload.outcome === 'implemented') recPatch.implemented_at = nowIso;
+  if (payload.outcome === 'restore') recPatch.rejected_at = null;
 
-  await sb
+  const { error: recUpdErr } = await sb
     .from('recommendations')
     .update(recPatch)
     .eq('id', rec.id)
     .eq('workspace_id', workspaceId);
+  if (recUpdErr) throw recUpdErr;
 
-  await sb.from('recommendation_feedback').insert({
+  if (payload.outcome === 'rejected') {
+    const { error: issErr } = await sb
+      .from('issues')
+      .update({ status: 'dismissed' })
+      .eq('id', rec.issue_id)
+      .eq('workspace_id', workspaceId);
+    if (issErr) throw issErr;
+
+    const { error: tskErr } = await sb
+      .from('tasks')
+      .update({ status: 'Cancelled' })
+      .eq('recommendation_id', rec.id)
+      .eq('workspace_id', workspaceId)
+      .neq('status', 'Resolved');
+    if (tskErr) throw tskErr;
+  } else if (payload.outcome === 'restore') {
+    const { error: issErr } = await sb
+      .from('issues')
+      .update({ status: 'open', resolved_at: null })
+      .eq('id', rec.issue_id)
+      .eq('workspace_id', workspaceId)
+      .eq('status', 'dismissed');
+    if (issErr) throw issErr;
+
+    const { error: tskErr } = await sb
+      .from('tasks')
+      .update({ status: 'Open', resolved_at: null })
+      .eq('recommendation_id', rec.id)
+      .eq('workspace_id', workspaceId)
+      .eq('status', 'Cancelled');
+    if (tskErr) throw tskErr;
+  } else if (payload.outcome === 'accepted' || payload.outcome === 'implemented') {
+    const { error: tskErr } = await sb
+      .from('tasks')
+      .update({ status: 'In Progress' })
+      .eq('recommendation_id', rec.id)
+      .eq('workspace_id', workspaceId)
+      .eq('status', 'Open');
+    if (tskErr) throw tskErr;
+  }
+
+  const { error: fbErr } = await sb.from('recommendation_feedback').insert({
     workspace_id: workspaceId,
     recommendation_id: rec.id,
     actor_user_id: userId,
@@ -278,6 +351,7 @@ export async function submitRecommendationFeedbackToSupabase(params: {
     rejection_reason: payload.outcome === 'rejected' ? payload.rejectionReason ?? 'not_priority' : null,
     rejection_note: payload.rejectionNote ?? null,
   });
+  if (fbErr) throw fbErr;
 
   return fetchSupabaseWarRoomSnapshot(workspaceId);
 }
@@ -295,35 +369,79 @@ export async function validateRecommendationInSupabase(params: {
   const sb = getSupabaseClient();
   const { workspaceId, userId, decisionKey, payload } = params;
 
+  if (
+    typeof payload.verifiedRevenueRecovered !== 'number' ||
+    !Number.isFinite(payload.verifiedRevenueRecovered) ||
+    payload.verifiedRevenueRecovered < 0
+  ) {
+    throw new Error('Verified revenue recovered must be a non-negative number.');
+  }
+
   const { data: rec, error: recErr } = await sb
     .from('recommendations')
-    .select('id')
+    .select('id, issue_id')
     .eq('workspace_id', workspaceId)
     .eq('decision_key', decisionKey)
     .single();
   if (recErr || !rec) throw new Error(recErr?.message || `Recommendation ${decisionKey} not found.`);
 
   const nowIso = new Date().toISOString();
-  await sb
+  const roundedRecovery = Math.round(payload.verifiedRevenueRecovered);
+
+  const { error: recUpdErr } = await sb
     .from('recommendations')
     .update({
       lifecycle_status: 'verified',
       verified_at: nowIso,
-      verified_revenue_recovered: payload.verifiedRevenueRecovered,
+      verified_revenue_recovered: roundedRecovery,
     })
     .eq('id', rec.id)
     .eq('workspace_id', workspaceId);
+  if (recUpdErr) throw recUpdErr;
 
-  await sb.from('recommendation_feedback').insert({
+  if (payload.issueResolvedConfirmed) {
+    const { error: issErr } = await sb
+      .from('issues')
+      .update({ status: 'resolved', resolved_at: nowIso })
+      .eq('id', rec.issue_id)
+      .eq('workspace_id', workspaceId);
+    if (issErr) throw issErr;
+
+    const { error: tskErr } = await sb
+      .from('tasks')
+      .update({
+        status: 'Resolved',
+        resolved_at: nowIso,
+        recovered_revenue_actual: roundedRecovery,
+      })
+      .eq('recommendation_id', rec.id)
+      .eq('workspace_id', workspaceId)
+      .neq('status', 'Resolved');
+    if (tskErr) throw tskErr;
+  }
+
+  const { error: histErr } = await sb
+    .from('resolution_history')
+    .update({
+      recovered_revenue: roundedRecovery,
+      issue_validation_status: payload.issueResolvedConfirmed ? 'verified_fixed' : 'partial_fix',
+      issue_validation_detail: payload.validationNotes || 'Verified in Resolution Center.',
+    })
+    .eq('recommendation_id', rec.id)
+    .eq('workspace_id', workspaceId);
+  if (histErr) throw histErr;
+
+  const { error: fbErr } = await sb.from('recommendation_feedback').insert({
     workspace_id: workspaceId,
     recommendation_id: rec.id,
     actor_user_id: userId,
     outcome: 'verified',
-    verified_revenue_recovered: payload.verifiedRevenueRecovered,
+    verified_revenue_recovered: roundedRecovery,
     rejection_note: payload.validationNotes ?? null,
     issue_validation_status: payload.issueResolvedConfirmed ? 'verified_fixed' : 'partial_fix',
     issue_validation_detail: payload.validationNotes || 'Verified in Resolution Center.',
   });
+  if (fbErr) throw fbErr;
 
   return fetchSupabaseWarRoomSnapshot(workspaceId);
 }

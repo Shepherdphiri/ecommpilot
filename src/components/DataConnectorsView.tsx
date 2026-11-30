@@ -36,8 +36,8 @@ interface DataConnectorsViewProps {
     sourceOrigin?: 'csv_upload' | 'json_upload' | 'api_connector',
   ) => Promise<void>;
   onClearSlot: (params: { slotId?: MarketplaceFeedSlotId; channel?: ChannelId }) => Promise<void>;
-  onResetDemo: () => void;
-  onCurrencyChange: (currency: CurrencyCode) => void;
+  onResetDemo: () => Promise<void> | void;
+  onCurrencyChange: (currency: CurrencyCode) => Promise<void> | void;
   onGoToWarRoom: () => void;
   onOpenChannelCenter: (channel: ChannelId) => void;
 }
@@ -125,6 +125,8 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
       setSuccessMsg(
         `Cleared ${title.replace(/^Upload\s+/i, '')}. Dependent analyses are now marked blocked until re-uploaded.`,
       );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to clear uploaded slot.');
     } finally {
       setBusySlotId(null);
     }
@@ -139,6 +141,36 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
       setSuccessMsg(
         `Cleared all ${channelMeta.name} uploads. Upload individual exports below to watch analyses unlock step by step.`,
       );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : `Failed to clear ${channelMeta.name} uploads.`,
+      );
+    } finally {
+      setBusySlotId(null);
+    }
+  };
+
+  const handleResetClick = async () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusySlotId('reset_demo');
+    try {
+      await onResetDemo();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to refresh workspace data.');
+    } finally {
+      setBusySlotId(null);
+    }
+  };
+
+  const handleCurrencyClick = async (code: CurrencyCode) => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusySlotId('currency');
+    try {
+      await onCurrencyChange(code);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update reporting currency.');
     } finally {
       setBusySlotId(null);
     }
@@ -169,8 +201,9 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
                 <button
                   key={code}
                   type="button"
-                  onClick={() => onCurrencyChange(code)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  disabled={busySlotId !== null}
+                  onClick={() => void handleCurrencyClick(code)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors disabled:opacity-60 ${
                     snapshot.currency === code
                       ? 'bg-white text-blue-800 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -183,8 +216,9 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
 
             <button
               type="button"
-              onClick={onResetDemo}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              disabled={busySlotId !== null}
+              onClick={() => void handleResetClick()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Reset Demo Data

@@ -72,6 +72,7 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
   const [rejectionReason, setRejectionReason] = useState<RejectionReason>('margin_too_thin');
   const [rejectionNote, setRejectionNote] = useState('');
   const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [showRejected, setShowRejected] = useState(false);
 
   const findTaskForDecision = (dec: ExecutionDecision): ExecutionTask | undefined =>
@@ -90,12 +91,17 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
     },
   ) => {
     setSubmittingId(decisionId);
+    setFeedbackError(null);
     try {
       await onRecommendationFeedback(decisionId, payload);
       if (payload.outcome === 'rejected') {
         setRejectingId(null);
         setRejectionNote('');
       }
+    } catch (err) {
+      setFeedbackError(
+        err instanceof Error ? err.message : 'Failed to update recommendation status.',
+      );
     } finally {
       setSubmittingId(null);
     }
@@ -418,14 +424,31 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
           </button>
         </div>
 
+        {feedbackError && (
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-900">
+            <span>{feedbackError}</span>
+            <button
+              type="button"
+              onClick={() => setFeedbackError(null)}
+              className="underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {decisions.length === 0 ? (
           <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
             <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-600" />
             <h3 className="mt-3 text-base font-semibold text-slate-900">
-              All operational issues resolved
+              {snapshot.records.length === 0
+                ? 'No marketplace data uploaded yet'
+                : 'All operational issues resolved'}
             </h3>
             <p className="mt-1 text-xs text-slate-500">
-              Upload fresh marketplace exports or review the Historical Learning Engine in the Resolution Center.
+              {snapshot.records.length === 0
+                ? 'Upload marketplace exports in Marketplace Data Centers to populate diagnostics and execution tasks.'
+                : 'Upload fresh marketplace exports or review the Historical Learning Engine in the Resolution Center.'}
             </p>
           </div>
         ) : (

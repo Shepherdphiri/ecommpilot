@@ -105,7 +105,7 @@ Deno.serve(async (req) => {
           .eq('id', workspaceId);
         if (wsErr) throw wsErr;
 
-        await ctx.adminClient.from('workspace_audit_logs').insert({
+        const { error: logErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
           workspace_id: workspaceId,
           actor_user_id: ctx.userId,
           actor_email: ctx.email,
@@ -113,6 +113,7 @@ Deno.serve(async (req) => {
           target_email: null,
           details: `Updated workspace settings (${Object.keys(updateFields).join(', ')})`,
         });
+        if (logErr) throw logErr;
       }
 
       return await buildSaasStateResponse(ctx);
@@ -152,12 +153,13 @@ Deno.serve(async (req) => {
             throw new ResponseError(`${rawEmail} is already an active member of this workspace.`, 409);
           }
           // Reactivate suspended/invited existing profile directly
-          await ctx.adminClient
+          const { error: reactErr } = await ctx.adminClient
             .from('workspace_members')
             .update({ role, status: 'active', last_active_at: new Date().toISOString() })
             .eq('id', existingMember.id);
+          if (reactErr) throw reactErr;
 
-          await ctx.adminClient.from('workspace_audit_logs').insert({
+          const { error: auditErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
             workspace_id: workspaceId,
             actor_user_id: ctx.userId,
             actor_email: ctx.email,
@@ -165,17 +167,19 @@ Deno.serve(async (req) => {
             target_email: rawEmail,
             details: `Added existing user ${rawEmail} as ${role}`,
           });
+          if (auditErr) throw auditErr;
           return await buildSaasStateResponse(ctx);
         }
       }
 
       // Cancel any stale pending invite for this email so partial unique index stays clean
-      await ctx.adminClient
+      const { error: cancelStaleErr } = await ctx.adminClient
         .from('workspace_invites')
         .update({ status: 'cancelled' })
         .eq('workspace_id', workspaceId)
         .ilike('email', rawEmail)
         .eq('status', 'pending');
+      if (cancelStaleErr) throw cancelStaleErr;
 
       const { error: invErr } = await ctx.adminClient.from('workspace_invites').insert({
         workspace_id: workspaceId,
@@ -196,7 +200,7 @@ Deno.serve(async (req) => {
         }
       }
 
-      await ctx.adminClient.from('workspace_audit_logs').insert({
+      const { error: invAuditErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
         workspace_id: workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
@@ -204,6 +208,7 @@ Deno.serve(async (req) => {
         target_email: rawEmail,
         details: `Invited ${rawEmail} with role ${role}`,
       });
+      if (invAuditErr) throw invAuditErr;
 
       return await buildSaasStateResponse(ctx);
     }
@@ -221,13 +226,14 @@ Deno.serve(async (req) => {
         throw new ResponseError('Pending invitation not found.', 404);
       }
 
-      await ctx.adminClient
+      const { error: resUpdErr } = await ctx.adminClient
         .from('workspace_invites')
         .update({
           last_sent_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 14 * 86400000).toISOString(),
         })
         .eq('id', inviteId);
+      if (resUpdErr) throw resUpdErr;
 
       try {
         await ctx.adminClient.auth.admin.inviteUserByEmail(invite.email);
@@ -235,7 +241,7 @@ Deno.serve(async (req) => {
         // Ignore SMTP rate limits cleanly
       }
 
-      await ctx.adminClient.from('workspace_audit_logs').insert({
+      const { error: resLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
         workspace_id: workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
@@ -243,6 +249,7 @@ Deno.serve(async (req) => {
         target_email: invite.email,
         details: `Resent ${invite.role} invitation to ${invite.email}`,
       });
+      if (resLogErr) throw resLogErr;
 
       return await buildSaasStateResponse(ctx);
     }
@@ -260,12 +267,13 @@ Deno.serve(async (req) => {
         throw new ResponseError('Invitation not found.', 404);
       }
 
-      await ctx.adminClient
+      const { error: canErr } = await ctx.adminClient
         .from('workspace_invites')
         .update({ status: 'cancelled' })
         .eq('id', inviteId);
+      if (canErr) throw canErr;
 
-      await ctx.adminClient.from('workspace_audit_logs').insert({
+      const { error: canLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
         workspace_id: workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
@@ -273,6 +281,7 @@ Deno.serve(async (req) => {
         target_email: invite.email,
         details: `Cancelled pending invitation for ${invite.email}`,
       });
+      if (canLogErr) throw canLogErr;
 
       return await buildSaasStateResponse(ctx);
     }
@@ -312,10 +321,11 @@ Deno.serve(async (req) => {
         }
       }
 
-      await ctx.adminClient
+      const { error: roleUpdErr } = await ctx.adminClient
         .from('workspace_members')
         .update({ role: nextRole })
         .eq('id', memberId);
+      if (roleUpdErr) throw roleUpdErr;
 
       const { data: targetProfile } = await ctx.adminClient
         .from('users_profiles')
@@ -325,7 +335,7 @@ Deno.serve(async (req) => {
 
       const targetEmail = targetProfile?.email ?? target.user_id;
 
-      await ctx.adminClient.from('workspace_audit_logs').insert({
+      const { error: roleLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
         workspace_id: workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
@@ -333,6 +343,7 @@ Deno.serve(async (req) => {
         target_email: targetEmail,
         details: `Changed ${targetEmail} role from ${target.role} to ${nextRole}`,
       });
+      if (roleLogErr) throw roleLogErr;
 
       return await buildSaasStateResponse(ctx);
     }
@@ -357,10 +368,11 @@ Deno.serve(async (req) => {
       }
 
       const nextStatus = action === 'suspend_member' ? 'suspended' : 'active';
-      await ctx.adminClient
+      const { error: suspErr } = await ctx.adminClient
         .from('workspace_members')
         .update({ status: nextStatus })
         .eq('id', memberId);
+      if (suspErr) throw suspErr;
 
       const { data: targetProfile } = await ctx.adminClient
         .from('users_profiles')
@@ -370,7 +382,7 @@ Deno.serve(async (req) => {
 
       const targetEmail = targetProfile?.email ?? target.user_id;
 
-      await ctx.adminClient.from('workspace_audit_logs').insert({
+      const { error: suspLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
         workspace_id: workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
@@ -381,6 +393,7 @@ Deno.serve(async (req) => {
             ? `Suspended workspace access for ${targetEmail}`
             : `Reactivated workspace access for ${targetEmail}`,
       });
+      if (suspLogErr) throw suspLogErr;
 
       return await buildSaasStateResponse(ctx);
     }
@@ -412,12 +425,13 @@ Deno.serve(async (req) => {
 
       const targetEmail = targetProfile?.email ?? target.user_id;
 
-      await ctx.adminClient
+      const { error: remMemErr } = await ctx.adminClient
         .from('workspace_members')
         .delete()
         .eq('id', memberId);
+      if (remMemErr) throw remMemErr;
 
-      await ctx.adminClient.from('workspace_audit_logs').insert({
+      const { error: remLogErr } = await ctx.adminClient.from('workspace_audit_logs').insert({
         workspace_id: workspaceId,
         actor_user_id: ctx.userId,
         actor_email: ctx.email,
@@ -425,6 +439,7 @@ Deno.serve(async (req) => {
         target_email: targetEmail,
         details: `Removed ${targetEmail} (${target.role}) from workspace`,
       });
+      if (remLogErr) throw remLogErr;
 
       return await buildSaasStateResponse(ctx);
     }

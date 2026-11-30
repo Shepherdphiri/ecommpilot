@@ -16,7 +16,7 @@ interface TaskEngineViewProps {
   onUpdateTask: (
     taskId: string,
     patch: { status?: TaskStatus; assignedTo?: SmartOwnerRole; dueDate?: string },
-  ) => void;
+  ) => Promise<void> | void;
   onOpenResolution: (task: ExecutionTask) => void;
 }
 
@@ -48,6 +48,23 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<'active' | TaskStatus>('active');
   const [roleFilter, setRoleFilter] = useState<'all' | SmartOwnerRole>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [updatingTaskId, setUpdatingTaskId] = useState<string | null>(null);
+
+  const handleTaskChange = async (
+    taskId: string,
+    patch: { status?: TaskStatus; assignedTo?: SmartOwnerRole; dueDate?: string },
+  ) => {
+    setErrorMsg(null);
+    setUpdatingTaskId(taskId);
+    try {
+      await onUpdateTask(taskId, patch);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update task.');
+    } finally {
+      setUpdatingTaskId(null);
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -154,6 +171,19 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
         </div>
       </div>
 
+      {errorMsg && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-900">
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            className="underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Tasks Table / Cards */}
       {filtered.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
@@ -216,13 +246,14 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
                     <td className="px-4 py-4 whitespace-nowrap">
                       <select
                         value={t.assignedTo}
+                        disabled={updatingTaskId === t.taskId}
                         onChange={(e) =>
-                          onUpdateTask(t.taskId, {
+                          void handleTaskChange(t.taskId, {
                             assignedTo: e.target.value as SmartOwnerRole,
                           })
                         }
                         aria-label={`Assign ${t.taskId}`}
-                        className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-blue-700 focus:outline-none"
+                        className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-blue-700 focus:outline-none disabled:opacity-60"
                       >
                         {SMART_ROLES.map((r) => (
                           <option key={r} value={r}>
@@ -236,9 +267,10 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
                       <input
                         type="date"
                         value={t.dueDate}
-                        onChange={(e) => onUpdateTask(t.taskId, { dueDate: e.target.value })}
+                        disabled={updatingTaskId === t.taskId}
+                        onChange={(e) => void handleTaskChange(t.taskId, { dueDate: e.target.value })}
                         aria-label={`Due date for ${t.taskId}`}
-                        className={`rounded-md border px-2 py-1 text-xs tabular-nums focus:border-blue-700 focus:outline-none ${
+                        className={`rounded-md border px-2 py-1 text-xs tabular-nums focus:border-blue-700 focus:outline-none disabled:opacity-60 ${
                           isOverdue
                             ? 'border-red-300 bg-red-50 font-semibold text-red-800'
                             : 'border-slate-200 bg-white text-slate-800'
@@ -254,11 +286,12 @@ export const TaskEngineView: React.FC<TaskEngineViewProps> = ({
                     <td className="px-4 py-4 whitespace-nowrap">
                       <select
                         value={t.status}
+                        disabled={updatingTaskId === t.taskId}
                         onChange={(e) =>
-                          onUpdateTask(t.taskId, { status: e.target.value as TaskStatus })
+                          void handleTaskChange(t.taskId, { status: e.target.value as TaskStatus })
                         }
                         aria-label={`Status for ${t.taskId}`}
-                        className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-900 focus:border-blue-700 focus:outline-none"
+                        className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-900 focus:border-blue-700 focus:outline-none disabled:opacity-60"
                       >
                         {ALL_STATUSES.map((st) => (
                           <option key={st} value={st}>

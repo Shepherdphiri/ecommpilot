@@ -26,7 +26,7 @@ export const AuthGate: React.FC = () => {
           email,
           password,
           fullName,
-          workspaceName: workspaceName || `${fullName || 'Merchant'} Operations`,
+          workspaceName: workspaceName.trim() || undefined,
         });
         if (res.requiresEmailConfirmation) {
           setInfo('Account created. Check your inbox to confirm your email, then sign in.');
@@ -171,12 +171,11 @@ export const AuthGate: React.FC = () => {
               </div>
               <div>
                 <label htmlFor="auth-ws" className="block text-xs font-semibold text-slate-700">
-                  Workspace Name
+                  Workspace Name <span className="font-normal text-slate-400">(optional if invited)</span>
                 </label>
                 <input
                   id="auth-ws"
                   type="text"
-                  required
                   value={workspaceName}
                   onChange={(e) => setWorkspaceName(e.target.value)}
                   placeholder="Merchant Operations Workspace"

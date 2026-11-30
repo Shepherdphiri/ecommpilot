@@ -127,6 +127,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
 
   useEffect(() => {
+    setActiveTab(initialTab);
+    setFeedback(null);
+  }, [initialTab]);
+
+  useEffect(() => {
     setWsName(saasState.workspace.name);
     setWsCurrency(saasState.workspace.currency);
   }, [saasState.workspace.id, saasState.workspace.name, saasState.workspace.currency]);
