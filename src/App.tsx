@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   BarChart3,
   Building2,
   Check,
   CheckSquare,
   ChevronDown,
+  CreditCard,
   FileText,
   Globe,
   Hammer,
@@ -16,14 +18,18 @@ import {
   Menu,
   PackageCheck,
   Plus,
+  PlugZap,
   Printer,
+  ScrollText,
   Settings,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
   Store,
   Truck,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate.tsx';
@@ -36,6 +42,7 @@ import {
   MarketplaceSelectionModal,
 } from './components/OnboardingFlow.tsx';
 import { OperationsWarRoom } from './components/OperationsWarRoom.tsx';
+import { PlatformAdminSection, PlatformAdminView } from './components/PlatformAdminView.tsx';
 import { PrintablePdfView } from './components/PrintablePdfView.tsx';
 import { ResolutionCenter } from './components/ResolutionCenter.tsx';
 import { SettingsTabId, SettingsView } from './components/SettingsView.tsx';
@@ -93,7 +100,15 @@ type NavView =
   | 'upload'
   | 'email'
   | 'pdf'
-  | 'settings';
+  | 'settings'
+  | 'platform-workspaces'
+  | 'platform-users'
+  | 'platform-subscriptions'
+  | 'platform-connections'
+  | 'platform-audit'
+  | 'platform-health';
+
+type PlatformNavView = Extract<NavView, `platform-${string}`>;
 
 const NAV_ITEMS: {
   id: NavView;
@@ -109,6 +124,20 @@ const NAV_ITEMS: {
   { id: 'email', label: 'Email View', icon: Mail },
   { id: 'pdf', label: 'Printable PDF View', icon: FileText },
   { id: 'settings', label: 'Settings', icon: Settings },
+];
+
+const PLATFORM_ADMIN_ITEMS: {
+  id: PlatformNavView;
+  section: PlatformAdminSection;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'platform-workspaces', section: 'workspaces', label: 'Workspaces', icon: Building2 },
+  { id: 'platform-users', section: 'users', label: 'Users', icon: Users },
+  { id: 'platform-subscriptions', section: 'subscriptions', label: 'Subscriptions', icon: CreditCard },
+  { id: 'platform-connections', section: 'connections', label: 'Marketplace Connections', icon: PlugZap },
+  { id: 'platform-audit', section: 'audit', label: 'Audit Logs', icon: ScrollText },
+  { id: 'platform-health', section: 'health', label: 'System Health', icon: Activity },
 ];
 
 const QUICK_MARKETPLACES: {
@@ -218,6 +247,7 @@ export default function App() {
   } = useAuth();
 
   const [activeView, setActiveView] = useState<NavView>('warroom');
+  const isPlatformOwner = profile?.platformRole === 'platform_owner';
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('team');
   const [selectedChannel, setSelectedChannel] = useState<ChannelId>('takealot');
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
@@ -270,6 +300,12 @@ export default function App() {
     ),
   );
   const [loadingInitial, setLoadingInitial] = useState(true);
+
+  useEffect(() => {
+    if (!isPlatformOwner && activeView.startsWith('platform-')) {
+      setActiveView('warroom');
+    }
+  }, [activeView, isPlatformOwner]);
 
   const apiFetch = useCallback(
     async (input: string, init: RequestInit = {}): Promise<Response> => {
@@ -553,7 +589,7 @@ export default function App() {
     );
   }
 
-  if (supabaseEnabled && (!user || !activeWorkspaceId)) {
+  if (supabaseEnabled && (!user || (!activeWorkspaceId && !isPlatformOwner))) {
     return <AuthGate />;
   }
 
@@ -1219,7 +1255,10 @@ export default function App() {
     }
   };
 
-  const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeView)?.label ?? 'Operations War Room';
+  const activeNavLabel =
+    NAV_ITEMS.find((n) => n.id === activeView)?.label ??
+    PLATFORM_ADMIN_ITEMS.find((n) => n.id === activeView)?.label ??
+    'Operations War Room';
   const activeTaskCount = snapshot.tasks.filter(
     (t) => t.status !== 'Resolved' && t.status !== 'Cancelled',
   ).length;
@@ -1359,6 +1398,39 @@ export default function App() {
             );
           })}
         </nav>
+
+        {isPlatformOwner && (
+          <section aria-label="Platform Admin">
+            <div className="mb-1 flex items-center gap-2 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              <Shield className="h-3.5 w-3.5" />
+              Platform Admin
+            </div>
+            <nav className="space-y-0.5" aria-label="Platform Administration Navigation">
+              {PLATFORM_ADMIN_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveView(item.id);
+                      if (isMobile) setMobileNavOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-blue-50 text-blue-800'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-blue-700' : 'text-slate-400'}`} />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </section>
+        )}
 
         {/* Fixed Marketplace Quick Access Panel */}
         <div className="border-t border-slate-200 pt-4">
@@ -1657,6 +1729,15 @@ export default function App() {
                 onGoToWarRoom={() => setActiveView('warroom')}
                 onGoToTasks={() => setActiveView('tasks')}
                 onDismiss={() => void updateOnboarding({ checklistDismissed: true })}
+              />
+            )}
+
+            {activeView.startsWith('platform-') && isPlatformOwner && (
+              <PlatformAdminView
+                section={
+                  PLATFORM_ADMIN_ITEMS.find((item) => item.id === activeView)?.section ??
+                  'workspaces'
+                }
               />
             )}
 
