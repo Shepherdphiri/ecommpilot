@@ -1,6 +1,12 @@
 import { GoogleGenAI, Type } from 'npm:@google/genai@1.30.0';
 import { corsHeaders, handleCorsPreflight } from '../_shared/cors.ts';
-import { requireWorkspaceAuth, ResponseError } from '../_shared/supabase.ts';
+import {
+  completeWorkspacePoint,
+  requireWorkspaceAuth,
+  reserveWorkspacePoint,
+  refundWorkspacePoint,
+  ResponseError,
+} from '../_shared/supabase.ts';
 
 const CURRENCY_SYMBOLS: Record<string, string> = {
   ZAR: 'R',
@@ -18,6 +24,10 @@ Deno.serve(async (req: Request) => {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
 
+  let pointReservation: {
+    adminClient: Awaited<ReturnType<typeof requireWorkspaceAuth>>['adminClient'];
+    id: string;
+  } | null = null;
   try {
     const body = await req.json();
     const workspaceId = String(body.workspaceId ?? '');
@@ -30,6 +40,15 @@ Deno.serve(async (req: Request) => {
     }
 
     const auth = await requireWorkspaceAuth(req, workspaceId);
+    pointReservation = {
+      adminClient: auth.adminClient,
+      id: await reserveWorkspacePoint(
+        auth.adminClient,
+        auth.workspaceId,
+        auth.userId,
+        'operations_director',
+      ),
+    };
 
     // Execute workspace-wide SQL aggregate RPC so 1,000 - 10,000+ SKU workspaces never silently truncate
     const { data: summary, error: rpcErr } = await auth.adminClient.rpc(
@@ -102,6 +121,8 @@ Deno.serve(async (req: Request) => {
 
     const apiKey = Deno.env.get('GEMINI_API_KEY');
     if (!apiKey) {
+      await completeWorkspacePoint(auth.adminClient, pointReservation.id);
+      pointReservation = null;
       return new Response(
         JSON.stringify({
           ok: true,
@@ -177,14 +198,25 @@ Deno.serve(async (req: Request) => {
       clearTimeout(timeoutId);
     }
 
+    await completeWorkspacePoint(auth.adminClient, pointReservation.id);
+    pointReservation = null;
     return new Response(JSON.stringify({ ok: true, answer }), {
       status: 200,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
   } catch (err) {
-    const status = err instanceof ResponseError ? err.status : 500;
+    let responseMessage = err instanceof Error ? err.message : 'Operations Director failed.';
+    let status = err instanceof ResponseError ? err.status : 500;
+    if (pointReservation) {
+      try {
+        await refundWorkspacePoint(pointReservation.adminClient, pointReservation.id, responseMessage);
+      } catch (refundError) {
+        responseMessage += ` Point refund failed: ${refundError instanceof Error ? refundError.message : 'unknown error'}.`;
+        status = 500;
+      }
+    }
     return new Response(
-      JSON.stringify({ error: err instanceof Error ? err.message : 'Operations Director failed.' }),
+      JSON.stringify({ error: responseMessage }),
       { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
     );
   }

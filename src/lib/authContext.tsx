@@ -20,6 +20,7 @@ export interface WorkspaceMembership {
   workspaceId: string;
   workspaceName: string;
   defaultCurrency: CurrencyCode;
+  pointsBalance: number;
   role: WorkspaceAppRole;
   status: string;
   createdAt?: string;
@@ -38,6 +39,7 @@ interface AuthContextValue {
   supabaseEnabled: boolean;
   loading: boolean;
   authError: string | null;
+  pointsRefreshError: string | null;
   session: Session | null;
   user: User | null;
   profile: UserProfileSummary | null;
@@ -77,6 +79,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const supabaseEnabled = isSupabaseConfigured();
   const [loading, setLoading] = useState(supabaseEnabled);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [pointsRefreshError, setPointsRefreshError] = useState<string | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfileSummary | null>(null);
   const [memberships, setMemberships] = useState<WorkspaceMembership[]>([]);
@@ -115,6 +118,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (profRes.error) throw profRes.error;
       if (memRes.error) throw memRes.error;
+      const workspaceIds = (memRes.data ?? []).map((row) => row.workspace_id);
+      const { data: pointBalances, error: pointsError } = workspaceIds.length
+        ? await sb
+            .from('workspace_point_balances')
+            .select('workspace_id, points_balance')
+            .in('workspace_id', workspaceIds)
+        : { data: [], error: null };
+      if (pointsError) throw pointsError;
+      const pointsByWorkspace = new Map(
+        (pointBalances ?? []).map((row) => [row.workspace_id, Number(row.points_balance)]),
+      );
 
       setProfile(profRes.data ? {
           id: profRes.data.id,
@@ -130,6 +144,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           workspaceId: String(row.workspace_id),
           workspaceName: String(ws?.name ?? 'Workspace'),
           defaultCurrency: (ws?.default_currency as CurrencyCode) ?? 'ZAR',
+          pointsBalance: pointsByWorkspace.get(String(row.workspace_id)) ?? 0,
           role: row.role as WorkspaceAppRole,
           status: String(row.status),
           createdAt: ws?.created_at ? String(ws.created_at) : undefined,
@@ -157,6 +172,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     inFlightLoadRef.current = { userId, promise };
     return promise;
   }, []);
+
+  useEffect(() => {
+    if (!supabaseEnabled || !activeWorkspaceId) return;
+
+    let active = true;
+    const refreshPoints = async () => {
+      const { data, error } = await getSupabaseClient()
+        .from('workspace_point_balances')
+        .select('points_balance')
+        .eq('workspace_id', activeWorkspaceId)
+        .maybeSingle();
+      if (!active) return;
+      if (error) {
+        setPointsRefreshError(`Unable to refresh workspace points: ${error.message}`);
+        return;
+      }
+      setPointsRefreshError(null);
+      const pointsBalance = Number(data?.points_balance ?? 0);
+      setMemberships((current) =>
+        current.map((membership) =>
+          membership.workspaceId === activeWorkspaceId
+            ? { ...membership, pointsBalance }
+            : membership,
+        ),
+      );
+    };
+
+    void refreshPoints();
+    const intervalId = window.setInterval(() => void refreshPoints(), 30_000);
+    window.addEventListener('focus', refreshPoints);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', refreshPoints);
+    };
+  }, [supabaseEnabled, activeWorkspaceId]);
 
   useEffect(() => {
     if (!supabaseEnabled) {
@@ -332,7 +383,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const activeMembership = memberships.find((m) => m.workspaceId === activeWorkspaceId) ?? null;
   const activeWorkspaceRole = activeMembership?.role ?? null;
-  const canWriteOperations = !supabaseEnabled || (activeWorkspaceRole !== null && WRITE_ROLES.includes(activeWorkspaceRole));
+  const canWriteOperations = !supabaseEnabled || (
+    activeWorkspaceRole !== null &&
+    WRITE_ROLES.includes(activeWorkspaceRole) &&
+    (activeMembership?.pointsBalance ?? 0) > 0
+  );
 
   return (
     <AuthContext.Provider
@@ -340,6 +395,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         supabaseEnabled,
         loading,
         authError,
+        pointsRefreshError,
         session,
         user: session?.user ?? null,
         profile,

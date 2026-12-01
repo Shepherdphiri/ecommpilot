@@ -37,6 +37,7 @@ import { CeoMonthlyImpactView } from './components/CeoMonthlyImpactView.tsx';
 import { DataConnectorsView } from './components/DataConnectorsView.tsx';
 import { EmailView } from './components/EmailView.tsx';
 import { MarketplaceCommandCenter } from './components/MarketplaceCommandCenter.tsx';
+import { MarketplaceIntegrationsView } from './components/MarketplaceIntegrationsView.tsx';
 import {
   GettingStartedChecklist,
   MarketplaceSelectionModal,
@@ -98,6 +99,7 @@ type NavView =
   | 'resolution'
   | 'ceo'
   | 'upload'
+  | 'integrations'
   | 'email'
   | 'pdf'
   | 'settings'
@@ -121,6 +123,7 @@ const NAV_ITEMS: {
   { id: 'resolution', label: 'Resolution Center', icon: ShieldCheck },
   { id: 'ceo', label: 'CEO Mode & Impact', icon: BarChart3 },
   { id: 'upload', label: 'Marketplace Data Centers', icon: Upload },
+  { id: 'integrations', label: 'Marketplace Integrations', icon: PlugZap },
   { id: 'email', label: 'Email View', icon: Mail },
   { id: 'pdf', label: 'Printable PDF View', icon: FileText },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -231,6 +234,7 @@ export default function App() {
   const {
     supabaseEnabled,
     loading: authLoading,
+    pointsRefreshError,
     user,
     profile,
     memberships,
@@ -246,8 +250,14 @@ export default function App() {
     signOut,
   } = useAuth();
 
-  const [activeView, setActiveView] = useState<NavView>('warroom');
+  const [activeView, setActiveView] = useState<NavView>(() =>
+    new URLSearchParams(window.location.search).get('view') === 'integrations'
+      ? 'integrations'
+      : 'warroom',
+  );
   const isPlatformOwner = profile?.platformRole === 'platform_owner';
+  const activePointsBalance =
+    memberships.find((membership) => membership.workspaceId === activeWorkspaceId)?.pointsBalance ?? 0;
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('team');
   const [selectedChannel, setSelectedChannel] = useState<ChannelId>('takealot');
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
@@ -1609,6 +1619,22 @@ export default function App() {
 
         <main className="flex-1 p-6 lg:p-8 print:p-0">
           <div className="mx-auto max-w-[1280px] print:max-w-none">
+            {supabaseEnabled && activeWorkspaceId && activePointsBalance === 0 && (
+              <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 print:hidden">
+                0 points remaining. This workspace is in read-only mode. Ask the Platform Owner
+                to allocate more points to restore uploads, API syncs, AI actions, and editing.
+              </div>
+            )}
+            {supabaseEnabled && activeWorkspaceId && activePointsBalance > 0 && (
+              <div className="mb-4 text-right text-xs font-medium text-slate-500 print:hidden">
+                {activePointsBalance} points remaining
+              </div>
+            )}
+            {pointsRefreshError && (
+              <div role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 print:hidden">
+                {pointsRefreshError}
+              </div>
+            )}
             {workspaceError && (
               <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900 print:hidden">
                 <div className="flex items-center gap-2.5">
@@ -1794,7 +1820,7 @@ export default function App() {
               <CeoMonthlyImpactView
                 snapshot={snapshot}
                 onAskDirector={
-                  supabaseEnabled && activeWorkspaceId
+                  supabaseEnabled && activeWorkspaceId && effectiveCanWriteOperations
                     ? (q) => askSupabaseOperationsDirector(activeWorkspaceId, q)
                     : undefined
                 }
@@ -1826,7 +1852,7 @@ export default function App() {
                 snapshot={snapshot}
                 defaultRecipientEmail={displayEmail}
                 onSaveDailyBrief={
-                  supabaseEnabled && activeWorkspaceId
+                  supabaseEnabled && activeWorkspaceId && effectiveCanWriteOperations
                     ? async (pack: RoleActionPackId, email: string) => {
                         await generateDailyBriefInSupabase(activeWorkspaceId, pack, email);
                       }
@@ -1839,12 +1865,25 @@ export default function App() {
               <PrintablePdfView
                 snapshot={snapshot}
                 onArchivePdfReport={
-                  supabaseEnabled && activeWorkspaceId
+                  supabaseEnabled && activeWorkspaceId && effectiveCanWriteOperations
                     ? async (pack: RoleActionPackId) => {
                         await generatePdfReportInSupabase(activeWorkspaceId, pack);
                       }
                     : undefined
                 }
+              />
+            )}
+
+            {activeView === 'integrations' && activeWorkspaceId && (
+              <MarketplaceIntegrationsView
+                workspaceId={activeWorkspaceId}
+                workspaceRole={activeWorkspaceRole || saasState.currentUser.role}
+                supabaseEnabled={supabaseEnabled}
+                canWriteOperations={effectiveCanWriteOperations}
+                onOpenUpload={(channel) => {
+                  setSelectedChannel(channel);
+                  setActiveView('upload');
+                }}
               />
             )}
 

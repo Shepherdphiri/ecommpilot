@@ -17,7 +17,6 @@ alter table public.marketplace_uploads
   add column if not exists analysis_started_at timestamptz,
   add column if not exists analysis_completed_at timestamptz,
   add column if not exists analysis_error text;
-
 -- 2. Asynchronous incremental War Room analysis job queue
 create table if not exists public.workspace_analysis_jobs (
   id uuid primary key default gen_random_uuid(),
@@ -40,54 +39,40 @@ create table if not exists public.workspace_analysis_jobs (
   completed_at timestamptz,
   updated_at timestamptz not null default now()
 );
-
 drop trigger if exists trg_workspace_analysis_jobs_updated_at on public.workspace_analysis_jobs;
 create trigger trg_workspace_analysis_jobs_updated_at
 before update on public.workspace_analysis_jobs
 for each row execute function public.set_updated_at();
-
 alter table public.workspace_analysis_jobs enable row level security;
-
 drop policy if exists "workspace_analysis_jobs_select" on public.workspace_analysis_jobs;
 create policy "workspace_analysis_jobs_select" on public.workspace_analysis_jobs
   for select using (public.is_workspace_member(workspace_id));
-
 drop policy if exists "workspace_analysis_jobs_insert" on public.workspace_analysis_jobs;
 create policy "workspace_analysis_jobs_insert" on public.workspace_analysis_jobs
   for insert with check (public.can_write_workspace_ops(workspace_id));
-
 drop policy if exists "workspace_analysis_jobs_update" on public.workspace_analysis_jobs;
 create policy "workspace_analysis_jobs_update" on public.workspace_analysis_jobs
   for update
   using (public.can_write_workspace_ops(workspace_id))
   with check (public.can_write_workspace_ops(workspace_id));
-
 drop policy if exists "workspace_analysis_jobs_delete" on public.workspace_analysis_jobs;
 create policy "workspace_analysis_jobs_delete" on public.workspace_analysis_jobs
   for delete using (public.is_workspace_admin(workspace_id));
-
 -- 3. Affected-SKU & Batch Lookup Indexes for 500 - 10,000+ SKU Scale
 create index if not exists idx_products_ws_master_sku
   on public.products(workspace_id, master_sku);
-
 create index if not exists idx_issues_ws_ch_sku
   on public.issues(workspace_id, channel, sku);
-
 create index if not exists idx_recommendations_ws_ch_sku
   on public.recommendations(workspace_id, channel, sku);
-
 create index if not exists idx_tasks_ws_ch_sku
   on public.tasks(workspace_id, channel, sku);
-
 create index if not exists idx_orders_ws_ch_ext
   on public.orders(workspace_id, channel, external_order_id);
-
 create index if not exists idx_analysis_jobs_ws_status
   on public.workspace_analysis_jobs(workspace_id, status, created_at desc);
-
 create index if not exists idx_marketplace_uploads_ws_analysis
   on public.marketplace_uploads(workspace_id, analysis_status, uploaded_at desc);
-
 -- 4. Set-based batch SQL RPCs to eliminate sequential Edge loops
 create or replace function public.deactivate_inventory_snapshots_batch(
   p_workspace_id uuid,
@@ -119,10 +104,8 @@ begin
   return v_updated;
 end;
 $$;
-
 revoke all on function public.deactivate_inventory_snapshots_batch(uuid, uuid[]) from public;
 grant execute on function public.deactivate_inventory_snapshots_batch(uuid, uuid[]) to authenticated, service_role;
-
 create or replace function public.delete_order_items_by_orders_batch(
   p_workspace_id uuid,
   p_order_ids uuid[]
@@ -151,10 +134,8 @@ begin
   return v_deleted;
 end;
 $$;
-
 revoke all on function public.delete_order_items_by_orders_batch(uuid, uuid[]) from public;
 grant execute on function public.delete_order_items_by_orders_batch(uuid, uuid[]) to authenticated, service_role;
-
 create or replace function public.verify_recommendations_batch(
   p_workspace_id uuid,
   p_rec_ids uuid[],
@@ -189,10 +170,8 @@ begin
   return v_updated;
 end;
 $$;
-
 revoke all on function public.verify_recommendations_batch(uuid, uuid[], numeric[], timestamptz) from public;
 grant execute on function public.verify_recommendations_batch(uuid, uuid[], numeric[], timestamptz) to authenticated, service_role;
-
 -- 5. Atomic cursor claim & completion RPCs for incremental async analysis
 create or replace function public.claim_analysis_job_batch(
   p_workspace_id uuid,
@@ -320,10 +299,8 @@ begin
   );
 end;
 $$;
-
 revoke all on function public.claim_analysis_job_batch(uuid, uuid, integer) from public;
 grant execute on function public.claim_analysis_job_batch(uuid, uuid, integer) to authenticated, service_role;
-
 create or replace function public.complete_analysis_job(
   p_workspace_id uuid,
   p_job_id uuid,
@@ -361,10 +338,8 @@ begin
   end if;
 end;
 $$;
-
 revoke all on function public.complete_analysis_job(uuid, uuid, text, text) from public;
 grant execute on function public.complete_analysis_job(uuid, uuid, text, text) to authenticated, service_role;
-
 -- 6. Fast SQL rollup RPC for War Room snapshots (avoids loading all issues/recs/tasks in Edge JS)
 create or replace function public.get_war_room_rollups(p_workspace_id uuid)
 returns jsonb
@@ -607,6 +582,5 @@ begin
   return v_result;
 end;
 $$;
-
 revoke all on function public.get_war_room_rollups(uuid) from public;
 grant execute on function public.get_war_room_rollups(uuid) to authenticated, service_role;
