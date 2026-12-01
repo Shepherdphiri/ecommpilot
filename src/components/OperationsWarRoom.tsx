@@ -482,6 +482,26 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
     return map;
   }, [snapshot.dataCenters]);
 
+  const dataQualityCounts = useMemo(() => {
+    const inventoryRecords = snapshot.records.filter(
+      (record) =>
+        record.stockOnHand + record.inboundStock - record.reservedStock > 0,
+    );
+
+    return {
+      recordsReviewed: inventoryRecords.length,
+      missingUnitCost: inventoryRecords.filter((record) => record.unitCost <= 0).length,
+      extremeCover: inventoryRecords.filter(
+        (record) =>
+          record.dailyVelocity > 0 &&
+          (record.stockOnHand + record.inboundStock - record.reservedStock) /
+            record.dailyVelocity >
+            365,
+      ).length,
+      zeroVelocity: inventoryRecords.filter((record) => record.dailyVelocity <= 0).length,
+    };
+  }, [snapshot.records]);
+
   const dynamicRowHeight = useDynamicRowHeight({
     defaultRowHeight: 420,
     key: decisions.length,
@@ -672,10 +692,11 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
             </div>
           </div>
           <div className="px-4 py-3">
-            <div className="text-[11px] text-slate-500">Storage Fee Exposure (/mo)</div>
+            <div className="text-[11px] text-slate-500">Estimated Storage Exposure (/mo)</div>
             <div className="mt-0.5 text-sm font-bold text-slate-900">
               {formatMoney(storageFeeExposure, currency)}
             </div>
+            <div className="mt-0.5 text-[10px] text-slate-500">Proxy only; not marketplace billing data</div>
           </div>
           <div className="px-4 py-3">
             <div className="text-[11px] text-slate-500">Return Cost Exposure (14d)</div>
@@ -683,6 +704,53 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
               {formatMoney(returnCostExposure, currency)}
             </div>
           </div>
+        </div>
+
+        <div
+          aria-label="Inventory data quality checks"
+          className="border-t border-slate-200 bg-amber-50/60 px-6 py-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-xs font-bold uppercase tracking-wide text-slate-800">
+                Inventory data checks
+              </h2>
+              <p className="mt-1 text-[11px] text-slate-600">
+                Verify flagged inventory inputs before acting on stock recommendations.
+                {` ${dataQualityCounts.recordsReviewed} inventory records reviewed.`}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('upload')}
+              className="rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-amber-100"
+            >
+              Review data feeds
+            </button>
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
+            <div className="rounded-md border border-amber-200 bg-white px-3 py-2">
+              <span className="font-bold tabular-nums text-slate-900">
+                {dataQualityCounts.missingUnitCost}
+              </span>{' '}
+              <span className="text-slate-600">with missing unit cost</span>
+            </div>
+            <div className="rounded-md border border-amber-200 bg-white px-3 py-2">
+              <span className="font-bold tabular-nums text-slate-900">
+                {dataQualityCounts.extremeCover}
+              </span>{' '}
+              <span className="text-slate-600">with over 365 days of stock cover</span>
+            </div>
+            <div className="rounded-md border border-amber-200 bg-white px-3 py-2">
+              <span className="font-bold tabular-nums text-slate-900">
+                {dataQualityCounts.zeroVelocity}
+              </span>{' '}
+              <span className="text-slate-600">with inventory but zero sales velocity</span>
+            </div>
+          </div>
+          <p className="mt-2 text-[10px] text-slate-500">
+            These checks flag records for review; they do not alter recommendation calculations.
+          </p>
         </div>
 
         {/* Recommendation Validation Funnel Strip */}
