@@ -6,7 +6,10 @@ import {
   isSafeWorkspaceStoragePath,
   logSecurityViolation,
   MAX_UPLOAD_BYTES,
+  completeWorkspacePoint,
   requireWorkspaceAuth,
+  reserveWorkspacePoint,
+  refundWorkspacePoint,
   ResponseError,
   runInBatches,
 } from './supabase.ts';
@@ -3147,96 +3150,136 @@ export async function executeVerifiedMarketplaceUpload(params: {
   }
 
   let uploadId = body.uploadId ? assertValidUuid(String(body.uploadId), 'uploadId') : '';
-
-  if (uploadId) {
-    const { data: existingUpload, error: uploadLookupErr } = await auth.adminClient
-      .from('marketplace_uploads')
-      .select('id, workspace_id, channel, slot_id, storage_bucket, storage_path')
-      .eq('id', uploadId)
-      .maybeSingle();
-
-    if (uploadLookupErr) throw uploadLookupErr;
-
-    if (
-      !existingUpload ||
-      existingUpload.workspace_id !== auth.workspaceId ||
-      existingUpload.channel !== channel ||
-      existingUpload.slot_id !== slotId ||
-      existingUpload.storage_bucket !== storageBucket ||
-      existingUpload.storage_path !== storagePath
-    ) {
-      await logSecurityViolation(auth.adminClient, {
-        workspaceId: auth.workspaceId,
-        userId: auth.userId,
-        email: auth.email,
-        details: `Blocked cross-workspace or tampered uploadId reference: ${uploadId}`,
-        metadata: {
-          channel,
-          slotId,
-          uploadId,
-          storagePath,
-          actualWorkspaceId: existingUpload?.workspace_id ?? null,
-        },
-      });
-      throw new ResponseError('Forbidden: uploadId does not match active workspace, channel, or path.', 403);
+  let pointReservationId: string;
+  try {
+    pointReservationId = await reserveWorkspacePoint(
+      auth.adminClient,
+      auth.workspaceId,
+      auth.userId,
+      `upload:${channel}`,
+    );
+  } catch (error) {
+    if (uploadId) {
+      const { error: uploadStatusError } = await auth.adminClient
+        .from('marketplace_uploads')
+        .update({
+          processing_status: 'failed',
+          error_message: error instanceof Error ? error.message.slice(0, 1000) : 'Workspace has no points remaining.',
+        })
+        .eq('id', uploadId)
+        .eq('workspace_id', auth.workspaceId);
+      if (uploadStatusError) {
+        throw new Error(`No point was available and the pending upload could not be marked failed: ${uploadStatusError.message}`);
+      }
     }
-  } else {
-    const { data: ins, error: insErr } = await auth.adminClient
-      .from('marketplace_uploads')
-      .insert({
-        workspace_id: auth.workspaceId,
-        uploaded_by: auth.userId,
-        channel,
-        slot_id: slotId,
-        file_name: fileName,
-        storage_bucket: storageBucket,
-        storage_path: storagePath,
-        file_format: fileFormat,
-        file_size_bytes: Math.round(fileSizeBytes),
-        processing_status: 'queued',
-        analysis_status: 'pending',
-      })
-      .select('id')
-      .single();
-    if (insErr || !ins) throw insErr ?? new Error(`Failed to log ${channel} upload.`);
-    uploadId = String(ins.id);
+    throw error;
   }
+  try {
+    if (uploadId) {
+      const { data: existingUpload, error: uploadLookupErr } = await auth.adminClient
+        .from('marketplace_uploads')
+        .select('id, workspace_id, channel, slot_id, storage_bucket, storage_path')
+        .eq('id', uploadId)
+        .maybeSingle();
 
-  const result = await processMarketplaceUpload({
-    adminClient: auth.adminClient,
-    workspaceId: auth.workspaceId,
-    userId: auth.userId,
-    channel,
-    slotId,
-    uploadId,
-    storageBucket,
-    storagePath,
-    fileFormat,
-  });
+      if (uploadLookupErr) throw uploadLookupErr;
 
-  await auth.adminClient.from('workspace_audit_logs').insert({
-    workspace_id: auth.workspaceId,
-    actor_user_id: auth.userId,
-    actor_email: auth.email,
-    action_type: 'upload_processed',
-    target_email: null,
-    details: `Processed ${channel} (${slotId}) upload "${fileName}" (${result.recordsImported} rows imported, ${result.skippedRows} skipped; queued async analysis for ${result.affectedSkusCount} SKUs)`,
-    metadata: {
+      if (
+        !existingUpload ||
+        existingUpload.workspace_id !== auth.workspaceId ||
+        existingUpload.channel !== channel ||
+        existingUpload.slot_id !== slotId ||
+        existingUpload.storage_bucket !== storageBucket ||
+        existingUpload.storage_path !== storagePath
+      ) {
+        await logSecurityViolation(auth.adminClient, {
+          workspaceId: auth.workspaceId,
+          userId: auth.userId,
+          email: auth.email,
+          details: `Blocked cross-workspace or tampered uploadId reference: ${uploadId}`,
+          metadata: {
+            channel,
+            slotId,
+            uploadId,
+            storagePath,
+            actualWorkspaceId: existingUpload?.workspace_id ?? null,
+          },
+        });
+        throw new ResponseError('Forbidden: uploadId does not match active workspace, channel, or path.', 403);
+      }
+    } else {
+      const { data: ins, error: insErr } = await auth.adminClient
+        .from('marketplace_uploads')
+        .insert({
+          workspace_id: auth.workspaceId,
+          uploaded_by: auth.userId,
+          channel,
+          slot_id: slotId,
+          file_name: fileName,
+          storage_bucket: storageBucket,
+          storage_path: storagePath,
+          file_format: fileFormat,
+          file_size_bytes: Math.round(fileSizeBytes),
+          processing_status: 'queued',
+          analysis_status: 'pending',
+        })
+        .select('id')
+        .single();
+      if (insErr || !ins) throw insErr ?? new Error(`Failed to log ${channel} upload.`);
+      uploadId = String(ins.id);
+    }
+
+    const result = await processMarketplaceUpload({
+      adminClient: auth.adminClient,
+      workspaceId: auth.workspaceId,
+      userId: auth.userId,
       channel,
       slotId,
       uploadId,
+      storageBucket,
       storagePath,
-      processedRows: result.processedRows,
-      skippedRows: result.skippedRows,
-      failedRows: result.failedRows,
-      recordsImported: result.recordsImported,
-      affectedSkusCount: result.affectedSkusCount,
-      analysisJobId: result.analysisJobId,
-    },
-  });
+      fileFormat,
+    });
 
-  triggerAsyncWarRoomAnalysis(params.req, auth.workspaceId, result.analysisJobId);
+    await auth.adminClient.from('workspace_audit_logs').insert({
+      workspace_id: auth.workspaceId,
+      actor_user_id: auth.userId,
+      actor_email: auth.email,
+      action_type: 'upload_processed',
+      target_email: null,
+      details: `Processed ${channel} (${slotId}) upload "${fileName}" (${result.recordsImported} rows imported, ${result.skippedRows} skipped; queued async analysis for ${result.affectedSkusCount} SKUs)`,
+      metadata: {
+        channel,
+        slotId,
+        uploadId,
+        storagePath,
+        processedRows: result.processedRows,
+        skippedRows: result.skippedRows,
+        failedRows: result.failedRows,
+        recordsImported: result.recordsImported,
+        affectedSkusCount: result.affectedSkusCount,
+        analysisJobId: result.analysisJobId,
+      },
+    });
 
-  return { auth, result };
+    triggerAsyncWarRoomAnalysis(params.req, auth.workspaceId, result.analysisJobId);
+
+    await completeWorkspacePoint(auth.adminClient, pointReservationId);
+    return { auth, result };
+  } catch (error) {
+    try {
+      await refundWorkspacePoint(
+        auth.adminClient,
+        pointReservationId,
+        error instanceof Error ? error.message : 'Marketplace upload failed.',
+      );
+    } catch (refundError) {
+      throw new Error(
+        `${error instanceof Error ? error.message : 'Marketplace upload failed.'} ` +
+          `The point refund also failed: ${refundError instanceof Error ? refundError.message : 'unknown error'}.`,
+      );
+    }
+    throw error;
+  }
 }
 

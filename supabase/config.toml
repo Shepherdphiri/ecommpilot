@@ -56,3 +56,18 @@ verify_jwt = true
 [functions.manage-team-workspace]
 verify_jwt = true
 
+[functions.shopify-oauth-start]
+verify_jwt = true
+
+[functions.shopify-oauth-callback]
+verify_jwt = false
+
+[functions.shopify-sync]
+verify_jwt = true
+
+[functions.shopify-disconnect]
+verify_jwt = true
+
+[functions.marketplace-api-credentials]
+verify_jwt = true
+

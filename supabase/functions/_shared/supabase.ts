@@ -141,6 +141,106 @@ export interface AuthContext {
   adminClient: SupabaseClient;
 }
 
+export async function reserveWorkspacePoint(
+  adminClient: SupabaseClient,
+  workspaceId: string,
+  userId: string,
+  actionType: string,
+): Promise<string> {
+  const { data, error } = await adminClient.rpc('reserve_workspace_point_usage', {
+    p_workspace_id: workspaceId,
+    p_actor_user_id: userId,
+    p_action_type: actionType,
+    p_request_id: crypto.randomUUID(),
+  });
+
+  if (error?.message.includes('INSUFFICIENT_WORKSPACE_POINTS')) {
+    throw new ResponseError(
+      'This workspace has no points remaining. You can still view workspace data; ask the Platform Owner to allocate more points.',
+      402,
+    );
+  }
+  if (error) throw new Error(`Unable to reserve a workspace point: ${error.message}`);
+  if (typeof data !== 'string') throw new Error('Point reservation did not return an ID.');
+  return data;
+}
+
+export async function requireWorkspacePoints(
+  adminClient: SupabaseClient,
+  workspaceId: string,
+): Promise<number> {
+  const { data, error } = await adminClient
+    .from('workspace_point_balances')
+    .select('points_balance')
+    .eq('workspace_id', workspaceId)
+    .maybeSingle();
+  if (error) throw new Error(`Unable to check workspace points: ${error.message}`);
+  const balance = Number(data?.points_balance ?? 0);
+  if (balance <= 0) {
+    throw new ResponseError(
+      'This workspace is in read-only mode because it has no points remaining.',
+      402,
+    );
+  }
+  return balance;
+}
+
+export async function completeWorkspacePoint(
+  adminClient: SupabaseClient,
+  transactionId: string,
+): Promise<void> {
+  const { error } = await adminClient.rpc('complete_workspace_point_usage', {
+    p_transaction_id: transactionId,
+  });
+  if (error) throw new Error(`Unable to complete workspace point usage: ${error.message}`);
+}
+
+export async function refundWorkspacePoint(
+  adminClient: SupabaseClient,
+  transactionId: string,
+  reason: string,
+): Promise<void> {
+  const { error } = await adminClient.rpc('refund_workspace_point_usage', {
+    p_transaction_id: transactionId,
+    p_reason: reason.slice(0, 500),
+  });
+  if (error) throw new Error(`Unable to refund workspace point usage: ${error.message}`);
+}
+
+export async function withWorkspacePoint<T>(
+  adminClient: SupabaseClient,
+  workspaceId: string,
+  userId: string,
+  actionType: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const reservationId = await reserveWorkspacePoint(
+    adminClient,
+    workspaceId,
+    userId,
+    actionType,
+  );
+  try {
+    const result = await operation();
+    await completeWorkspacePoint(adminClient, reservationId);
+    return result;
+  } catch (error) {
+    try {
+      await refundWorkspacePoint(
+        adminClient,
+        reservationId,
+        error instanceof Error ? error.message : 'Paid action failed.',
+      );
+    } catch (refundError) {
+      throw new Error(
+        `${error instanceof Error ? error.message : 'Paid action failed.'} ` +
+          `The point refund also failed: ${refundError instanceof Error ? refundError.message : 'unknown error'}.`,
+      );
+    }
+    throw error;
+  }
+}
+
 export async function requireWorkspaceAuth(
   req: Request,
   workspaceId: string,

@@ -20,6 +20,7 @@ interface WorkspaceRow {
   owner_email?: string;
   owner_name?: string | null;
   created_at: string;
+  points_balance?: number;
 }
 
 interface UserRow {
@@ -98,17 +99,19 @@ export function PlatformAdminView({ section }: { section: PlatformAdminSection }
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [ownerEmails, setOwnerEmails] = useState<Record<string, string>>({});
+  const [pointAmounts, setPointAmounts] = useState<Record<string, string>>({});
+  const [pointReasons, setPointReasons] = useState<Record<string, string>>({});
   const [healthCounts, setHealthCounts] = useState<Record<string, number | null>>({});
 
   const loadPage = useCallback(async (offset: number, append: boolean) => {
-    if (currentSection === 'subscriptions' || currentSection === 'health') return;
+    if (currentSection === 'health') return;
     setLoading(true);
     setError(null);
     try {
       const sb = getSupabaseClient();
       let nextRows: unknown[] = [];
 
-      if (currentSection === 'workspaces') {
+      if (currentSection === 'workspaces' || currentSection === 'subscriptions') {
         const { data, error: queryError } = await sb
           .from('workspaces')
           .select('id, name, slug, status, owner_user_id, created_at')
@@ -122,10 +125,25 @@ export function PlatformAdminView({ section }: { section: PlatformAdminSection }
           : { data: [], error: null };
         if (ownersError) throw ownersError;
         const ownerById = new Map((owners ?? []).map((owner) => [owner.id, owner]));
+        let balanceByWorkspace = new Map<string, number>();
+        if (currentSection === 'subscriptions' && ownerIds.length) {
+          const workspaceIds = workspaces.map((row) => row.id);
+          const { data: balances, error: balancesError } = await sb
+            .from('workspace_point_balances')
+            .select('workspace_id, points_balance')
+            .in('workspace_id', workspaceIds);
+          if (balancesError) throw balancesError;
+          balanceByWorkspace = new Map(
+            (balances ?? []).map((balance) => [balance.workspace_id, balance.points_balance]),
+          );
+        }
         nextRows = workspaces.map((workspace) => ({
           ...workspace,
           owner_email: ownerById.get(workspace.owner_user_id)?.email ?? 'Unknown user',
           owner_name: ownerById.get(workspace.owner_user_id)?.full_name ?? null,
+          ...(currentSection === 'subscriptions'
+            ? { points_balance: balanceByWorkspace.get(workspace.id) ?? 0 }
+            : {}),
         }));
       } else if (currentSection === 'users') {
         const { data, error: queryError } = await sb
@@ -238,7 +256,7 @@ export function PlatformAdminView({ section }: { section: PlatformAdminSection }
     setNotice(null);
     if (currentSection === 'health') {
       void loadHealth();
-    } else if (currentSection !== 'subscriptions') {
+    } else {
       void loadPage(0, false);
     }
   }, [currentSection, loadHealth, loadPage]);
@@ -246,7 +264,38 @@ export function PlatformAdminView({ section }: { section: PlatformAdminSection }
   const refresh = () => {
     setNotice(null);
     if (currentSection === 'health') void loadHealth();
-    else if (currentSection !== 'subscriptions') void loadPage(0, false);
+    else void loadPage(0, false);
+  };
+
+  const allocatePoints = async (workspace: WorkspaceRow) => {
+    const points = Number(pointAmounts[workspace.id]);
+    if (!Number.isInteger(points) || points < 1 || points > 1_000_000) {
+      setError('Enter a whole number of points between 1 and 1,000,000.');
+      return;
+    }
+
+    setActionId(workspace.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const { data, error: rpcError } = await getSupabaseClient().rpc(
+        'platform_allocate_workspace_points',
+        {
+          p_workspace_id: workspace.id,
+          p_points: points,
+          p_reason: pointReasons[workspace.id]?.trim() || null,
+        },
+      );
+      if (rpcError) throw rpcError;
+      setPointAmounts((current) => ({ ...current, [workspace.id]: '' }));
+      setPointReasons((current) => ({ ...current, [workspace.id]: '' }));
+      setNotice(`${points} points allocated to ${workspace.name}. New balance: ${data}.`);
+      await loadPage(0, false);
+    } catch (allocationError) {
+      setError(allocationError instanceof Error ? allocationError.message : 'Failed to allocate points.');
+    } finally {
+      setActionId(null);
+    }
   };
 
   const runAction = async (id: string, rpc: string, args: Record<string, unknown>, success: string) => {
@@ -328,17 +377,15 @@ export function PlatformAdminView({ section }: { section: PlatformAdminSection }
           </div>
           <p className="mt-1 text-sm text-slate-500">Platform owner controls and cross-workspace visibility.</p>
         </div>
-        {currentSection !== 'subscriptions' && (
-          <button
-            type="button"
-            onClick={refresh}
-            disabled={loading}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={refresh}
+          disabled={loading}
+          className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+          Refresh
+        </button>
       </div>
 
       {error && (
@@ -369,9 +416,60 @@ export function PlatformAdminView({ section }: { section: PlatformAdminSection }
       )}
 
       {currentSection === 'subscriptions' && (
-        <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600">
-          Subscription records are not configured in this deployment.
-        </div>
+        <>
+          <div className="rounded-xl border border-blue-100 bg-blue-50 p-4 text-sm text-blue-900">
+            Confirm the customer&apos;s payment, then allocate points to their workspace here. At zero points,
+            workspace members retain read-only dashboard access.
+          </div>
+          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+            <table className="w-full min-w-[900px] text-left text-sm">
+              <thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+                <tr><th className="px-4 py-3">Workspace</th><th className="px-4 py-3">Owner</th><th className="px-4 py-3">Points remaining</th><th className="px-4 py-3">Allocate points</th></tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {(rows as WorkspaceRow[]).map((workspace) => (
+                  <tr key={workspace.id}>
+                    <td className="px-4 py-3"><div className="font-semibold text-slate-900">{workspace.name}</div><div className="text-xs text-slate-500">{workspace.slug}</div></td>
+                    <td className="px-4 py-3"><div>{workspace.owner_name || workspace.owner_email}</div><div className="text-xs text-slate-500">{workspace.owner_email}</div></td>
+                    <td className="px-4 py-3 font-semibold text-slate-900">{workspace.points_balance ?? 0}</td>
+                    <td className="px-4 py-3">
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          aria-label={`Points to allocate to ${workspace.name}`}
+                          type="number"
+                          min="1"
+                          max="1000000"
+                          step="1"
+                          value={pointAmounts[workspace.id] ?? ''}
+                          onChange={(event) => setPointAmounts((current) => ({ ...current, [workspace.id]: event.target.value }))}
+                          placeholder="Points"
+                          className="w-24 rounded border border-slate-300 px-2 py-1.5 text-xs"
+                        />
+                        <input
+                          aria-label={`Payment note for ${workspace.name}`}
+                          value={pointReasons[workspace.id] ?? ''}
+                          onChange={(event) => setPointReasons((current) => ({ ...current, [workspace.id]: event.target.value }))}
+                          placeholder="Payment/reference note"
+                          className="min-w-[180px] rounded border border-slate-300 px-2 py-1.5 text-xs"
+                          maxLength={500}
+                        />
+                        <button
+                          type="button"
+                          disabled={actionId === workspace.id || !pointAmounts[workspace.id]}
+                          onClick={() => void allocatePoints(workspace)}
+                          className="rounded bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+                        >
+                          {actionId === workspace.id ? 'Allocating…' : 'Allocate'}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {!loading && !error && rows.length === 0 && <tr><td colSpan={4} className="px-4 py-8 text-center text-slate-500">No workspaces found.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
 
       {currentSection === 'health' && (
@@ -468,7 +566,7 @@ export function PlatformAdminView({ section }: { section: PlatformAdminSection }
       )}
 
       {loading && <div className="flex justify-center py-3"><Loader2 className="h-5 w-5 animate-spin text-slate-500" /></div>}
-      {!loading && hasMore && currentSection !== 'health' && currentSection !== 'subscriptions' && rows.length > 0 && (
+      {!loading && hasMore && currentSection !== 'health' && rows.length > 0 && (
         <div className="text-center">
           <button type="button" onClick={() => void loadPage(nextOffset, true)} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">Load more</button>
         </div>
