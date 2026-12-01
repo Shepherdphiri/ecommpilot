@@ -36,7 +36,7 @@ Deno.serve(async (req: Request) => {
       'Marketplace Manager',
     ]);
     const { adminClient } = auth;
-    await requireWorkspacePoints(adminClient, auth.workspaceId);
+    await requireWorkspacePoints(adminClient, auth.workspaceId, auth.userId);
     const { clientId, redirectUri } = getShopifyCredentials();
 
     const stateBytes = crypto.getRandomValues(new Uint8Array(32));

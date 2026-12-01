@@ -156,7 +156,7 @@ export async function reserveWorkspacePoint(
 
   if (error?.message.includes('INSUFFICIENT_WORKSPACE_POINTS')) {
     throw new ResponseError(
-      'This workspace has no points remaining. You can still view workspace data; ask the Platform Owner to allocate more points.',
+      'This workspace has no points remaining. You can still view workspace data; contact Support for help restoring access.',
       402,
     );
   }
@@ -168,7 +168,16 @@ export async function reserveWorkspacePoint(
 export async function requireWorkspacePoints(
   adminClient: SupabaseClient,
   workspaceId: string,
+  userId: string,
 ): Promise<number> {
+  const { data: profile, error: profileError } = await adminClient
+    .from('users_profiles')
+    .select('platform_role')
+    .eq('id', userId)
+    .maybeSingle();
+  if (profileError) throw new Error(`Unable to check platform role: ${profileError.message}`);
+  if (profile?.platform_role === 'platform_owner') return Number.MAX_SAFE_INTEGER;
+
   const { data, error } = await adminClient
     .from('workspace_point_balances')
     .select('points_balance')
@@ -178,7 +187,7 @@ export async function requireWorkspacePoints(
   const balance = Number(data?.points_balance ?? 0);
   if (balance <= 0) {
     throw new ResponseError(
-      'This workspace is in read-only mode because it has no points remaining.',
+      'This workspace is in read-only mode because it has no points remaining. Contact Support for help restoring access.',
       402,
     );
   }

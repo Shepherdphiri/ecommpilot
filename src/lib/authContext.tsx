@@ -383,11 +383,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const activeMembership = memberships.find((m) => m.workspaceId === activeWorkspaceId) ?? null;
   const activeWorkspaceRole = activeMembership?.role ?? null;
-  const canWriteOperations = !supabaseEnabled || (
-    activeWorkspaceRole !== null &&
-    WRITE_ROLES.includes(activeWorkspaceRole) &&
-    (activeMembership?.pointsBalance ?? 0) > 0
-  );
+  const canWriteOperations =
+    !supabaseEnabled ||
+    profile?.platformRole === 'platform_owner' ||
+    (activeWorkspaceRole !== null &&
+      WRITE_ROLES.includes(activeWorkspaceRole) &&
+      (activeMembership?.pointsBalance ?? 0) > 0);
 
   return (
     <AuthContext.Provider

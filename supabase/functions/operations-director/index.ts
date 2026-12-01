@@ -51,12 +51,23 @@ Deno.serve(async (req: Request) => {
     };
 
     // Execute workspace-wide SQL aggregate RPC so 1,000 - 10,000+ SKU workspaces never silently truncate
-    const { data: summary, error: rpcErr } = await auth.adminClient.rpc(
+    const { data: summary, error: rpcErr } = await auth.userClient.rpc(
       'get_workspace_director_summary',
       { p_workspace_id: auth.workspaceId },
     );
 
-    if (rpcErr) throw rpcErr;
+    if (rpcErr) {
+      console.error('Operations Director summary RPC failed', {
+        code: rpcErr.code,
+        message: rpcErr.message,
+        details: rpcErr.details,
+        hint: rpcErr.hint,
+      });
+      throw new ResponseError(
+        'The Operations Director could not load live workspace metrics. Please try again or contact Support.',
+        503,
+      );
+    }
     const agg = (summary ?? {}) as {
       workspaceName?: string;
       currency?: string;
@@ -207,6 +218,10 @@ Deno.serve(async (req: Request) => {
   } catch (err) {
     let responseMessage = err instanceof Error ? err.message : 'Operations Director failed.';
     let status = err instanceof ResponseError ? err.status : 500;
+    if (status >= 500 && !(err instanceof ResponseError)) {
+      console.error('Operations Director request failed', err);
+      responseMessage = 'The Operations Director could not complete this request. Please try again or contact Support.';
+    }
     if (pointReservation) {
       try {
         await refundWorkspacePoint(pointReservation.adminClient, pointReservation.id, responseMessage);

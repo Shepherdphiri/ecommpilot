@@ -16,6 +16,7 @@ import {
   LogOut,
   Mail,
   Menu,
+  MessageCircle,
   PackageCheck,
   Plus,
   PlugZap,
@@ -47,6 +48,7 @@ import { PlatformAdminSection, PlatformAdminView } from './components/PlatformAd
 import { PrintablePdfView } from './components/PrintablePdfView.tsx';
 import { ResolutionCenter } from './components/ResolutionCenter.tsx';
 import { SettingsTabId, SettingsView } from './components/SettingsView.tsx';
+import { SupportView } from './components/SupportView.tsx';
 import { TaskEngineView } from './components/TaskEngineView.tsx';
 import { DEFAULT_MERCHANT_RECORDS } from './engine/connectors.ts';
 import { buildWarRoomSnapshot } from './engine/diagnostics.ts';
@@ -100,6 +102,7 @@ type NavView =
   | 'ceo'
   | 'upload'
   | 'integrations'
+  | 'support'
   | 'email'
   | 'pdf'
   | 'settings'
@@ -124,6 +127,7 @@ const NAV_ITEMS: {
   { id: 'ceo', label: 'CEO Mode & Impact', icon: BarChart3 },
   { id: 'upload', label: 'Marketplace Data Centers', icon: Upload },
   { id: 'integrations', label: 'Marketplace Integrations', icon: PlugZap },
+  { id: 'support', label: 'Help & Support', icon: MessageCircle },
   { id: 'email', label: 'Email View', icon: Mail },
   { id: 'pdf', label: 'Printable PDF View', icon: FileText },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -708,7 +712,7 @@ export default function App() {
   const assertCanWriteOperations = () => {
     if (!effectiveCanWriteOperations) {
       throw new Error(
-        `Your role (${activeWorkspaceRole ?? saasState.currentUser.role ?? 'Executive'}) has read-only access. Ask a Workspace Owner or Admin for operational write permissions.`,
+        `Your role (${activeWorkspaceRole ?? saasState.currentUser.role ?? 'Executive'}) has read-only access. Contact Support if your workspace has no points, or ask a Workspace Owner or Admin for operational write permissions.`,
       );
     }
   };
@@ -1619,13 +1623,27 @@ export default function App() {
 
         <main className="flex-1 p-6 lg:p-8 print:p-0">
           <div className="mx-auto max-w-[1280px] print:max-w-none">
-            {supabaseEnabled && activeWorkspaceId && activePointsBalance === 0 && (
-              <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 print:hidden">
-                0 points remaining. This workspace is in read-only mode. Ask the Platform Owner
-                to allocate more points to restore uploads, API syncs, AI actions, and editing.
+            {isPlatformOwner && supabaseEnabled && (
+              <div className="mb-4 text-right text-xs font-medium text-emerald-700 print:hidden">
+                Platform Owner · unlimited operations access
               </div>
             )}
-            {supabaseEnabled && activeWorkspaceId && activePointsBalance > 0 && (
+            {supabaseEnabled && activeWorkspaceId && activePointsBalance === 0 && !isPlatformOwner && (
+              <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 print:hidden">
+                <span>
+                  0 points remaining. This workspace is in read-only mode. Contact Support for help restoring access.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveView('support')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
+                >
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  Contact Support
+                </button>
+              </div>
+            )}
+            {supabaseEnabled && activeWorkspaceId && activePointsBalance > 0 && !isPlatformOwner && (
               <div className="mb-4 text-right text-xs font-medium text-slate-500 print:hidden">
                 {activePointsBalance} points remaining
               </div>
@@ -1886,6 +1904,8 @@ export default function App() {
                 }}
               />
             )}
+
+            {activeView === 'support' && <SupportView />}
 
             {activeView === 'settings' && (
               <SettingsView

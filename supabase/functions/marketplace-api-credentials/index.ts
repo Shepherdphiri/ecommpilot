@@ -67,7 +67,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ disconnected: true });
     }
 
-    await requireWorkspacePoints(auth.adminClient, auth.workspaceId);
+    await requireWorkspacePoints(auth.adminClient, auth.workspaceId, auth.userId);
     if (typeof body.credentials !== 'string' || !body.credentials.trim()) {
       throw new ResponseError('Enter the API credential issued by the marketplace.', 400);
     }

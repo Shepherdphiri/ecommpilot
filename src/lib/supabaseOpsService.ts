@@ -30,6 +30,21 @@ async function invokeEdgeFunction<T>(name: string, body: Record<string, unknown>
   const sb = getSupabaseClient();
   const { data, error } = await sb.functions.invoke(name, { body });
   if (error) {
+    if (error.context instanceof Response) {
+      const responseBody = await error.context
+        .clone()
+        .json()
+        .catch(() => null);
+      if (
+        responseBody &&
+        typeof responseBody === 'object' &&
+        'error' in responseBody &&
+        typeof responseBody.error === 'string' &&
+        responseBody.error.trim()
+      ) {
+        throw new Error(responseBody.error);
+      }
+    }
     throw new Error(error.message || `Edge Function ${name} failed.`);
   }
   if (data && typeof data === 'object' && 'error' in data && data.error) {
