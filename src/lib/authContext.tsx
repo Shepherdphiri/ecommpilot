@@ -31,6 +31,7 @@ export interface UserProfileSummary {
   email: string;
   fullName: string | null;
   defaultWorkspaceId: string | null;
+  platformRole: 'platform_admin' | 'platform_owner' | null;
 }
 
 interface AuthContextValue {
@@ -101,7 +102,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const [profRes, memRes, pendingInvRes] = await Promise.all([
         sb
           .from('users_profiles')
-          .select('id, email, full_name, default_workspace_id')
+          .select('id, email, full_name, default_workspace_id, platform_role')
           .eq('id', userId)
           .maybeSingle(),
         sb
@@ -115,14 +116,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (profRes.error) throw profRes.error;
       if (memRes.error) throw memRes.error;
 
-      if (profRes.data) {
-        setProfile({
+      setProfile(profRes.data ? {
           id: profRes.data.id,
           email: profRes.data.email,
           fullName: profRes.data.full_name,
           defaultWorkspaceId: profRes.data.default_workspace_id,
-        });
-      }
+          platformRole: profRes.data.platform_role,
+      } : null);
 
       const mapped: WorkspaceMembership[] = (memRes.data ?? []).map((row: Record<string, unknown>) => {
         const ws = Array.isArray(row.workspaces) ? row.workspaces[0] : (row.workspaces as Record<string, unknown>);
