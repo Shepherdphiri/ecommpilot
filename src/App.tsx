@@ -1445,41 +1445,6 @@ export default function App() {
           </section>
         )}
 
-        {/* Fixed Marketplace Quick Access Panel */}
-        <div className="border-t border-slate-200 pt-4">
-          <div className="px-3 pb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-            Marketplaces
-          </div>
-          <div className="space-y-0.5" role="navigation" aria-label="Marketplace Quick Access">
-            {QUICK_MARKETPLACES.map((mp) => {
-              const Icon = mp.icon;
-              const isSelected =
-                mp.id === 'all'
-                  ? activeView === 'warroom'
-                  : (activeView === 'channels' || activeView === 'upload') &&
-                    selectedChannel === mp.id;
-              return (
-                <button
-                  key={mp.id}
-                  type="button"
-                  onClick={() => handleQuickMarketplaceClick(mp.id)}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors whitespace-nowrap ${
-                    isSelected
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                  }`}
-                >
-                  <Icon
-                    className={`h-3.5 w-3.5 shrink-0 ${
-                      isSelected ? 'text-white' : 'text-slate-400'
-                    }`}
-                  />
-                  <span className="truncate">{mp.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
       </div>
 
       {/* Pinned Bottom User Panel + Developer Credit Footer */}
@@ -1561,63 +1526,104 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white px-6 print:hidden">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen(true)}
-              className="rounded-md p-2 text-slate-600 hover:bg-slate-100 lg:hidden"
-              aria-label="Open navigation"
-            >
-              <Menu className="h-5 w-5" />
-            </button>
-            <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="text-slate-500 truncate hidden sm:inline">
-                {displayWorkspaceName}
-              </span>
-              <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
-                /
-              </span>
-              <span className="font-semibold text-slate-900 truncate">{activeNavLabel}</span>
-              {loadingInitial && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />}
+        <header className="sticky top-0 z-20 border-b border-slate-200 bg-white print:hidden">
+          <div className="flex h-16 items-center justify-between gap-4 px-6">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                className="rounded-md p-2 text-slate-600 hover:bg-slate-100 lg:hidden"
+                aria-label="Open navigation"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
+              <div className="flex items-center gap-2 text-sm min-w-0">
+                <span className="text-slate-500 truncate hidden sm:inline">
+                  {displayWorkspaceName}
+                </span>
+                <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
+                  /
+                </span>
+                <span className="font-semibold text-slate-900 truncate">{activeNavLabel}</span>
+                {loadingInitial && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsInitialTab('team');
+                  setActiveView('settings');
+                }}
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <Settings className="h-3.5 w-3.5" />
+                Team &amp; Settings
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveView('upload')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Data Centers
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (activeView === 'pdf') {
+                    window.print();
+                  } else {
+                    setActiveView('pdf');
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                {activeView === 'pdf' ? 'Print PDF' : 'Printable PDF'}
+              </button>
             </div>
           </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                setSettingsInitialTab('team');
-                setActiveView('settings');
-              }}
-              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
-            >
-              <Settings className="h-3.5 w-3.5" />
-              Team &amp; Settings
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveView('upload')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              Data Centers
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (activeView === 'pdf') {
-                  window.print();
-                } else {
-                  setActiveView('pdf');
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
-            >
-              <Printer className="h-3.5 w-3.5" />
-              {activeView === 'pdf' ? 'Print PDF' : 'Printable PDF'}
-            </button>
-          </div>
+          <nav
+            className="border-t border-slate-100 px-3 sm:px-6"
+            aria-label="Marketplace Quick Access"
+          >
+            <div className="flex items-center gap-1.5 overflow-x-auto py-1.5">
+              <span className="hidden shrink-0 px-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 sm:inline">
+                Marketplaces
+              </span>
+              {QUICK_MARKETPLACES.map((mp) => {
+                const Icon = mp.icon;
+                const isSelected =
+                  mp.id === 'all'
+                    ? activeView === 'warroom'
+                    : (activeView === 'channels' || activeView === 'upload') &&
+                      selectedChannel === mp.id;
+                return (
+                  <button
+                    key={mp.id}
+                    type="button"
+                    title={mp.label}
+                    aria-current={isSelected ? 'page' : undefined}
+                    onClick={() => handleQuickMarketplaceClick(mp.id)}
+                    className={`inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-blue-300 ${
+                      isSelected
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        isSelected ? 'text-white' : 'text-slate-400'
+                      }`}
+                    />
+                    <span>{mp.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
         </header>
 
         <main className="flex-1 p-6 lg:p-8 print:p-0">
