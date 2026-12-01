@@ -10,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   Shield,
+  Sparkles,
   Tag,
   Trash2,
   User,
@@ -24,12 +25,14 @@ import {
   WarRoomSnapshot,
 } from '../engine/types.ts';
 import { formatCompactDate } from '../utils/format.ts';
+import { PlatformAiSettingsView } from './PlatformAiSettingsView.tsx';
 
 export type SettingsTabId =
   | 'workspace'
   | 'team'
   | 'notifications'
   | 'profile'
+  | 'ai-api'
   | 'system'
   | 'version';
 
@@ -37,6 +40,7 @@ interface SettingsViewProps {
   saasState: SaaSWorkspaceState;
   snapshot: WarRoomSnapshot;
   supabaseEnabled: boolean;
+  isPlatformOwner: boolean;
   initialTab?: SettingsTabId;
   onUpdateWorkspace: (patch: { name?: string; currency?: CurrencyCode }) => Promise<void>;
   onCreateWorkspace: (name: string, currency: CurrencyCode) => Promise<void>;
@@ -99,6 +103,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   saasState,
   snapshot,
   supabaseEnabled,
+  isPlatformOwner,
   initialTab = 'team',
   onUpdateWorkspace,
   onCreateWorkspace,
@@ -185,6 +190,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     { id: 'system', label: 'System Information', icon: Info },
     { id: 'version', label: 'Version', icon: Tag },
   ];
+  if (isPlatformOwner) {
+    tabs.splice(4, 0, { id: 'ai-api', label: 'Operations AI', icon: Sparkles });
+  }
 
   return (
     <div className="space-y-6">
@@ -1271,6 +1279,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div>EcomPilot AI · Version 1.0 · &copy; 2026</div>
           </div>
         </section>
+      )}
+
+      {activeTab === 'ai-api' && isPlatformOwner && (
+        <PlatformAiSettingsView supabaseEnabled={supabaseEnabled} />
       )}
     </div>
   );

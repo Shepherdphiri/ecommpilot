@@ -130,14 +130,26 @@ Deno.serve(async (req: Request) => {
       };
     };
 
-    const apiKey = Deno.env.get('GEMINI_API_KEY');
+    const { data: apiKey, error: apiKeyError } = await auth.adminClient.rpc(
+      'get_operations_director_gemini_api_key',
+    );
+    if (apiKeyError) {
+      console.error('Operations Director API key lookup failed', {
+        code: apiKeyError.code,
+        message: apiKeyError.message,
+      });
+      throw new ResponseError(
+        'The Operations Director AI configuration is unavailable. Please contact the platform owner.',
+        503,
+      );
+    }
     if (!apiKey) {
       await completeWorkspacePoint(auth.adminClient, pointReservation.id);
       pointReservation = null;
       return new Response(
         JSON.stringify({
           ok: true,
-          answer: buildDeterministicLiveAnswer('GEMINI_API_KEY is not configured; serving live SQL aggregate summary.'),
+          answer: buildDeterministicLiveAnswer('Gemini API key is not configured in Platform Owner Settings; serving live SQL aggregate summary.'),
         }),
         { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
       );

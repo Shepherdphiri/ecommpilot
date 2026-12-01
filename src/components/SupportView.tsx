@@ -1,5 +1,5 @@
 import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, LifeBuoy, Loader2, MessageCircle, RefreshCw, Send } from 'lucide-react';
+import { AlertCircle, LifeBuoy, Loader2, MessageCircle, RefreshCw, Send, X } from 'lucide-react';
 import { useAuth } from '../lib/authContext.tsx';
 import { getSupabaseClient } from '../lib/supabase.ts';
 
@@ -27,7 +27,12 @@ interface SupportProfile {
   full_name: string | null;
 }
 
-export const SupportView: React.FC = () => {
+interface SupportViewProps {
+  floating?: boolean;
+  onClose?: () => void;
+}
+
+export const SupportView: React.FC<SupportViewProps> = ({ floating = false, onClose }) => {
   const { supabaseEnabled, user, profile, activeWorkspaceId } = useAuth();
   const isPlatformOwner = profile?.platformRole === 'platform_owner';
   const [conversations, setConversations] = useState<SupportConversation[]>([]);
@@ -279,14 +284,26 @@ export const SupportView: React.FC = () => {
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadConversations().catch((loadError) => setError(loadError.message))}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadConversations().catch((loadError) => setError(loadError.message))}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+          {floating && onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Help & Support"
+              className="rounded-lg border border-slate-200 p-2 text-slate-500 hover:bg-slate-50 hover:text-slate-800"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
       </header>
 
       {error && (

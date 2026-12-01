@@ -102,7 +102,6 @@ type NavView =
   | 'ceo'
   | 'upload'
   | 'integrations'
-  | 'support'
   | 'email'
   | 'pdf'
   | 'settings'
@@ -127,7 +126,6 @@ const NAV_ITEMS: {
   { id: 'ceo', label: 'CEO Mode & Impact', icon: BarChart3 },
   { id: 'upload', label: 'Marketplace Data Centers', icon: Upload },
   { id: 'integrations', label: 'Marketplace Integrations', icon: PlugZap },
-  { id: 'support', label: 'Help & Support', icon: MessageCircle },
   { id: 'email', label: 'Email View', icon: Mail },
   { id: 'pdf', label: 'Printable PDF View', icon: FileText },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -266,6 +264,7 @@ export default function App() {
   const [selectedChannel, setSelectedChannel] = useState<ChannelId>('takealot');
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
 
   // Express local session auth state (in-memory Bearer token only; never stored in localStorage/sessionStorage)
   const [expressToken, setExpressToken] = useState<string | null>(null);
@@ -1635,7 +1634,7 @@ export default function App() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setActiveView('support')}
+                  onClick={() => setSupportOpen(true)}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
                 >
                   <MessageCircle className="h-3.5 w-3.5" />
@@ -1905,13 +1904,12 @@ export default function App() {
               />
             )}
 
-            {activeView === 'support' && <SupportView />}
-
             {activeView === 'settings' && (
               <SettingsView
                 saasState={saasState}
                 snapshot={snapshot}
                 supabaseEnabled={supabaseEnabled}
+                isPlatformOwner={isPlatformOwner}
                 initialTab={settingsInitialTab}
                 onUpdateWorkspace={handleUpdateWorkspaceAction}
                 onCreateWorkspace={handleCreateWorkspaceAction}
@@ -2022,6 +2020,22 @@ export default function App() {
           onSkip={() => void updateOnboarding({ showMarketplaceSetupModal: false })}
         />
       )}
+
+      {supportOpen && (
+        <div className="fixed inset-x-3 bottom-20 z-[70] max-h-[min(76vh,720px)] overflow-y-auto rounded-2xl shadow-2xl sm:inset-x-auto sm:right-6 sm:w-[min(800px,calc(100vw-3rem))] print:hidden">
+          <SupportView floating onClose={() => setSupportOpen(false)} />
+        </div>
+      )}
+      <button
+        type="button"
+        onClick={() => setSupportOpen((open) => !open)}
+        aria-expanded={supportOpen}
+        aria-label={supportOpen ? 'Close Help & Support' : 'Open Help & Support'}
+        className="fixed bottom-5 right-5 z-[71] inline-flex items-center gap-2 rounded-full bg-blue-700 px-4 py-3 text-sm font-semibold text-white shadow-lg transition hover:bg-blue-800 focus:outline-none focus:ring-4 focus:ring-blue-200 print:hidden"
+      >
+        {supportOpen ? <X className="h-5 w-5" /> : <MessageCircle className="h-5 w-5" />}
+        <span>{supportOpen ? 'Close' : 'Help & Support'}</span>
+      </button>
     </div>
   );
 }
