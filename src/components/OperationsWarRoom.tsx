@@ -502,6 +502,39 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
     };
   }, [snapshot.records]);
 
+  const executiveMetrics = useMemo(() => {
+    const stockoutDecisions = decisions.filter((decision) => decision.category === 'stockout');
+    const pricingDecisions = decisions.filter((decision) => decision.category === 'pricing');
+    const listingDecisions = decisions.filter((decision) => decision.category === 'listing_quality');
+    const criticalDecisions = decisions.filter((decision) => decision.severity === 'critical');
+    const topAction = (items: ExecutionDecision[]) =>
+      [...items].sort((a, b) => b.priorityScore - a.priorityScore)[0];
+
+    return {
+      stockouts: {
+        count: stockoutDecisions.length,
+        impact: stockoutDecisions.reduce((sum, decision) => sum + decision.estimatedRevenueAtRisk, 0),
+        action: topAction(stockoutDecisions),
+      },
+      pricing: {
+        count: pricingDecisions.length,
+        impact: pricingDecisions.reduce((sum, decision) => sum + decision.estimatedNetMarginRisk14d, 0),
+        action: topAction(pricingDecisions),
+      },
+      listings: {
+        count: listingDecisions.length,
+        impact: listingDecisions.reduce((sum, decision) => sum + decision.estimatedRecoverableMargin, 0),
+        action: topAction(listingDecisions),
+      },
+      critical: {
+        count: criticalDecisions.length,
+        impact: criticalDecisions.reduce((sum, decision) => sum + decision.estimatedNetMarginRisk14d, 0),
+        action: topAction(criticalDecisions),
+      },
+    };
+  }, [decisions]);
+  const openRecommendationsCount = snapshot.pagination?.totalDecisions ?? decisions.length;
+
   const dynamicRowHeight = useDynamicRowHeight({
     defaultRowHeight: 420,
     key: decisions.length,
@@ -617,11 +650,11 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
           </div>
 
           <div className="p-4">
-            <div className="text-xs font-medium text-slate-500">Revenue Recoverable</div>
+            <div className="text-xs font-medium text-slate-500">Est. Recoverable Margin (14d)</div>
             <div className="mt-1.5 text-xl font-bold tabular-nums text-blue-800">
               {formatMoney(revenueRecoverable, currency)}
             </div>
-            <div className="mt-0.5 text-[11px] text-slate-500">Weighted by confidence</div>
+            <div className="mt-0.5 text-[11px] text-slate-500">Deduplicated and confidence-weighted</div>
           </div>
 
           <div className="p-4">
@@ -670,6 +703,121 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
             </div>
           </div>
         </div>
+
+        <section aria-label="Executive action queue" className="border-t border-slate-200 bg-slate-50 p-5 sm:p-6">
+          <div className="flex flex-wrap items-end justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold uppercase tracking-wide text-slate-800">
+                Executive action queue
+              </h2>
+              <p className="mt-1 text-[11px] text-slate-600">
+                Category counts use the loaded queue; estimates may overlap by SKU. Trend comparison starts when enough history exists.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('tasks')}
+              className="text-xs font-semibold text-blue-800 hover:text-blue-900"
+            >
+              Open all recommendations
+            </button>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <article className="rounded-lg border border-red-200 bg-white p-4">
+              <div className="text-xs font-semibold text-slate-600">Stockout revenue risk</div>
+              <div className="mt-1 text-xl font-bold tabular-nums text-red-700">
+                {executiveMetrics.stockouts.count} open
+              </div>
+              <div className="mt-1 text-xs text-slate-600">
+                Est. 14-day revenue at risk: {formatMoney(executiveMetrics.stockouts.impact, currency)}
+              </div>
+              <p className="mt-2 line-clamp-2 text-xs text-slate-700">
+                {executiveMetrics.stockouts.action?.whatMustBeDone ?? 'No stockout actions are currently open.'}
+              </p>
+              <div className="mt-2 text-[10px] text-slate-500">Trend: baseline being established</div>
+            </article>
+
+            <article className="rounded-lg border border-amber-200 bg-white p-4">
+              <div className="text-xs font-semibold text-slate-600">Pricing issues</div>
+              <div className="mt-1 text-xl font-bold tabular-nums text-amber-700">
+                {executiveMetrics.pricing.count} open
+              </div>
+              <div className="mt-1 text-xs text-slate-600">
+                Est. 14-day margin risk: {formatMoney(executiveMetrics.pricing.impact, currency)}
+              </div>
+              <p className="mt-2 line-clamp-2 text-xs text-slate-700">
+                {executiveMetrics.pricing.action?.whatMustBeDone ?? 'No pricing actions are currently open.'}
+              </p>
+              <div className="mt-2 text-[10px] text-slate-500">Trend: baseline being established</div>
+            </article>
+
+            <article className="rounded-lg border border-blue-200 bg-white p-4">
+              <div className="text-xs font-semibold text-slate-600">Listing issues</div>
+              <div className="mt-1 text-xl font-bold tabular-nums text-blue-800">
+                {executiveMetrics.listings.count} open
+              </div>
+              <div className="mt-1 text-xs text-slate-600">
+                Est. recoverable margin: {formatMoney(executiveMetrics.listings.impact, currency)}
+              </div>
+              <p className="mt-2 line-clamp-2 text-xs text-slate-700">
+                {executiveMetrics.listings.action?.whatMustBeDone ?? 'No listing fixes are currently open.'}
+              </p>
+              <div className="mt-2 text-[10px] text-slate-500">Trend: baseline being established</div>
+            </article>
+
+            <article className="rounded-lg border border-slate-200 bg-white p-4">
+              <div className="text-xs font-semibold text-slate-600">Open recommendations</div>
+              <div className="mt-1 text-xl font-bold tabular-nums text-slate-900">
+                {openRecommendationsCount}
+              </div>
+              <div className="mt-1 text-xs text-slate-600">
+                Est. recoverable margin: {formatMoney(revenueRecoverable, currency)}
+              </div>
+              <p className="mt-2 line-clamp-2 text-xs text-slate-700">
+                {mostImportantAction?.detail ?? 'No active recommendations. Keep marketplace feeds current.'}
+              </p>
+              <div className="mt-2 text-[10px] text-slate-500">Trend: baseline being established</div>
+            </article>
+
+            <article className="rounded-lg border border-red-200 bg-white p-4">
+              <div className="text-xs font-semibold text-slate-600">Critical marketplace alerts</div>
+              <div className="mt-1 text-xl font-bold tabular-nums text-red-700">
+                {executiveMetrics.critical.count}
+              </div>
+              <div className="mt-1 text-xs text-slate-600">
+                Est. 14-day margin risk: {formatMoney(executiveMetrics.critical.impact, currency)}
+              </div>
+              <p className="mt-2 line-clamp-2 text-xs text-slate-700">
+                {executiveMetrics.critical.action?.whatMustBeDone ?? 'No critical alerts are currently open.'}
+              </p>
+              <div className="mt-2 text-[10px] text-slate-500">Trend: baseline being established</div>
+            </article>
+
+            <article className="rounded-lg border border-amber-200 bg-white p-4">
+              <div className="text-xs font-semibold text-slate-600">Inventory data checks</div>
+              <div className="mt-1 text-xl font-bold tabular-nums text-amber-700">
+                {dataQualityCounts.missingUnitCost +
+                  dataQualityCounts.extremeCover +
+                  dataQualityCounts.zeroVelocity}{' '}
+                flags
+              </div>
+              <div className="mt-1 text-xs text-slate-600">
+                Accuracy needs physical or marketplace count reconciliation.
+              </div>
+              <p className="mt-2 line-clamp-2 text-xs text-slate-700">
+                Verify missing costs, extreme cover, and zero-velocity stock before acting.
+              </p>
+              <button
+                type="button"
+                onClick={() => onNavigate('upload')}
+                className="mt-2 text-[10px] font-semibold text-blue-800 hover:text-blue-900"
+              >
+                Review inventory feeds
+              </button>
+            </article>
+          </div>
+        </section>
 
         {/* Separated Financial Risk Breakdown (Never Combined) */}
         <div className="grid grid-cols-2 divide-y divide-slate-200 border-t border-slate-200 bg-slate-50 sm:grid-cols-5 sm:divide-x sm:divide-y-0 tabular-nums">

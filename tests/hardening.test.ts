@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { calculateUnitEconomics } from '../src/engine/commercialSafety.ts';
+import { normalizePayloadToUnifiedRecords } from '../src/engine/connectors.ts';
 import { clearSlotFieldsFromRecords, mergeSlotPayloadIntoRecords } from '../src/engine/dataCenters.ts';
 import { buildWarRoomSnapshot } from '../src/engine/diagnostics.ts';
 import { RecommendationLifecycleRecord, UnifiedSkuRecord } from '../src/engine/types.ts';
@@ -107,6 +108,36 @@ function generateSyntheticCatalog(count: number): UnifiedSkuRecord[] {
 }
 
 describe('EcomPilot AI Production Hardening Suite', () => {
+  describe('Marketplace field aliases', () => {
+    it('recognizes marketplace-native SKU, inventory, title, and price headers', () => {
+      const takealot = normalizePayloadToUnifiedRecords(
+        [{ seller_sku: 'TKL-100', product_name: 'Takealot item', quantity: 8, price: '129.99' }],
+        'csv_upload',
+        'takealot',
+      )[0];
+      const shopify = normalizePayloadToUnifiedRecords(
+        [{ variant_sku: 'SHP-100', title: 'Shopify item', available_quantity: 4, variant_price: 89 }],
+        'csv_upload',
+        'shopify',
+      )[0];
+      const amazon = normalizePayloadToUnifiedRecords(
+        [{ item_sku: 'AMZ-100', product_title: 'Amazon item', inventory: 3 }],
+        'csv_upload',
+        'amazon_sp',
+      )[0];
+
+      assert.equal(takealot.sku, 'TKL-100');
+      assert.equal(takealot.title, 'Takealot item');
+      assert.equal(takealot.stockOnHand, 8);
+      assert.equal(takealot.sellingPrice, 129.99);
+      assert.equal(shopify.sku, 'SHP-100');
+      assert.equal(shopify.stockOnHand, 4);
+      assert.equal(shopify.sellingPrice, 89);
+      assert.equal(amazon.sku, 'AMZ-100');
+      assert.equal(amazon.stockOnHand, 3);
+    });
+  });
+
   describe('1. Multi-Slot Upload Strict Field Ownership, Order Aggregation & No Synthetic Defaults', () => {
     it('preserves catalog, pricing, inventory, and orders fields across successive slot uploads', () => {
       let records: UnifiedSkuRecord[] = [];

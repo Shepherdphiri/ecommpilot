@@ -506,6 +506,21 @@ export interface MarketplaceDataCenterStatus {
   blockedAnalysesCount: number;
 }
 
+export interface UploadRowIssue {
+  rowNumber: number;
+  field: string;
+  reason: string;
+}
+
+export interface UploadProcessingSummary {
+  processedRows: number;
+  successfulRows: number;
+  skippedRows: number;
+  rowIssues: UploadRowIssue[];
+  fieldMappingConfidence: number;
+  mappedFields: string[];
+}
+
 export interface WarRoomSnapshot {
   generatedAt: string;
   merchantName: string;

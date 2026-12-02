@@ -66,6 +66,7 @@ import {
   TaskOverride,
   TaskStatus,
   TeamRole,
+  UploadProcessingSummary,
   WarRoomSnapshot,
 } from './engine/types.ts';
 import { useAuth } from './lib/authContext.tsx';
@@ -851,10 +852,10 @@ export default function App() {
     payload: string | Record<string, unknown>[],
     fileName?: string,
     sourceOrigin: 'csv_upload' | 'json_upload' | 'api_connector' = 'csv_upload',
-  ) => {
+  ): Promise<UploadProcessingSummary | void> => {
     assertCanWriteOperations();
     if (supabaseEnabled && activeWorkspaceId && user) {
-      const next = await uploadSlotToSupabase({
+      const { snapshot: next, uploadSummary } = await uploadSlotToSupabase({
         workspaceId: activeWorkspaceId,
         userId: user.id,
         slotId,
@@ -872,7 +873,7 @@ export default function App() {
           showMarketplaceSetupModal: false,
         },
       }));
-      return;
+      return uploadSummary;
     }
 
     const res = await apiFetch('/api/ops/data-centers/upload-slot', {

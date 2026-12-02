@@ -13,6 +13,7 @@ import {
   TaskOverride,
   TeamMemberRecord,
   TeamRole,
+  UploadProcessingSummary,
   WarRoomSnapshot,
   WorkspaceAuditRecord,
   WorkspaceSummary,
@@ -25,6 +26,16 @@ import {
 } from './supabase.ts';
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+export class UploadProcessingError extends Error {
+  constructor(
+    message: string,
+    readonly uploadSummary?: UploadProcessingSummary,
+  ) {
+    super(message);
+    this.name = 'UploadProcessingError';
+  }
+}
 
 async function invokeEdgeFunction<T>(name: string, body: Record<string, unknown>): Promise<T> {
   const sb = getSupabaseClient();
@@ -116,7 +127,7 @@ export async function uploadSlotToSupabase(params: {
   format: 'csv' | 'json';
   payload: string | Record<string, unknown>[];
   fileName?: string;
-}): Promise<WarRoomSnapshot> {
+}): Promise<{ snapshot: WarRoomSnapshot; uploadSummary: UploadProcessingSummary }> {
   const sb = getSupabaseClient();
   const channel = SLOT_TO_CHANNEL[params.slotId];
   const storageBucket = CHANNEL_STORAGE_BUCKETS[channel];
@@ -166,7 +177,14 @@ export async function uploadSlotToSupabase(params: {
   try {
     const processed = await invokeEdgeFunction<{
       ok: boolean;
-      result?: { analysisJobId?: string };
+      result?: {
+        analysisJobId?: string;
+        processedRows?: number;
+        skippedRows?: number;
+        rowIssues?: UploadProcessingSummary['rowIssues'];
+        fieldMappingConfidence?: number;
+        mappedFields?: string[];
+      };
       snapshot?: WarRoomSnapshot;
     }>(fnName, {
       workspaceId: params.workspaceId,
@@ -179,16 +197,35 @@ export async function uploadSlotToSupabase(params: {
       fileSizeBytes: fileBlob.size,
     });
 
+    const result = processed.result;
+    const uploadSummary: UploadProcessingSummary = {
+      processedRows: Number(result?.processedRows ?? 0),
+      successfulRows: Math.max(
+        0,
+        Number(result?.processedRows ?? 0) - Number(result?.skippedRows ?? 0),
+      ),
+      skippedRows: Number(result?.skippedRows ?? 0),
+      rowIssues: result?.rowIssues ?? [],
+      fieldMappingConfidence: Number(result?.fieldMappingConfidence ?? 0),
+      mappedFields: result?.mappedFields ?? [],
+    };
+
     if (processed.result?.analysisJobId) {
       await runAnalysisJobToCompletion(params.workspaceId, processed.result.analysisJobId);
-      return await fetchSupabaseWarRoomSnapshot(params.workspaceId, { page: 1, pageSize: 250 });
+      return {
+        snapshot: await fetchSupabaseWarRoomSnapshot(params.workspaceId, { page: 1, pageSize: 250 }),
+        uploadSummary,
+      };
     }
 
     if (processed.snapshot) {
-      return processed.snapshot;
+      return { snapshot: processed.snapshot, uploadSummary };
     }
 
-    return await fetchSupabaseWarRoomSnapshot(params.workspaceId, { page: 1, pageSize: 250 });
+    return {
+      snapshot: await fetchSupabaseWarRoomSnapshot(params.workspaceId, { page: 1, pageSize: 250 }),
+      uploadSummary,
+    };
   } catch (err) {
     await sb
       .from('marketplace_uploads')
@@ -198,7 +235,38 @@ export async function uploadSlotToSupabase(params: {
       })
       .eq('id', uploadLog.id)
       .eq('workspace_id', params.workspaceId);
-    throw err;
+    const { data: failedUpload } = await sb
+      .from('marketplace_uploads')
+      .select('processed_rows, records_imported, skipped_rows, issues')
+      .eq('id', uploadLog.id)
+      .eq('workspace_id', params.workspaceId)
+      .maybeSingle();
+    const issueRows = Array.isArray(failedUpload?.issues)
+      ? failedUpload.issues.filter(
+          (issue): issue is UploadProcessingSummary['rowIssues'][number] =>
+            typeof issue === 'object' &&
+            issue !== null &&
+            'rowNumber' in issue &&
+            typeof issue.rowNumber === 'number' &&
+            'field' in issue &&
+            typeof issue.field === 'string' &&
+            'reason' in issue &&
+            typeof issue.reason === 'string',
+        )
+      : [];
+    const uploadSummary =
+      failedUpload && issueRows.length > 0
+        ? {
+            processedRows: Number(failedUpload.processed_rows ?? 0),
+            successfulRows: Number(failedUpload.records_imported ?? 0),
+            skippedRows: Number(failedUpload.skipped_rows ?? 0),
+            rowIssues: issueRows,
+            fieldMappingConfidence: 0,
+            mappedFields: [],
+          }
+        : undefined;
+    const message = err instanceof Error ? err.message : 'Marketplace upload processing failed.';
+    throw new UploadProcessingError(message, uploadSummary);
   }
 }
 

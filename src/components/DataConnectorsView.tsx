@@ -16,10 +16,12 @@ import {
   buildSampleSlotCsv,
   buildSampleSlotRows,
 } from '../engine/dataCenters.ts';
+import { UploadProcessingError } from '../lib/supabaseOpsService.ts';
 import {
   ChannelId,
   CurrencyCode,
   MarketplaceFeedSlotId,
+  UploadProcessingSummary,
   WarRoomSnapshot,
 } from '../engine/types.ts';
 import { formatCompactDate, formatMoney } from '../utils/format.ts';
@@ -34,7 +36,7 @@ interface DataConnectorsViewProps {
     payload: string | Record<string, unknown>[],
     fileName?: string,
     sourceOrigin?: 'csv_upload' | 'json_upload' | 'api_connector',
-  ) => Promise<void>;
+  ) => Promise<UploadProcessingSummary | void>;
   onClearSlot: (params: { slotId?: MarketplaceFeedSlotId; channel?: ChannelId }) => Promise<void>;
   onResetDemo: () => Promise<void> | void;
   onCurrencyChange: (currency: CurrencyCode) => Promise<void> | void;
@@ -62,6 +64,7 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
   const [busySlotId, setBusySlotId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [uploadSummary, setUploadSummary] = useState<UploadProcessingSummary | null>(null);
   const [showAllRecords, setShowAllRecords] = useState(false);
   const [recordsPage, setRecordsPage] = useState(1);
 
@@ -81,21 +84,26 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
     }
     setErrorMsg(null);
     setSuccessMsg(null);
+    setUploadSummary(null);
     setBusySlotId(slotId);
     try {
       const text = await file.text();
       const isJson = file.name.toLowerCase().endsWith('.json');
-      await onUploadSlot(
+      const summary = await onUploadSlot(
         slotId,
         isJson ? 'json' : 'csv',
         text,
         file.name,
         isJson ? 'json_upload' : 'csv_upload',
       );
+      setUploadSummary(summary ?? null);
       setSuccessMsg(
-        `Imported ${file.name} into ${channelMeta.name} Data Center. Analysis readiness and War Room decisions recalculated.`,
+        `Processed ${file.name} in ${channelMeta.name}. Valid rows were imported and recommendations recalculated.`,
       );
     } catch (err) {
+      if (err instanceof UploadProcessingError && err.uploadSummary) {
+        setUploadSummary(err.uploadSummary);
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Failed to parse marketplace export.');
     } finally {
       setBusySlotId(null);
@@ -105,10 +113,12 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
   const handleLoadSampleSlot = async (slotId: MarketplaceFeedSlotId, title: string) => {
     setErrorMsg(null);
     setSuccessMsg(null);
+    setUploadSummary(null);
     setBusySlotId(slotId);
     try {
       const rows = buildSampleSlotRows(slotId);
-      await onUploadSlot(slotId, 'json', rows, `${slotId}_sample.csv`, 'csv_upload');
+      const summary = await onUploadSlot(slotId, 'json', rows, `${slotId}_sample.csv`, 'csv_upload');
+      setUploadSummary(summary ?? null);
       setSuccessMsg(
         `Loaded sample data for ${title.replace(/^Upload\s+/i, '')}. Analysis engine updated.`,
       );
@@ -126,6 +136,23 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `${slotId}_template.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadRowIssues = () => {
+    if (!uploadSummary || uploadSummary.rowIssues.length === 0) return;
+    const escapeCsv = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`;
+    const rows = [
+      ['Row', 'Field', 'Issue'],
+      ...uploadSummary.rowIssues.map((issue) => [issue.rowNumber, issue.field, issue.reason]),
+    ];
+    const csv = rows.map((row) => row.map(escapeCsv).join(',')).join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'upload-row-issues.csv';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -399,6 +426,38 @@ export const DataConnectorsView: React.FC<DataConnectorsViewProps> = ({
           <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
             {successMsg}
           </div>
+        )}
+        {uploadSummary && (
+          <section
+            aria-label="Upload results"
+            className="mt-4 rounded-lg border border-slate-200 bg-white p-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Upload results</h3>
+                <p className="mt-1 text-xs text-slate-600">
+                  {uploadSummary.processedRows} rows processed · {uploadSummary.successfulRows} successful ·{' '}
+                  {uploadSummary.skippedRows} requiring attention
+                </p>
+                {uploadSummary.mappedFields.length > 0 && (
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Field match confidence: {uploadSummary.fieldMappingConfidence}% · Matched:{' '}
+                    {uploadSummary.mappedFields.join(', ')}
+                  </p>
+                )}
+              </div>
+              {uploadSummary.rowIssues.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleDownloadRowIssues}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download error report
+                </button>
+              )}
+            </div>
+          </section>
         )}
 
         {/* Marketplace-Specific Upload Sections */}

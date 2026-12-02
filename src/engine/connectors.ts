@@ -167,7 +167,16 @@ export function normalizePayloadToUnifiedRecords(
       const channelDef = MARKETPLACE_COMMAND_CENTERS[channel];
 
       const sku = String(
-        pick('sku', 'seller_sku', 'tsin', 'asin', 'variant_sku', 'product_id') ??
+        pick(
+          'sku',
+          'seller_sku',
+          'tsin',
+          'asin',
+          'variant_sku',
+          'item_sku',
+          'product_sku',
+          'product_id',
+        ) ??
           `SKU-${channel.toUpperCase()}-${idx + 101}`,
       ).trim();
 
@@ -180,7 +189,16 @@ export function normalizePayloadToUnifiedRecords(
       const rawCollection = pick('collection', 'merch_collection', 'storefront_collection');
       const collection = rawCollection !== undefined ? String(rawCollection).trim() : '';
 
-      const stockRaw = pick('stock_on_hand', 'stock', 'current_stock', 'inventory', 'qty', 'quantity', 'available');
+      const stockRaw = pick(
+        'stock_on_hand',
+        'stock',
+        'current_stock',
+        'inventory',
+        'qty',
+        'quantity',
+        'available',
+        'available_quantity',
+      );
       const reservedRaw = pick('reserved_stock', 'reserved');
       const inboundRaw = pick('inbound_stock', 'inbound', 'on_order', 'po_qty');
       const leadTimeRaw = pick('lead_time_days', 'lead_time', 'replenishment_days');
@@ -232,7 +250,7 @@ export function normalizePayloadToUnifiedRecords(
       const recommendedReorderQty =
         reorderRaw !== undefined ? Math.max(0, Math.round(toNum(reorderRaw, 0))) : 0;
 
-      const sellingPriceRaw = pick('selling_price', 'price', 'offer_price', 'retail_price');
+      const sellingPriceRaw = pick('selling_price', 'price', 'offer_price', 'retail_price', 'variant_price');
       const unitCostRaw = pick('unit_cost', 'cost', 'cogs', 'landed_cost');
       const msrpRaw = pick('msrp', 'rrp', 'list_price');
       const buyBoxRaw = pick('buy_box_price', 'buybox_price', 'competitor_price', 'lowest_offer');

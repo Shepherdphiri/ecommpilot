@@ -92,6 +92,34 @@ function normalizeColumnName(name: string): string {
   return name.trim().toLowerCase().replace(/[\s-]+/g, '_');
 }
 
+const FIELD_ALIASES: Record<string, string[]> = {
+  sku: ['seller_sku', 'variant_sku', 'item_sku', 'product_sku', 'tsin', 'asin', 'product_id'],
+  title: ['product_name', 'product_title', 'name', 'item_name'],
+  stock_on_hand: ['quantity', 'inventory', 'stock', 'available', 'available_quantity'],
+  selling_price: ['price', 'offer_price', 'retail_price', 'variant_price'],
+  unit_cost: ['cost', 'cost_price', 'cogs', 'landed_cost'],
+};
+
+function getFieldMappingConfidence(columns: Set<string>): {
+  confidence: number;
+  mappedFields: string[];
+} {
+  const mappings = Object.entries(FIELD_ALIASES)
+    .map(([field, aliases]) => {
+      if (columns.has(field)) return { field, confidence: 100 };
+      if (aliases.some((alias) => columns.has(alias))) return { field, confidence: 90 };
+      return null;
+    })
+    .filter((mapping): mapping is { field: string; confidence: number } => mapping !== null);
+
+  return {
+    confidence: mappings.length
+      ? Math.round(mappings.reduce((total, mapping) => total + mapping.confidence, 0) / mappings.length)
+      : 0,
+    mappedFields: mappings.map((mapping) => mapping.field),
+  };
+}
+
 function parseCsvToNormalizedRows(csvText: string): Record<string, unknown>[] {
   const len = csvText.length;
   const rows: Record<string, unknown>[] = [];
@@ -266,6 +294,14 @@ function pickFromNorm(normRow: Record<string, unknown>, ...keys: string[]): unkn
     const v = normRow[keys[i]];
     if (v !== undefined) return v;
   }
+  for (let i = 0; i < keys.length; i++) {
+    const aliases = FIELD_ALIASES[keys[i]];
+    if (!aliases) continue;
+    for (const alias of aliases) {
+      const value = normRow[alias];
+      if (value !== undefined) return value;
+    }
+  }
   return undefined;
 }
 
@@ -413,6 +449,15 @@ export async function processMarketplaceUpload(params: {
     .eq('workspace_id', workspaceId);
   if (procStartErr) throw procStartErr;
 
+  let processedRows = 0;
+  let skippedRows = 0;
+  let failedRows = 0;
+  let validSkuRows = 0;
+  let importedCount = 0;
+  const rowIssues: Array<{ rowNumber: number; field: string; reason: string }> = [];
+  let fieldMappingConfidence = 0;
+  let mappedFields: string[] = [];
+
   try {
     const { data: blob, error: dlErr } = await adminClient.storage.from(storageBucket).download(storagePath);
     if (dlErr || !blob) {
@@ -530,11 +575,22 @@ export async function processMarketplaceUpload(params: {
       unitsForHistory: number;
     }> = [];
 
-    const processedRows = normRows.length;
-    let skippedRows = 0;
-    let failedRows = 0;
-    let validSkuRows = 0;
-    let importedCount = 0;
+    processedRows = normRows.length;
+    const detectedColumns = new Set<string>();
+    for (const row of normRows) {
+      for (const column of Object.keys(row)) detectedColumns.add(column);
+    }
+    const detectedMapping = getFieldMappingConfidence(detectedColumns);
+    fieldMappingConfidence = detectedMapping.confidence;
+    mappedFields = detectedMapping.mappedFields;
+    const skipRow = (idx: number, field: string, reason: string) => {
+      skippedRows++;
+      rowIssues.push({
+        rowNumber: idx + (fileFormat === 'csv' ? 2 : 1),
+        field,
+        reason,
+      });
+    };
 
     if (channel === 'shopify') {
       if (slotId === 'shopify_products') {
@@ -610,7 +666,7 @@ export async function processMarketplaceUpload(params: {
           const skuRaw = pickFromNorm(norm, 'variant_sku', 'sku');
           const sku = skuRaw !== undefined ? String(skuRaw).trim() : '';
           if (!sku) {
-            skippedRows++;
+            skipRow(idx, 'sku', 'Missing SKU or variant_sku.');
             continue;
           }
 
@@ -694,7 +750,7 @@ export async function processMarketplaceUpload(params: {
           const skuRaw = pickFromNorm(norm, 'sku');
           const sku = skuRaw !== undefined ? String(skuRaw).trim() : '';
           if (!sku) {
-            skippedRows++;
+            skipRow(idx, 'sku', 'Missing SKU.');
             continue;
           }
 
@@ -862,7 +918,7 @@ export async function processMarketplaceUpload(params: {
           const skuRaw = pickFromNorm(norm, 'lineitem_sku', 'sku');
           const sku = skuRaw !== undefined ? String(skuRaw).trim() : '';
           if (!sku) {
-            skippedRows++;
+            skipRow(idx, 'sku', 'Missing Lineitem SKU.');
             continue;
           }
 
@@ -972,11 +1028,13 @@ export async function processMarketplaceUpload(params: {
         const norm = normRows[idx];
         const skuRaw = pickFromNorm(norm, 'sku', 'seller_sku', 'tsin', 'asin', 'variant_sku', 'product_id');
         if (!skuRaw) {
-          throw new Error(`Row ${idx + 2} is missing a required SKU column (sku, seller_sku, tsin, asin, variant_sku, or product_id).`);
+          skipRow(idx, 'sku', 'Missing SKU, Seller SKU, TSIN, ASIN, or product ID.');
+          continue;
         }
         const sku = String(skuRaw).trim();
         if (!sku) {
-          throw new Error(`Row ${idx + 2} contains an empty SKU value.`);
+          skipRow(idx, 'sku', 'SKU value is empty.');
+          continue;
         }
         validSkuRows++;
         importedCount++;
@@ -1782,6 +1840,10 @@ export async function processMarketplaceUpload(params: {
       .update({
         processing_status: 'processed',
         records_imported: importedCount,
+        processed_rows: processedRows,
+        skipped_rows: skippedRows,
+        warning_rows: rowIssues.length,
+        issues: rowIssues,
         readiness_score: readiness,
         processed_at: nowIso,
         analysis_status: 'pending',
@@ -1818,6 +1880,9 @@ export async function processMarketplaceUpload(params: {
       skippedRows,
       failedRows,
       recordsImported: importedCount,
+      rowIssues,
+      fieldMappingConfidence,
+      mappedFields,
       readinessScore: readiness,
       affectedSkusCount: affectedSkus.length,
       analysisJobId: String(jobRow.id),
@@ -1829,6 +1894,10 @@ export async function processMarketplaceUpload(params: {
       .update({
         processing_status: 'failed',
         error_message: err instanceof Error ? err.message : 'Processing failed',
+        processed_rows: processedRows,
+        skipped_rows: skippedRows,
+        warning_rows: rowIssues.length,
+        issues: rowIssues,
       })
       .eq('id', uploadId)
       .eq('workspace_id', workspaceId);
