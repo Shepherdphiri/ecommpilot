@@ -6,30 +6,65 @@ import {
 } from '../engine/actionPacks.ts';
 import { MARKETPLACE_COMMAND_CENTERS } from '../engine/connectors.ts';
 import { RoleActionPackId, WarRoomSnapshot } from '../engine/types.ts';
+import type { DailyBriefHistoryRecord } from '../lib/supabaseOpsService.ts';
 import { formatCompactDate, formatMoney } from '../utils/format.ts';
 
 interface EmailViewProps {
   snapshot: WarRoomSnapshot;
   defaultRecipientEmail?: string;
-  onSaveDailyBrief?: (rolePack: RoleActionPackId, recipientEmail: string) => Promise<void>;
+  onSaveDailyBrief?: (
+    rolePack: RoleActionPackId,
+    recipientEmail: string,
+  ) => Promise<{ briefId: string; createdAt: string }>;
+  onLoadDailyBriefs?: () => Promise<DailyBriefHistoryRecord[]>;
 }
 
 export const EmailView: React.FC<EmailViewProps> = ({
   snapshot,
   defaultRecipientEmail = '',
   onSaveDailyBrief,
+  onLoadDailyBriefs,
 }) => {
   const [recipientEmail, setRecipientEmail] = useState(defaultRecipientEmail);
-  const [sendSchedule, setSendSchedule] = useState('06:30 Local Time');
   const [selectedPack, setSelectedPack] = useState<RoleActionPackId>('all');
   const [copiedMode, setCopiedMode] = useState<'html' | 'text' | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [briefHistory, setBriefHistory] = useState<DailyBriefHistoryRecord[]>([]);
+  const [briefHistoryLoading, setBriefHistoryLoading] = useState(false);
+  const [briefHistoryError, setBriefHistoryError] = useState<string | null>(null);
+  const [briefSaving, setBriefSaving] = useState(false);
+  const [briefSaveError, setBriefSaveError] = useState<string | null>(null);
+  const [savedBriefId, setSavedBriefId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!recipientEmail && defaultRecipientEmail) {
       setRecipientEmail(defaultRecipientEmail);
     }
   }, [defaultRecipientEmail, recipientEmail]);
+
+  useEffect(() => {
+    let active = true;
+    if (!onLoadDailyBriefs) return;
+    setBriefHistoryLoading(true);
+    setBriefHistoryError(null);
+    onLoadDailyBriefs()
+      .then((history) => {
+        if (active) setBriefHistory(history);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setBriefHistoryError(
+            error instanceof Error ? error.message : 'Failed to load brief history.',
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setBriefHistoryLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [onLoadDailyBriefs]);
 
   const {
     currency,
@@ -136,7 +171,6 @@ export const EmailView: React.FC<EmailViewProps> = ({
       await navigator.clipboard.writeText(plainTextEmail);
       setCopiedMode('text');
       setTimeout(() => setCopiedMode(null), 1800);
-      if (onSaveDailyBrief) void onSaveDailyBrief(selectedPack, recipientEmail).catch(() => {});
     } catch (err) {
       setCopyError(err instanceof Error ? err.message : 'Unable to copy brief to clipboard.');
     }
@@ -153,9 +187,35 @@ export const EmailView: React.FC<EmailViewProps> = ({
       await navigator.clipboard.writeText(el.innerHTML);
       setCopiedMode('html');
       setTimeout(() => setCopiedMode(null), 1800);
-      if (onSaveDailyBrief) void onSaveDailyBrief(selectedPack, recipientEmail).catch(() => {});
     } catch (err) {
       setCopyError(err instanceof Error ? err.message : 'Unable to copy HTML brief to clipboard.');
+    }
+  };
+
+  const handleGenerateAndSaveBrief = async () => {
+    if (!onSaveDailyBrief) return;
+    setBriefSaving(true);
+    setBriefSaveError(null);
+    setSavedBriefId(null);
+    try {
+      const saved = await onSaveDailyBrief(selectedPack, recipientEmail);
+      setSavedBriefId(saved.briefId);
+      if (onLoadDailyBriefs) {
+        try {
+          setBriefHistory(await onLoadDailyBriefs());
+          setBriefHistoryError(null);
+        } catch (error) {
+          setBriefHistoryError(
+            error instanceof Error ? error.message : 'Brief saved, but history could not be refreshed.',
+          );
+        }
+      }
+    } catch (error) {
+      setBriefSaveError(
+        error instanceof Error ? error.message : 'Failed to generate and save the daily brief.',
+      );
+    } finally {
+      setBriefSaving(false);
     }
   };
 
@@ -166,35 +226,37 @@ export const EmailView: React.FC<EmailViewProps> = ({
           <div className="flex flex-wrap items-center gap-4">
             <div>
               <label htmlFor="email-recipient" className="block text-[11px] font-medium text-slate-500">
-                Recipient Inbox
+                Brief recipient
               </label>
               <input
                 id="email-recipient"
                 type="email"
-                placeholder="ops@yourcompany.com"
+                placeholder="ops@yourcompany.com (optional)"
                 value={recipientEmail}
                 onChange={(e) => setRecipientEmail(e.target.value)}
                 className="mt-0.5 w-60 rounded-md border border-slate-200 px-2.5 py-1 text-xs text-slate-900 focus:border-blue-700 focus:outline-none"
               />
             </div>
             <div>
-              <label htmlFor="email-cadence" className="block text-[11px] font-medium text-slate-500">
-                Daily Dispatch
-              </label>
-              <select
-                id="email-cadence"
-                value={sendSchedule}
-                onChange={(e) => setSendSchedule(e.target.value)}
-                className="mt-0.5 rounded-md border border-slate-200 px-2.5 py-1 text-xs text-slate-900 focus:border-blue-700 focus:outline-none"
-              >
-                <option>06:30 Local Time</option>
-                <option>07:00 Local Time</option>
-                <option>08:00 Local Time</option>
-              </select>
+              <div className="mt-4 max-w-xs text-[11px] text-slate-500">
+                {onSaveDailyBrief
+                  ? 'Generating and saving uses one workspace point. Briefs are archived here; automatic scheduling and email delivery are not configured.'
+                  : 'Brief archiving is available after connecting a workspace. Automatic scheduling and email delivery are not configured.'}
+              </div>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onSaveDailyBrief && (
+              <button
+                type="button"
+                onClick={handleGenerateAndSaveBrief}
+                disabled={briefSaving}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+              >
+                {briefSaving ? 'Generating…' : 'Generate & Save Brief'}
+              </button>
+            )}
             <button
               type="button"
               onClick={handleCopyPlain}
@@ -237,6 +299,16 @@ export const EmailView: React.FC<EmailViewProps> = ({
             {copyError}
           </div>
         )}
+        {briefSaveError && (
+          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            {briefSaveError}
+          </div>
+        )}
+        {savedBriefId && (
+          <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+            Daily brief saved to this workspace's history.
+          </div>
+        )}
       </div>
 
       <div className="mx-auto max-w-3xl overflow-hidden rounded-xl border border-slate-200 bg-white">
@@ -250,9 +322,9 @@ export const EmailView: React.FC<EmailViewProps> = ({
             <span className="text-slate-900">{recipientEmail}</span>
           </div>
           <div className="flex items-baseline gap-3">
-            <span className="w-16 shrink-0 font-medium text-slate-500">Schedule</span>
+            <span className="w-16 shrink-0 font-medium text-slate-500">Generated</span>
             <span className="text-slate-600">
-              {sendSchedule} · {formatCompactDate(snapshot.generatedAt)} · {packMeta.label}
+              Generated on demand · {formatCompactDate(snapshot.generatedAt)} · {packMeta.label}
             </span>
           </div>
           <div className="flex items-baseline gap-3 pt-1">
@@ -416,6 +488,35 @@ export const EmailView: React.FC<EmailViewProps> = ({
           </div>
         </div>
       </div>
+
+      <section aria-labelledby="daily-brief-history-heading" className="rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 id="daily-brief-history-heading" className="text-sm font-bold text-slate-900">
+            Saved Daily Briefs
+          </h2>
+          <span className="text-xs text-slate-500">Latest 30 for this workspace</span>
+        </div>
+        {briefHistoryLoading ? (
+          <p className="mt-3 text-xs text-slate-500">Loading brief history…</p>
+        ) : briefHistoryError ? (
+          <p role="alert" className="mt-3 text-xs text-red-700">{briefHistoryError}</p>
+        ) : briefHistory.length === 0 ? (
+          <p className="mt-3 text-xs text-slate-500">No archived briefs yet. Generate and save one above.</p>
+        ) : (
+          <div className="mt-3 divide-y divide-slate-200">
+            {briefHistory.map((brief) => (
+              <details key={brief.id} open={brief.id === savedBriefId} className="py-3">
+                <summary className="cursor-pointer text-xs font-semibold text-slate-800">
+                  {brief.subject} <span className="font-normal text-slate-500">· {brief.role_pack} · {brief.brief_date}</span>
+                </summary>
+                <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-[11px] text-slate-700">
+                  {JSON.stringify(brief.summary_payload, null, 2)}
+                </pre>
+              </details>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 };

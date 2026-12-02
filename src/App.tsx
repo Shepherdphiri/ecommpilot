@@ -80,6 +80,8 @@ import {
   fetchSupabaseWarRoomSnapshot,
   generateDailyBriefInSupabase,
   generatePdfReportInSupabase,
+  fetchDailyBriefHistoryFromSupabase,
+  fetchRevenueHistoryFromSupabase,
   inviteMemberInSupabase,
   removeMemberInSupabase,
   resendInviteInSupabase,
@@ -337,6 +339,10 @@ export default function App() {
       return res;
     },
     [supabaseEnabled],
+  );
+  const loadDailyBriefHistory = useCallback(
+    () => (activeWorkspaceId ? fetchDailyBriefHistoryFromSupabase(activeWorkspaceId) : Promise.resolve([])),
+    [activeWorkspaceId],
   );
 
   useEffect(() => {
@@ -1799,6 +1805,11 @@ export default function App() {
                 onOpenChannelCenter={handleOpenChannelCenter}
                 onNavigate={setActiveView}
                 onRecommendationFeedback={handleRecommendationFeedback}
+                onLoadRevenueHistory={
+                  supabaseEnabled && activeWorkspaceId
+                    ? () => fetchRevenueHistoryFromSupabase(activeWorkspaceId)
+                    : undefined
+                }
               />
             )}
 
@@ -1878,8 +1889,14 @@ export default function App() {
                 onSaveDailyBrief={
                   supabaseEnabled && activeWorkspaceId && effectiveCanWriteOperations
                     ? async (pack: RoleActionPackId, email: string) => {
-                        await generateDailyBriefInSupabase(activeWorkspaceId, pack, email);
+                        const saved = await generateDailyBriefInSupabase(activeWorkspaceId, pack, email);
+                        return { briefId: saved.briefId, createdAt: saved.createdAt };
                       }
+                    : undefined
+                }
+                onLoadDailyBriefs={
+                  supabaseEnabled && activeWorkspaceId
+                    ? loadDailyBriefHistory
                     : undefined
                 }
               />

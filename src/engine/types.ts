@@ -525,6 +525,13 @@ export interface UploadProcessingSummary {
   mappedFields: string[];
 }
 
+export interface RevenueHistoryPoint {
+  saleDate: string;
+  grossRevenue: number;
+  unitsSold: number;
+  skuCount: number;
+}
+
 export interface WarRoomSnapshot {
   generatedAt: string;
   merchantName: string;

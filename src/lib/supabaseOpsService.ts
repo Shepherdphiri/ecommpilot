@@ -8,6 +8,7 @@ import {
   PendingInviteRecord,
   PendingUserInvite,
   RejectionReason,
+  RevenueHistoryPoint,
   RoleActionPackId,
   SaaSWorkspaceState,
   TaskOverride,
@@ -517,6 +518,51 @@ export async function generateDailyBriefInSupabase(
     htmlBody: string;
     createdAt: string;
   }>('generate-daily-brief', { workspaceId, rolePack, recipientEmail });
+}
+
+export interface DailyBriefHistoryRecord {
+  id: string;
+  brief_date: string;
+  role_pack: RoleActionPackId;
+  subject: string;
+  summary_payload: Record<string, unknown>;
+  html_body: string | null;
+  created_at: string;
+}
+
+export async function fetchDailyBriefHistoryFromSupabase(
+  workspaceId: string,
+): Promise<DailyBriefHistoryRecord[]> {
+  const { data, error } = await getSupabaseClient()
+    .from('daily_briefs')
+    .select('id, brief_date, role_pack, subject, summary_payload, html_body, created_at')
+    .eq('workspace_id', workspaceId)
+    .order('created_at', { ascending: false })
+    .limit(30);
+  if (error) throw new Error(`Failed to load brief history: ${error.message}`);
+  return (data ?? []) as DailyBriefHistoryRecord[];
+}
+
+export async function fetchRevenueHistoryFromSupabase(
+  workspaceId: string,
+): Promise<RevenueHistoryPoint[]> {
+  const { data, error } = await getSupabaseClient().rpc('get_sales_history_trend', {
+    p_workspace_id: workspaceId,
+    p_days: 180,
+  });
+  if (error) throw new Error(`Failed to load revenue history: ${error.message}`);
+  const points = (data ?? []) as Array<{
+    sale_date: string;
+    gross_revenue: number | string;
+    units_sold: number | string;
+    sku_count: number | string;
+  }>;
+  return points.map((point) => ({
+    saleDate: String(point.sale_date),
+    grossRevenue: Number(point.gross_revenue),
+    unitsSold: Number(point.units_sold),
+    skuCount: Number(point.sku_count),
+  }));
 }
 
 export async function generatePdfReportInSupabase(

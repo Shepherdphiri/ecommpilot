@@ -9,6 +9,7 @@ import { normalizePayloadToUnifiedRecords } from '../src/engine/connectors.ts';
 import { clearSlotFieldsFromRecords, mergeSlotPayloadIntoRecords } from '../src/engine/dataCenters.ts';
 import { buildWarRoomSnapshot } from '../src/engine/diagnostics.ts';
 import { buildRevenueIntelligence } from '../src/engine/revenueIntelligence.ts';
+import { summarizeRevenueWindow } from '../src/engine/revenueTrends.ts';
 import {
   LearningRecord,
   RecommendationLifecycleRecord,
@@ -114,6 +115,44 @@ function generateSyntheticCatalog(count: number): UnifiedSkuRecord[] {
 
 describe('EcomPilot AI Production Hardening Suite', () => {
   describe('Revenue intelligence engine', () => {
+    it('compares real sales windows to the equivalent prior period', () => {
+      const trend = summarizeRevenueWindow(
+        [
+          { saleDate: '2026-11-20', grossRevenue: 100, unitsSold: 1, skuCount: 1 },
+          { saleDate: '2026-11-25', grossRevenue: 100, unitsSold: 2, skuCount: 1 },
+          { saleDate: '2026-11-26', grossRevenue: 50, unitsSold: 1, skuCount: 1 },
+          { saleDate: '2026-12-02', grossRevenue: 250, unitsSold: 5, skuCount: 2 },
+          { saleDate: '2026-11-18', grossRevenue: 900, unitsSold: 20, skuCount: 10 },
+        ],
+        '2026-12-02',
+        7,
+      );
+
+      assert.equal(trend.currentRevenue, 300);
+      assert.equal(trend.previousRevenue, 200);
+      assert.equal(trend.revenueChangePct, 50);
+      assert.equal(trend.currentUnits, 6);
+      assert.equal(trend.currentReportingDays, 2);
+    });
+
+    it('does not report percentage growth without a previous-period baseline', () => {
+      const trend = summarizeRevenueWindow(
+        [
+          { saleDate: '2026-11-18', grossRevenue: 900, unitsSold: 20, skuCount: 10 },
+          { saleDate: '2026-11-26', grossRevenue: 100, unitsSold: 1, skuCount: 1 },
+          { saleDate: '2026-12-02', grossRevenue: 150, unitsSold: 2, skuCount: 1 },
+        ],
+        '2026-12-02',
+        7,
+      );
+
+      assert.equal(trend.currentRevenue, 250);
+      assert.equal(trend.previousRevenue, 0);
+      assert.equal(trend.revenueChangePct, null);
+      assert.equal(trend.currentReportingDays, 2);
+      assert.equal(trend.previousReportingDays, 0);
+    });
+
     it('applies the 30% inventory weight and uses available-factor coverage', () => {
       const record = normalizePayloadToUnifiedRecords(
         [

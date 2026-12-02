@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -12,6 +12,7 @@ import {
 import { List, RowComponentProps, useDynamicRowHeight } from 'react-window';
 import { MARKETPLACE_COMMAND_CENTERS } from '../engine/connectors.ts';
 import { buildRevenueIntelligence } from '../engine/revenueIntelligence.ts';
+import { SkuCommandCenter } from './SkuCommandCenter.tsx';
 import {
   ChannelId,
   CurrencyCode,
@@ -19,8 +20,10 @@ import {
   ExecutionTask,
   RecommendationLifecycleRecord,
   RejectionReason,
+  RevenueHistoryPoint,
   WarRoomSnapshot,
 } from '../engine/types.ts';
+import { summarizeRevenueWindow } from '../engine/revenueTrends.ts';
 import { REJECTION_REASON_LABELS } from '../engine/validationAndBenchmarks.ts';
 import { formatCompactDate, formatMoney } from '../utils/format.ts';
 
@@ -37,6 +40,7 @@ interface OperationsWarRoomProps {
       rejectionNote?: string;
     },
   ) => Promise<void>;
+  onLoadRevenueHistory?: () => Promise<RevenueHistoryPoint[]>;
   canWriteOperations?: boolean;
 }
 
@@ -429,6 +433,7 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
   onOpenChannelCenter,
   onNavigate,
   onRecommendationFeedback,
+  onLoadRevenueHistory,
   canWriteOperations = true,
 }) => {
   const {
@@ -461,6 +466,44 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [showRejected, setShowRejected] = useState(false);
+  const [revenueHistory, setRevenueHistory] = useState<RevenueHistoryPoint[]>([]);
+  const [revenueHistoryLoading, setRevenueHistoryLoading] = useState(false);
+  const [revenueHistoryError, setRevenueHistoryError] = useState<string | null>(null);
+  const [revenueTrendDays, setRevenueTrendDays] = useState<7 | 30 | 90>(30);
+  const [selectedSkuKey, setSelectedSkuKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!onLoadRevenueHistory) {
+      setRevenueHistory([]);
+      setRevenueHistoryError(null);
+      setRevenueHistoryLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    setRevenueHistoryLoading(true);
+    setRevenueHistoryError(null);
+    onLoadRevenueHistory()
+      .then((points) => {
+        if (active) setRevenueHistory(points);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setRevenueHistoryError(
+            error instanceof Error ? error.message : 'Failed to load revenue history.',
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setRevenueHistoryLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [onLoadRevenueHistory]);
 
   const tasksByDecisionId = useMemo(() => {
     const map = new Map<string, ExecutionTask>();
@@ -507,6 +550,10 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
     () => buildRevenueIntelligence(snapshot.records, decisions, snapshot.learningHistory),
     [snapshot.records, decisions, snapshot.learningHistory],
   );
+  const revenueWindow = useMemo(
+    () => summarizeRevenueWindow(revenueHistory, snapshot.todayDate, revenueTrendDays),
+    [revenueHistory, snapshot.todayDate, revenueTrendDays],
+  );
   const highestRiskSkus = useMemo(
     () =>
       [...revenueIntelligence.skus]
@@ -523,6 +570,12 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
         .slice(0, 5),
     [revenueIntelligence.skus],
   );
+  const selectedSku = selectedSkuKey
+    ? snapshot.records.find((record) => `${record.channel}:${record.sku}` === selectedSkuKey)
+    : undefined;
+  const selectedSkuIntelligence = selectedSkuKey
+    ? revenueIntelligence.skus.find((sku) => sku.key === selectedSkuKey)
+    : undefined;
 
   const executiveMetrics = useMemo(() => {
     const stockoutDecisions = decisions.filter((decision) => decision.category === 'stockout');
@@ -964,6 +1017,90 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
         </div>
       </section>
 
+      <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 className="text-sm font-bold uppercase tracking-wide text-slate-800">
+              Historical revenue
+            </h2>
+            <p className="mt-1 text-xs text-slate-600">
+              Actual gross revenue from uploaded order history, compared with the prior period.
+            </p>
+          </div>
+          <div className="flex gap-1 rounded-lg bg-slate-100 p-1" aria-label="Revenue trend period">
+            {([7, 30, 90] as const).map((days) => (
+              <button
+                key={days}
+                type="button"
+                aria-pressed={revenueTrendDays === days}
+                onClick={() => setRevenueTrendDays(days)}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold ${
+                  revenueTrendDays === days
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {days} days
+              </button>
+            ))}
+          </div>
+        </div>
+        {revenueHistoryError ? (
+          <p role="alert" className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-800">
+            {revenueHistoryError}
+          </p>
+        ) : revenueHistoryLoading ? (
+          <p className="mt-4 text-sm text-slate-500">Loading stored sales history…</p>
+        ) : revenueHistory.length === 0 ? (
+          <p className="mt-4 rounded-lg bg-slate-50 px-3 py-3 text-sm text-slate-600">
+            No dated sales history is available yet. Upload marketplace order exports to establish
+            real 7-, 30-, and 90-day trends.
+          </p>
+        ) : (
+          <div className="mt-5 grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <div>
+              <div className="text-[11px] font-medium text-slate-500">
+                Revenue · last {revenueTrendDays} days
+              </div>
+              <div className="mt-1 text-xl font-bold tabular-nums text-slate-900">
+                {formatMoney(revenueWindow.currentRevenue, currency)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] font-medium text-slate-500">Change vs prior period</div>
+              <div
+                className={`mt-1 text-xl font-bold tabular-nums ${
+                  revenueWindow.revenueChangePct === null
+                    ? 'text-slate-500'
+                    : revenueWindow.revenueChangePct < 0
+                      ? 'text-red-700'
+                      : 'text-emerald-700'
+                }`}
+              >
+                {revenueWindow.revenueChangePct === null
+                  ? 'Baseline unavailable'
+                  : `${revenueWindow.revenueChangePct > 0 ? '+' : ''}${revenueWindow.revenueChangePct.toFixed(1)}%`}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] font-medium text-slate-500">Units sold</div>
+              <div className="mt-1 text-xl font-bold tabular-nums text-slate-900">
+                {revenueWindow.currentUnits.toLocaleString()}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] font-medium text-slate-500">Dates with sales records</div>
+              <div className="mt-1 text-xl font-bold tabular-nums text-slate-900">
+                {revenueWindow.currentReportingDays}
+                <span className="ml-1 text-xs font-medium text-slate-500">
+                  / {revenueTrendDays}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 px-5 py-4 sm:px-6">
           <div>
@@ -1029,10 +1166,17 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
                       <div className="font-semibold text-slate-900">{sku.sku}</div>
                       <button
                         type="button"
-                        onClick={() => onOpenChannelCenter(sku.channel)}
-                        className="mt-0.5 text-left text-[11px] text-blue-800 hover:underline"
+                        onClick={() => setSelectedSkuKey(sku.key)}
+                        className="mt-0.5 block max-w-[280px] truncate text-left text-[11px] font-medium text-blue-800 hover:underline"
                       >
-                        {MARKETPLACE_COMMAND_CENTERS[sku.channel].shortName} · {sku.title}
+                        {sku.title} · View SKU
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenChannelCenter(sku.channel)}
+                        className="mt-0.5 text-left text-[10px] text-slate-500 hover:text-blue-800 hover:underline"
+                      >
+                        {MARKETPLACE_COMMAND_CENTERS[sku.channel].shortName} marketplace
                       </button>
                     </td>
                     <td className="px-4 py-3 font-semibold tabular-nums text-red-700">
@@ -1344,6 +1488,17 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
           </div>
         )}
       </section>
+      {selectedSku && selectedSkuIntelligence && (
+        <SkuCommandCenter
+          record={selectedSku}
+          intelligence={selectedSkuIntelligence}
+          records={snapshot.records}
+          decisions={decisions}
+          currency={currency}
+          onClose={() => setSelectedSkuKey(null)}
+          onOpenChannelCenter={onOpenChannelCenter}
+        />
+      )}
     </div>
   );
 };
