@@ -418,6 +418,27 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       assert.equal(amazon.sku, 'AMZ-100');
       assert.equal(amazon.stockOnHand, 3);
     });
+
+    it('does not interpret unrecognized compliance values as healthy', () => {
+      const [record] = normalizePayloadToUnifiedRecords(
+        [
+          {
+            sku: 'UNKNOWN-BOOLEAN-001',
+            brand_ok: 'unknown',
+            has_ean: 'N/A',
+            category_compliant: 'unverified',
+            buy_box_owned: 'unknown',
+          },
+        ],
+        'csv_upload',
+        'amazon_sp',
+      );
+
+      assert.equal(record.hasBrandAttribute, false);
+      assert.equal(record.hasBarcodeGtin, false);
+      assert.equal(record.categoryCompliant, false);
+      assert.equal(record.buyBoxOwned, false);
+    });
   });
 
   describe('1. Multi-Slot Upload Strict Field Ownership, Order Aggregation & No Synthetic Defaults', () => {

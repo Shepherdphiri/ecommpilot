@@ -120,7 +120,7 @@ function toNum(value: unknown, fallback = 0): number {
   return fallback;
 }
 
-function toBool(value: unknown, fallback = true): boolean {
+function toBool(value: unknown, fallback = false): boolean {
   if (typeof value === 'boolean') return value;
   if (typeof value === 'string') {
     const v = value.trim().toLowerCase();
@@ -298,7 +298,7 @@ export function normalizePayloadToUnifiedRecords(
       const buyBoxPrice = buyBoxRaw !== undefined ? Math.max(0, toNum(buyBoxRaw, 0)) : null;
       const buyBoxOwned =
         buyBoxOwnedRaw !== undefined
-          ? toBool(buyBoxOwnedRaw, true)
+          ? toBool(buyBoxOwnedRaw, false)
           : buyBoxPrice === null || sellingPrice <= 0
             ? true
             : sellingPrice <= buyBoxPrice * 1.01;
@@ -344,15 +344,15 @@ export function normalizePayloadToUnifiedRecords(
           ? Math.max(title.length, Math.round(toNum(titleLengthRaw, title.length)))
           : title.length;
       const hasBrandAttribute =
-        hasBrandRaw !== undefined ? toBool(hasBrandRaw, true) : true;
+        hasBrandRaw !== undefined ? toBool(hasBrandRaw, false) : true;
       const hasBarcodeGtin =
-        hasBarcodeRaw !== undefined ? toBool(hasBarcodeRaw, true) : true;
+        hasBarcodeRaw !== undefined ? toBool(hasBarcodeRaw, false) : true;
       const attributeCompletionPct =
         attrRaw !== undefined
           ? Math.min(100, Math.max(0, Math.round(toNum(attrRaw, 100))))
           : 100;
       const categoryCompliant =
-        categoryCompliantRaw !== undefined ? toBool(categoryCompliantRaw, true) : true;
+        categoryCompliantRaw !== undefined ? toBool(categoryCompliantRaw, false) : true;
       const descriptionChars =
         descCharsRaw !== undefined ? Math.max(0, Math.round(toNum(descCharsRaw, 0))) : 0;
       const reviewRating =
@@ -365,7 +365,7 @@ export function normalizePayloadToUnifiedRecords(
       const poFillRatePct =
         poFillRaw !== undefined ? Math.min(100, Math.max(0, toNum(poFillRaw, 100))) : 100;
       const asnComplianceRaw = pick('asn_compliance_ok', 'asn_ok');
-      const asnComplianceOk = toBool(asnComplianceRaw, true);
+      const asnComplianceOk = toBool(asnComplianceRaw, false);
       const chargebackRaw = pick('chargeback_risk_amount', 'chargeback_risk');
       const hasVendorComplianceData =
         poFillRaw !== undefined &&
