@@ -543,6 +543,10 @@ function createEmptySlotRecord(
     hasInventoryData: false,
     hasOrdersData: false,
     hasPricingData: false,
+    hasComplianceData: false,
+    hasListingQualityData: false,
+    hasDispatchComplianceData: false,
+    hasVendorComplianceData: false,
   };
 }
 
@@ -589,6 +593,30 @@ export function mergeSlotPayloadIntoRecords(
 
     if (owned.has('catalog')) {
       merged.hasCatalogData = true;
+      if (
+        hasNonEmptyKey(
+          raw,
+          'title_length',
+          'image_count',
+          'images',
+          'num_images',
+          'has_brand_attribute',
+          'has_brand',
+          'brand_ok',
+          'has_barcode_gtin',
+          'has_gtin',
+          'has_ean',
+          'barcode_ok',
+          'attribute_completion_pct',
+          'completeness_pct',
+          'category_compliant',
+          'compliance_ok',
+          'description_chars',
+          'desc_length',
+        )
+      ) {
+        merged.hasListingQualityData = true;
+      }
       if (hasNonEmptyKey(raw, 'title', 'product_title', 'name', 'product_name', 'item_name')) {
         merged.title = inc.title;
         merged.titleLength = inc.titleLength;
@@ -618,6 +646,10 @@ export function mergeSlotPayloadIntoRecords(
 
     if (owned.has('orders')) {
       merged.hasOrdersData = true;
+      if (hasNonEmptyKey(raw, 'dispatch_sla_breach_pct', 'late_dispatch_pct')) {
+        merged.hasComplianceData = true;
+        merged.hasDispatchComplianceData = true;
+      }
       const hasExplicitVel = hasNonEmptyKey(
         raw,
         'daily_velocity',
@@ -708,6 +740,14 @@ export function mergeSlotPayloadIntoRecords(
     }
 
     if (owned.has('vendor_edi')) {
+      if (
+        hasNonEmptyKey(raw, 'po_fill_rate_pct', 'fill_rate_pct') &&
+        hasNonEmptyKey(raw, 'asn_compliance_ok', 'asn_ok') &&
+        hasNonEmptyKey(raw, 'chargeback_risk_amount', 'chargeback_risk')
+      ) {
+        merged.hasComplianceData = true;
+        merged.hasVendorComplianceData = true;
+      }
       if (hasNonEmptyKey(raw, 'po_fill_rate_pct', 'fill_rate_pct')) merged.poFillRatePct = inc.poFillRatePct;
       if (hasNonEmptyKey(raw, 'asn_compliance_ok', 'asn_ok')) merged.asnComplianceOk = inc.asnComplianceOk;
       if (hasNonEmptyKey(raw, 'chargeback_risk_amount', 'chargeback_risk')) merged.chargebackRiskAmount = inc.chargebackRiskAmount;
@@ -765,6 +805,7 @@ export function clearSlotFieldsFromRecords(
 
     if (!remainingGroups.has('catalog')) {
       next.hasCatalogData = false;
+      next.hasListingQualityData = false;
       next.title = '';
       next.titleLength = 0;
       next.category = '';
@@ -794,6 +835,11 @@ export function clearSlotFieldsFromRecords(
       next.reviewRating = 0;
       next.dispatchSlaBreachPct = 0;
     }
+    if (!remainingGroups.has('orders')) next.hasDispatchComplianceData = false;
+    if (!remainingGroups.has('vendor_edi')) next.hasVendorComplianceData = false;
+    next.hasComplianceData = Boolean(
+      next.hasDispatchComplianceData || next.hasVendorComplianceData,
+    );
     if (!remainingGroups.has('pricing')) {
       next.hasPricingData = false;
       next.sellingPrice = 0;

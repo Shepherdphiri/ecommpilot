@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { List, RowComponentProps, useDynamicRowHeight } from 'react-window';
 import { MARKETPLACE_COMMAND_CENTERS } from '../engine/connectors.ts';
+import { buildRevenueIntelligence } from '../engine/revenueIntelligence.ts';
 import {
   ChannelId,
   CurrencyCode,
@@ -502,6 +503,27 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
     };
   }, [snapshot.records]);
 
+  const revenueIntelligence = useMemo(
+    () => buildRevenueIntelligence(snapshot.records, decisions, snapshot.learningHistory),
+    [snapshot.records, decisions, snapshot.learningHistory],
+  );
+  const highestRiskSkus = useMemo(
+    () =>
+      [...revenueIntelligence.skus]
+        .filter(
+          (sku) =>
+            sku.revenueAtRisk14d > 0 ||
+            (sku.merchantHealthScore !== null && sku.merchantHealthScore < 75),
+        )
+        .sort(
+          (a, b) =>
+            b.revenueAtRisk14d - a.revenueAtRisk14d ||
+            (b.inventoryRiskScore ?? 0) - (a.inventoryRiskScore ?? 0),
+        )
+        .slice(0, 5),
+    [revenueIntelligence.skus],
+  );
+
   const executiveMetrics = useMemo(() => {
     const stockoutDecisions = decisions.filter((decision) => decision.category === 'stockout');
     const pricingDecisions = decisions.filter((decision) => decision.category === 'pricing');
@@ -940,6 +962,116 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
             </span>
           </div>
         </div>
+      </section>
+
+      <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 px-5 py-4 sm:px-6">
+          <div>
+            <h2 className="text-sm font-bold uppercase tracking-wide text-slate-800">
+              Revenue intelligence · SKU risk
+            </h2>
+            <p className="mt-1 text-xs text-slate-600">
+              Revenue run-rate uses current daily velocity × price; exposure uses the loaded recommendation queue and is deduplicated per SKU.
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <div className="text-right">
+              <div className="text-[11px] font-medium text-slate-500">Merchant health</div>
+              <div className="text-xl font-bold tabular-nums text-slate-900">
+                {revenueIntelligence.merchantHealth.score === null
+                  ? '—'
+                  : `${revenueIntelligence.merchantHealth.score}/100`}
+              </div>
+            </div>
+            <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700">
+              {revenueIntelligence.merchantHealth.rating}
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-x-5 gap-y-1 border-b border-slate-100 px-5 py-3 text-xs text-slate-600 sm:px-6">
+          <span>
+            Data coverage: <strong>{revenueIntelligence.merchantHealth.coveragePct}%</strong>
+          </span>
+          <span>
+            SKUs scored:{' '}
+            <strong>
+              {
+                revenueIntelligence.skus.filter((sku) => sku.merchantHealthScore !== null)
+                  .length
+              }
+            </strong>
+          </span>
+          <span>Weights: inventory 30% · listing 25% · pricing 20% · compliance 15% · sales 10%</span>
+        </div>
+        {highestRiskSkus.length === 0 ? (
+          <p className="px-5 py-6 text-sm text-slate-500 sm:px-6">
+            {revenueIntelligence.skus.length === 0
+              ? 'Upload inventory, sales, and pricing data to calculate SKU-level revenue risk.'
+              : 'No high-risk SKUs found in the loaded recommendations and available source data.'}
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] text-left text-xs">
+              <thead className="bg-slate-50 text-[10px] uppercase tracking-wide text-slate-500">
+                <tr>
+                  <th className="px-5 py-2.5 font-semibold sm:px-6">SKU / marketplace</th>
+                  <th className="px-4 py-2.5 font-semibold">14d revenue risk</th>
+                  <th className="px-4 py-2.5 font-semibold">Est. daily revenue</th>
+                  <th className="px-4 py-2.5 font-semibold">Days of cover</th>
+                  <th className="px-4 py-2.5 font-semibold">Health</th>
+                  <th className="px-5 py-2.5 font-semibold sm:px-6">Recommended action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {highestRiskSkus.map((sku) => (
+                  <tr key={sku.key} className="align-top">
+                    <td className="px-5 py-3 sm:px-6">
+                      <div className="font-semibold text-slate-900">{sku.sku}</div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenChannelCenter(sku.channel)}
+                        className="mt-0.5 text-left text-[11px] text-blue-800 hover:underline"
+                      >
+                        {MARKETPLACE_COMMAND_CENTERS[sku.channel].shortName} · {sku.title}
+                      </button>
+                    </td>
+                    <td className="px-4 py-3 font-semibold tabular-nums text-red-700">
+                      {formatMoney(sku.revenueAtRisk14d, currency)}
+                    </td>
+                    <td className="px-4 py-3 tabular-nums text-slate-700">
+                      {sku.dailyRevenueAverage === null
+                        ? 'Insufficient data'
+                        : formatMoney(sku.dailyRevenueAverage, currency)}
+                    </td>
+                    <td className="px-4 py-3 tabular-nums text-slate-700">
+                      {sku.daysOfCover === null
+                        ? 'Insufficient data'
+                        : `${sku.daysOfCover.toFixed(1)} days`}
+                      {sku.forecastedStockoutDate && (
+                        <div className="mt-0.5 text-[10px] text-slate-500">
+                          Stockout {sku.forecastedStockoutDate}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 tabular-nums text-slate-700">
+                      {sku.merchantHealthScore === null
+                        ? 'Insufficient data'
+                        : `${sku.merchantHealthScore}/100`}
+                      {sku.healthCoveragePct < 100 && (
+                        <div className="mt-0.5 text-[10px] text-slate-500">
+                          {sku.healthCoveragePct}% factor coverage
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-5 py-3 text-slate-700 sm:px-6">
+                      {sku.topAction?.whatMustBeDone ?? 'Review SKU performance and source data.'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {/* 2. MOST IMPORTANT ACTION TODAY */}

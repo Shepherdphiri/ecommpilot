@@ -118,6 +118,10 @@ export interface UnifiedSkuRecord {
   hasInventoryData?: boolean;
   hasOrdersData?: boolean;
   hasPricingData?: boolean;
+  hasComplianceData?: boolean;
+  hasListingQualityData?: boolean;
+  hasDispatchComplianceData?: boolean;
+  hasVendorComplianceData?: boolean;
 }
 
 export interface UnitEconomicsBreakdown {

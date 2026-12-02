@@ -317,6 +317,14 @@ export function normalizePayloadToUnifiedRecords(
         attrRaw !== undefined ||
         categoryCompliantRaw !== undefined ||
         descCharsRaw !== undefined;
+      const hasListingQualityData =
+        titleLengthRaw !== undefined ||
+        imageCountRaw !== undefined ||
+        hasBrandRaw !== undefined ||
+        hasBarcodeRaw !== undefined ||
+        attrRaw !== undefined ||
+        categoryCompliantRaw !== undefined ||
+        descCharsRaw !== undefined;
 
       const listingStatus =
         statusRaw !== undefined
@@ -350,10 +358,18 @@ export function normalizePayloadToUnifiedRecords(
       const poFillRaw = pick('po_fill_rate_pct', 'fill_rate_pct');
       const poFillRatePct =
         poFillRaw !== undefined ? Math.min(100, Math.max(0, toNum(poFillRaw, 100))) : 100;
-      const asnComplianceOk = toBool(pick('asn_compliance_ok', 'asn_ok'), true);
+      const asnComplianceRaw = pick('asn_compliance_ok', 'asn_ok');
+      const asnComplianceOk = toBool(asnComplianceRaw, true);
+      const chargebackRaw = pick('chargeback_risk_amount', 'chargeback_risk');
+      const hasVendorComplianceData =
+        poFillRaw !== undefined &&
+        asnComplianceRaw !== undefined &&
+        chargebackRaw !== undefined;
+      const hasDispatchComplianceData = dispatchSlaRaw !== undefined;
+      const hasComplianceData = hasVendorComplianceData || hasDispatchComplianceData;
       const chargebackRiskAmount = Math.max(
         0,
-        toNum(pick('chargeback_risk_amount', 'chargeback_risk'), 0),
+        toNum(chargebackRaw, 0),
       );
       const dispatchSlaBreachPct =
         dispatchSlaRaw !== undefined ? Math.max(0, toNum(dispatchSlaRaw, 0)) : 0;
@@ -408,6 +424,10 @@ export function normalizePayloadToUnifiedRecords(
         hasInventoryData,
         hasOrdersData,
         hasPricingData,
+        hasComplianceData,
+        hasListingQualityData,
+        hasDispatchComplianceData,
+        hasVendorComplianceData,
       };
     });
 }
@@ -1191,5 +1211,9 @@ export const DEFAULT_MERCHANT_RECORDS: UnifiedSkuRecord[] = RAW_DEFAULT_MERCHANT
     hasInventoryData: true,
     hasOrdersData: true,
     hasPricingData: true,
+    hasComplianceData: true,
+    hasListingQualityData: true,
+    hasDispatchComplianceData: true,
+    hasVendorComplianceData: true,
   }),
 );

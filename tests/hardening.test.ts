@@ -8,7 +8,12 @@ import { calculateUnitEconomics } from '../src/engine/commercialSafety.ts';
 import { normalizePayloadToUnifiedRecords } from '../src/engine/connectors.ts';
 import { clearSlotFieldsFromRecords, mergeSlotPayloadIntoRecords } from '../src/engine/dataCenters.ts';
 import { buildWarRoomSnapshot } from '../src/engine/diagnostics.ts';
-import { RecommendationLifecycleRecord, UnifiedSkuRecord } from '../src/engine/types.ts';
+import { buildRevenueIntelligence } from '../src/engine/revenueIntelligence.ts';
+import {
+  LearningRecord,
+  RecommendationLifecycleRecord,
+  UnifiedSkuRecord,
+} from '../src/engine/types.ts';
 import { autoVerifyImplementedRecommendations } from '../src/engine/validationAndBenchmarks.ts';
 import { formatMoney, getCurrencySymbol } from '../src/utils/format.ts';
 
@@ -108,6 +113,116 @@ function generateSyntheticCatalog(count: number): UnifiedSkuRecord[] {
 }
 
 describe('EcomPilot AI Production Hardening Suite', () => {
+  describe('Revenue intelligence engine', () => {
+    it('applies the 30% inventory weight and uses available-factor coverage', () => {
+      const record = normalizePayloadToUnifiedRecords(
+        [
+          {
+            sku: 'RISK-001',
+            title: 'Revenue risk product',
+            stock_on_hand: 0,
+            daily_velocity: 1,
+            velocity_change_14d_pct: 50,
+            selling_price: 500,
+            unit_cost: 100,
+            marketplace_fee_pct: 0,
+            fulfillment_cost: 0,
+            shipping_cost: 0,
+            vat_rate_pct: 0,
+            min_margin_pct: 10,
+            image_count: 5,
+            title_length: 60,
+            attribute_completion_pct: 100,
+            category_compliant: true,
+            po_fill_rate_pct: 100,
+            asn_compliance_ok: true,
+            chargeback_risk_amount: 0,
+            dispatch_sla_breach_pct: 0,
+          },
+        ],
+        'csv_upload',
+        'shopify',
+      );
+
+      const decisions = buildWarRoomSnapshot(record).decisions;
+      assert.ok(decisions.length > 0);
+      const learningHistory: LearningRecord[] = [
+        {
+          id: 'verified-recovery',
+          taskId: 'task-1',
+          issueType: 'Stockout',
+          category: 'stockout',
+          marketplace: 'shopify',
+          sku: 'RISK-001',
+          productTitle: 'Revenue risk product',
+          rootCause: 'Insufficient inventory',
+          actionTaken: 'Replenished stock',
+          assignedTeam: 'Inventory Manager',
+          timeToResolveHours: 2,
+          timeToResolveLabel: '2 hours',
+          revenueAtRisk: 500,
+          recoveredRevenue: 250,
+          notes: '',
+          resolvedAt: '2026-12-01T10:00:00.000Z',
+          status: 'verified',
+        },
+        {
+          id: 'superseded-recovery',
+          taskId: 'task-2',
+          issueType: 'Stockout',
+          category: 'stockout',
+          marketplace: 'shopify',
+          sku: 'RISK-001',
+          productTitle: 'Revenue risk product',
+          rootCause: 'Insufficient inventory',
+          actionTaken: 'Replenished stock',
+          assignedTeam: 'Inventory Manager',
+          timeToResolveHours: 2,
+          timeToResolveLabel: '2 hours',
+          revenueAtRisk: 500,
+          recoveredRevenue: 900,
+          notes: '',
+          resolvedAt: '2026-11-30T10:00:00.000Z',
+          status: 'superseded',
+        },
+      ];
+      const result = buildRevenueIntelligence(record, decisions, learningHistory);
+      const expectedRisk = Math.max(...decisions.map((decision) => decision.estimatedRevenueAtRisk));
+
+      assert.equal(result.skus[0].healthFactors.inventory, 0);
+      assert.equal(result.merchantHealth.score, 70);
+      assert.equal(result.merchantHealth.coveragePct, 100);
+      assert.equal(result.skus[0].dailyRevenueAverage, 500);
+      assert.equal(result.skus[0].estimatedRevenue30d, 15000);
+      assert.equal(result.skus[0].daysOfCover, 0);
+      assert.equal(result.skus[0].revenueAtRisk14d, expectedRisk);
+      assert.equal(result.skus[0].revenueRecovered, 250);
+    });
+
+    it('does not score missing listing and compliance data as healthy or unhealthy', () => {
+      const record = normalizePayloadToUnifiedRecords(
+        [
+          {
+            sku: 'PARTIAL-001',
+            title: 'Partially reported product',
+            stock_on_hand: 12,
+            daily_velocity: 1,
+            selling_price: 250,
+          },
+        ],
+        'csv_upload',
+        'shopify',
+      );
+
+      const result = buildRevenueIntelligence(record, [], []);
+
+      assert.equal(result.skus[0].healthFactors.listing, null);
+      assert.equal(result.skus[0].healthFactors.compliance, null);
+      assert.equal(result.skus[0].healthCoveragePct, 60);
+      assert.equal(result.merchantHealth.coveragePct, 60);
+    });
+  });
+
   describe('Marketplace field aliases', () => {
     it('recognizes marketplace-native SKU, inventory, title, and price headers', () => {
       const takealot = normalizePayloadToUnifiedRecords(

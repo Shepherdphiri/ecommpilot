@@ -436,6 +436,25 @@ export async function buildWarRoomSnapshotFromDb(
     const hasInventoryData = snap?.stock_on_hand !== null && snap?.stock_on_hand !== undefined;
     const hasOrdersData = snap?.daily_velocity !== null && snap?.daily_velocity !== undefined;
     const hasCatalogData = Boolean(pc.channel_title || pc.listing_status);
+    const hasListingQualityData = [
+      pc.image_count,
+      pc.title_length,
+      pc.has_brand_attribute,
+      pc.has_barcode_gtin,
+      pc.attribute_completion_pct,
+      pc.category_compliant,
+      pc.description_chars,
+    ].some((value) => value !== null && value !== undefined);
+    const hasVendorComplianceData =
+      snap?.po_fill_rate_pct !== null &&
+      snap?.po_fill_rate_pct !== undefined &&
+      snap?.asn_compliance_ok !== null &&
+      snap?.asn_compliance_ok !== undefined &&
+      snap?.chargeback_risk_amount !== null &&
+      snap?.chargeback_risk_amount !== undefined;
+    const hasDispatchComplianceData =
+      snap?.dispatch_sla_breach_pct !== null && snap?.dispatch_sla_breach_pct !== undefined;
+    const hasComplianceData = hasVendorComplianceData || hasDispatchComplianceData;
 
     return {
       sku: String(pc.channel_sku),
@@ -448,6 +467,10 @@ export async function buildWarRoomSnapshotFromDb(
       hasInventoryData,
       hasOrdersData,
       hasPricingData,
+      hasComplianceData,
+      hasListingQualityData,
+      hasVendorComplianceData,
+      hasDispatchComplianceData,
       stockOnHand: hasInventoryData ? Number(snap!.stock_on_hand) : 0,
       reservedStock: snap?.reserved_stock !== null && snap?.reserved_stock !== undefined ? Number(snap.reserved_stock) : 0,
       inboundStock: snap?.inbound_stock !== null && snap?.inbound_stock !== undefined ? Number(snap.inbound_stock) : 0,
@@ -1255,6 +1278,25 @@ async function buildPagedWarRoomSnapshotFromDb(
     const hasInventoryData = snap?.stock_on_hand !== null && snap?.stock_on_hand !== undefined;
     const hasOrdersData = snap?.daily_velocity !== null && snap?.daily_velocity !== undefined;
     const hasCatalogData = Boolean(pc.channel_title || pc.listing_status);
+    const hasListingQualityData = [
+      pc.image_count,
+      pc.title_length,
+      pc.has_brand_attribute,
+      pc.has_barcode_gtin,
+      pc.attribute_completion_pct,
+      pc.category_compliant,
+      pc.description_chars,
+    ].some((value) => value !== null && value !== undefined);
+    const hasVendorComplianceData =
+      snap?.po_fill_rate_pct !== null &&
+      snap?.po_fill_rate_pct !== undefined &&
+      snap?.asn_compliance_ok !== null &&
+      snap?.asn_compliance_ok !== undefined &&
+      snap?.chargeback_risk_amount !== null &&
+      snap?.chargeback_risk_amount !== undefined;
+    const hasDispatchComplianceData =
+      snap?.dispatch_sla_breach_pct !== null && snap?.dispatch_sla_breach_pct !== undefined;
+    const hasComplianceData = hasVendorComplianceData || hasDispatchComplianceData;
 
     return {
       sku: String(pc.channel_sku),
@@ -1267,6 +1309,10 @@ async function buildPagedWarRoomSnapshotFromDb(
       hasInventoryData,
       hasOrdersData,
       hasPricingData,
+      hasComplianceData,
+      hasListingQualityData,
+      hasVendorComplianceData,
+      hasDispatchComplianceData,
       stockOnHand: hasInventoryData ? Number(snap!.stock_on_hand) : 0,
       reservedStock: snap?.reserved_stock !== null && snap?.reserved_stock !== undefined ? Number(snap.reserved_stock) : 0,
       inboundStock: snap?.inbound_stock !== null && snap?.inbound_stock !== undefined ? Number(snap.inbound_stock) : 0,
