@@ -81,7 +81,11 @@ export const SkuCommandCenter: React.FC<SkuCommandCenterProps> = ({
               <article key={String(label)} className="rounded-xl border border-slate-200 p-3.5">
                 <div className="text-[11px] font-medium text-slate-500">{label}</div>
                 <div className="mt-1 text-lg font-bold tabular-nums text-slate-900">
-                  {amount === null ? 'Insufficient data' : formatMoney(Number(amount), currency)}
+                  {amount === null
+                    ? 'Insufficient data'
+                    : label === '14-day revenue at risk' && amount === 0
+                      ? 'No direct lost-sale estimate'
+                      : formatMoney(Number(amount), currency)}
                 </div>
               </article>
             ))}
@@ -93,8 +97,8 @@ export const SkuCommandCenter: React.FC<SkuCommandCenterProps> = ({
               <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
                 <div><dt className="text-slate-500">Available stock</dt><dd className="mt-0.5 font-semibold text-slate-900">{availableInventory.toLocaleString()}</dd></div>
                 <div><dt className="text-slate-500">Daily units sold</dt><dd className="mt-0.5 font-semibold text-slate-900">{record.hasOrdersData ? record.dailyVelocity.toLocaleString() : 'Insufficient data'}</dd></div>
-                <div><dt className="text-slate-500">Days of cover</dt><dd className="mt-0.5 font-semibold text-slate-900">{intelligence.daysOfCover === null ? 'Insufficient data' : `${intelligence.daysOfCover.toFixed(1)} days`}</dd></div>
-                <div><dt className="text-slate-500">Forecasted stockout</dt><dd className="mt-0.5 font-semibold text-slate-900">{intelligence.forecastedStockoutDate ?? 'Not forecastable'}</dd></div>
+                <div><dt className="text-slate-500">Days of cover</dt><dd className="mt-0.5 font-semibold text-slate-900">{intelligence.daysOfCover === null ? 'Insufficient data' : intelligence.daysOfCover > 365 ? '>365 days' : `${intelligence.daysOfCover.toFixed(1)} days`}</dd></div>
+                <div><dt className="text-slate-500">Forecasted stockout</dt><dd className="mt-0.5 font-semibold text-slate-900">{intelligence.daysOfCover !== null && intelligence.daysOfCover > 365 ? 'Beyond 365-day forecast horizon' : intelligence.forecastedStockoutDate ?? 'Not forecastable'}</dd></div>
                 <div><dt className="text-slate-500">Inbound / reserved</dt><dd className="mt-0.5 font-semibold text-slate-900">{record.inboundStock.toLocaleString()} / {record.reservedStock.toLocaleString()}</dd></div>
                 <div><dt className="text-slate-500">Estimated daily revenue</dt><dd className="mt-0.5 font-semibold text-slate-900">{intelligence.dailyRevenueAverage === null ? 'Insufficient data' : formatMoney(intelligence.dailyRevenueAverage, currency)}</dd></div>
               </dl>
@@ -166,7 +170,9 @@ export const SkuCommandCenter: React.FC<SkuCommandCenterProps> = ({
                     </div>
                     <p className="mt-1 text-xs text-slate-700">{decision.whatMustBeDone}</p>
                     <div className="mt-1 text-[11px] text-red-700">
-                      14-day revenue risk: {formatMoney(decision.estimatedRevenueAtRisk, currency)}
+                      {decision.category === 'aged_storage'
+                        ? `Estimated storage fees: ${formatMoney(decision.storageFeeExposure, currency)}/month`
+                        : `14-day revenue risk: ${formatMoney(decision.estimatedRevenueAtRisk, currency)}`}
                     </div>
                   </li>
                 ))}

@@ -10,6 +10,7 @@ import { clearSlotFieldsFromRecords, mergeSlotPayloadIntoRecords } from '../src/
 import { buildWarRoomSnapshot } from '../src/engine/diagnostics.ts';
 import { buildRevenueIntelligence } from '../src/engine/revenueIntelligence.ts';
 import { summarizeRevenueWindow } from '../src/engine/revenueTrends.ts';
+import { estimateAgedStorageExposure } from '../supabase/functions/_shared/financialExposure.ts';
 import {
   LearningRecord,
   RecommendationLifecycleRecord,
@@ -151,6 +152,88 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       assert.equal(trend.revenueChangePct, null);
       assert.equal(trend.currentReportingDays, 2);
       assert.equal(trend.previousReportingDays, 0);
+    });
+
+    it('keeps storage fees out of lost revenue and normalizes margin to 14 days', () => {
+      assert.deepEqual(estimateAgedStorageExposure(1000), {
+        revenueRisk14d: 0,
+        marginRisk14d: 467,
+        recoverableMargin14d: 336,
+      });
+    });
+
+    it('does not forecast a stockout beyond the one-year horizon', () => {
+      const record = normalizePayloadToUnifiedRecords(
+        [
+          {
+            sku: 'OVERSTOCK-001',
+            title: 'Overstocked product',
+            stock_on_hand: 1000,
+            daily_velocity: 1,
+            selling_price: 100,
+          },
+        ],
+        'csv_upload',
+        'shopify',
+      );
+      const result = buildRevenueIntelligence(record, [], []);
+
+      assert.equal(result.skus[0].daysOfCover, 1000);
+      assert.equal(result.skus[0].forecastedStockoutDate, null);
+    });
+
+    it('does not treat aged-storage estimates as lost revenue', () => {
+      const record = normalizePayloadToUnifiedRecords(
+        [
+          {
+            sku: 'AGED-001',
+            title: 'Aged inventory product',
+            stock_on_hand: 1000,
+            daily_velocity: 1,
+            selling_price: 100,
+          },
+        ],
+        'csv_upload',
+        'shopify',
+      );
+      const decision = buildWarRoomSnapshot(
+        normalizePayloadToUnifiedRecords(
+          [
+            {
+              sku: 'AGED-001',
+              title: 'Aged inventory product',
+              stock_on_hand: 0,
+              daily_velocity: 1,
+              selling_price: 100,
+              unit_cost: 20,
+              marketplace_fee_pct: 0,
+              fulfillment_cost: 0,
+              shipping_cost: 0,
+              vat_rate_pct: 0,
+              min_margin_pct: 10,
+              image_count: 5,
+              title_length: 60,
+              attribute_completion_pct: 100,
+              category_compliant: true,
+              po_fill_rate_pct: 100,
+              asn_compliance_ok: true,
+              chargeback_risk_amount: 0,
+              dispatch_sla_breach_pct: 0,
+            },
+          ],
+          'csv_upload',
+          'shopify',
+        ),
+      ).decisions[0];
+      assert.ok(decision);
+      const result = buildRevenueIntelligence(
+        record,
+        [{ ...decision, category: 'aged_storage', estimatedRevenueAtRisk: 100_000 }],
+        [],
+      );
+
+      assert.equal(result.skus[0].daysOfCover, 1000);
+      assert.equal(result.skus[0].revenueAtRisk14d, 0);
     });
 
     it('applies the 30% inventory weight and uses available-factor coverage', () => {

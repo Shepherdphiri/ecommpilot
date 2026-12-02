@@ -1,4 +1,5 @@
 import { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
+import { estimateAgedStorageExposure } from './financialExposure.ts';
 import {
   assertValidUuid,
   chunkArray,
@@ -2619,6 +2620,7 @@ export async function rebuildWorkspaceWarRoom(
       const unitCostVal = hasCost ? Number(row.unit_cost) : 0;
       const trapped = hasCost ? Math.round(excessUnits * unitCostVal) : 0;
       const storageFee = Math.round(excessUnits * 18);
+      const storageImpact = estimateAgedStorageExposure(storageFee);
       rowCandidates.push({
         decisionKey: `DEC-${row.channel}-${row.channel_sku}-AGED`,
         category: 'aged_storage',
@@ -2632,9 +2634,9 @@ export async function rebuildWorkspaceWarRoom(
           : `Cuts ${fmtCurr(storageFee, sym)}/mo storage fees (upload unit_cost to value trapped capital).`,
         ownerRole: 'Inventory Manager',
         safetyBlockedPriceCut: false,
-        revRisk14d: Math.round(storageFee * 0.5),
-        marginRisk14d: storageFee,
-        recMargin14d: Math.round(storageFee * 0.72),
+        revRisk14d: storageImpact.revenueRisk14d,
+        marginRisk14d: storageImpact.marginRisk14d,
+        recMargin14d: storageImpact.recoverableMargin14d,
         workingCapital: trapped,
         storageExposure: storageFee,
         confidence: 86,

@@ -12,6 +12,7 @@ const HEALTH_WEIGHTS = {
   compliance: 15,
   sales: 10,
 } as const;
+const MAX_STOCKOUT_FORECAST_DAYS = 365;
 
 export interface SkuRevenueIntelligence {
   key: string;
@@ -208,11 +209,12 @@ export function buildRevenueIntelligence(
         ? Math.max(0, record.dailyVelocity) * record.sellingPrice
         : null;
     const related = decisionsBySku.get(key) ?? [];
-    const decisionRevenueAtRisk14d = related.reduce(
+    const revenueRiskDecisions = related.filter((decision) => decision.category !== 'aged_storage');
+    const decisionRevenueAtRisk14d = revenueRiskDecisions.reduce(
       (largest, decision) => Math.max(largest, decision.estimatedRevenueAtRisk),
       0,
     );
-    const stockoutDecisionRisk = related
+    const stockoutDecisionRisk = revenueRiskDecisions
       .filter((decision) => decision.category === 'stockout')
       .reduce((largest, decision) => Math.max(largest, decision.estimatedRevenueAtRisk), 0);
     const uncoveredDays =
@@ -237,7 +239,7 @@ export function buildRevenueIntelligence(
     };
     const health = weightedHealthScore(scores);
     const stockoutDate =
-      daysOfCover === null
+      daysOfCover === null || daysOfCover > MAX_STOCKOUT_FORECAST_DAYS
         ? null
         : new Date(Date.now() + daysOfCover * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const topAction = [...related].sort((a, b) => b.priorityScore - a.priorityScore)[0] ?? null;

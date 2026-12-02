@@ -134,7 +134,9 @@ const DecisionCard: React.FC<DecisionCardProps> = ({
         <div className="text-right">
           <div className="text-[11px] text-slate-500">14d Revenue At Risk</div>
           <div className="text-base font-bold tabular-nums text-slate-900">
-            {formatMoney(dec.estimatedRevenueAtRisk, currency)}
+            {dec.category === 'aged_storage'
+              ? 'No direct lost-sale estimate'
+              : formatMoney(dec.estimatedRevenueAtRisk, currency)}
           </div>
         </div>
         <div className="text-right">
@@ -1180,7 +1182,7 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
                       </button>
                     </td>
                     <td className="px-4 py-3 font-semibold tabular-nums text-red-700">
-                      {formatMoney(sku.revenueAtRisk14d, currency)}
+                      {sku.revenueAtRisk14d > 0 ? formatMoney(sku.revenueAtRisk14d, currency) : '—'}
                     </td>
                     <td className="px-4 py-3 tabular-nums text-slate-700">
                       {sku.dailyRevenueAverage === null
@@ -1190,10 +1192,16 @@ export const OperationsWarRoom: React.FC<OperationsWarRoomProps> = ({
                     <td className="px-4 py-3 tabular-nums text-slate-700">
                       {sku.daysOfCover === null
                         ? 'Insufficient data'
-                        : `${sku.daysOfCover.toFixed(1)} days`}
-                      {sku.forecastedStockoutDate && (
+                        : sku.daysOfCover > 365
+                          ? '>365 days'
+                          : `${sku.daysOfCover.toFixed(1)} days`}
+                      {sku.daysOfCover !== null && (
                         <div className="mt-0.5 text-[10px] text-slate-500">
-                          Stockout {sku.forecastedStockoutDate}
+                          {sku.daysOfCover > 365
+                            ? 'No stockout forecast within 365 days'
+                            : sku.forecastedStockoutDate
+                              ? `Stockout ${sku.forecastedStockoutDate}`
+                              : 'Stockout date unavailable'}
                         </div>
                       )}
                     </td>
