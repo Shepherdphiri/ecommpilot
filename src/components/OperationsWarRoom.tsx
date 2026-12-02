@@ -174,7 +174,11 @@ const DecisionCard: React.FC<DecisionCardProps> = ({
                   : 'text-slate-900'
             }`}
           >
-            {m.value}
+            {dec.category === 'aged_storage' &&
+            m.label === 'Days Cover' &&
+            Number.parseFloat(m.value) > 365
+              ? '>365 days'
+              : m.value}
           </div>
         </div>
       ))}
@@ -247,11 +251,17 @@ const DecisionCard: React.FC<DecisionCardProps> = ({
       <div className="space-y-1">
         <div>
           <span className="font-bold text-red-800">If You Do Nothing: </span>
-          <span className="text-slate-700">{dec.trustAudit.ifDoNothing}</span>
+          <span className="text-slate-700">
+            {dec.category === 'aged_storage'
+              ? `Continuing at this rate incurs approximately ${formatMoney(dec.storageFeeExposure, currency)} in storage fees per month (${formatMoney(dec.estimatedNetMarginRisk14d, currency)} per 14 days).`
+              : dec.trustAudit.ifDoNothing}
+          </span>
         </div>
         <div>
           <span className="font-bold text-emerald-800">If You Act: </span>
-          <span className="text-slate-700">{dec.trustAudit.ifAct}</span>
+          <span className="text-slate-700">
+            {dec.category === 'aged_storage' ? dec.expectedResult : dec.trustAudit.ifAct}
+          </span>
         </div>
         <div>
           <span className="font-bold text-slate-800">Confidence Basis: </span>
