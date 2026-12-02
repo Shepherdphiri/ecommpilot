@@ -45,6 +45,20 @@ export const SupportView: React.FC<SupportViewProps> = ({ floating = false, onCl
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const developerContactFooter = (
+    <footer className="border-t border-slate-200 bg-slate-50 px-5 py-3 text-xs text-slate-600">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="font-semibold text-slate-800">Developer contact</span>
+        <span>Shepherd Zisper Phiri</span>
+        <a className="hover:text-blue-700" href="tel:+27687982000">
+          +27687982000
+        </a>
+        <a className="hover:text-blue-700" href="mailto:shepherdphiri88@gmail.com">
+          shepherdphiri88@gmail.com
+        </a>
+      </div>
+    </footer>
+  );
 
   const loadConversations = useCallback(async () => {
     if (!user || !supabaseEnabled) return;
@@ -264,6 +278,7 @@ export const SupportView: React.FC<SupportViewProps> = ({ floating = false, onCl
         <LifeBuoy className="mx-auto h-8 w-8 text-blue-600" />
         <h2 className="mt-3 text-lg font-semibold text-slate-900">Help & Support</h2>
         <p className="mt-2 text-sm text-slate-600">Sign in to contact EcomPilot Support.</p>
+        <div className="mt-6 text-left">{developerContactFooter}</div>
       </div>
     );
   }
@@ -510,6 +525,7 @@ export const SupportView: React.FC<SupportViewProps> = ({ floating = false, onCl
           )}
         </div>
       </div>
+      {developerContactFooter}
     </section>
   );
 };
