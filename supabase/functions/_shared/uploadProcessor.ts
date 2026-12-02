@@ -2616,6 +2616,7 @@ export async function rebuildWorkspaceWarRoom(
       availInventory > 0 &&
       velocity > 0
     ) {
+      const daysCoverLabel = daysCover > 365 ? '>365d' : `${daysCover}d`;
       const excessUnits = Math.max(1, Math.round(availInventory - velocity * 90));
       const unitCostVal = hasCost ? Number(row.unit_cost) : 0;
       const trapped = hasCost ? Math.round(excessUnits * unitCostVal) : 0;
@@ -2626,7 +2627,7 @@ export async function rebuildWorkspaceWarRoom(
         category: 'aged_storage',
         severity: daysCover > 240 ? 'critical' : 'high',
         titleIssue: 'Aged Inventory & Storage Fee Exposure (>150d Cover)',
-        rootCause: `${daysCover}d cover holds ${excessUnits} excess units above 90d threshold.`,
+        rootCause: `${daysCoverLabel} cover holds ${excessUnits} excess units above 90d threshold.`,
         actionType: 'liquidate_dead_stock',
         recommendedAction: `Bundle excess stock or rebalance to high-velocity channel${econ && econ.hasValidCost ? ` while staying above Break-Even ${fmtCurr(econ.breakEvenPrice, sym)}` : ''}.`,
         expectedResult: hasCost
@@ -2640,12 +2641,12 @@ export async function rebuildWorkspaceWarRoom(
         workingCapital: trapped,
         storageExposure: storageFee,
         confidence: 86,
-        ruleTriggered: `Days Cover (${daysCover}d) > 150d`,
+        ruleTriggered: `Days Cover (${daysCoverLabel}) > 150d`,
         calculation: hasCost
           ? `${excessUnits} excess units × ${fmtCurr(unitCostVal, sym)} COGS = ${fmtCurr(trapped, sym)} capital`
           : `${excessUnits} excess units (Missing Cost Data) | ${fmtCurr(storageFee, sym)}/mo storage`,
         rootCauseMetrics: [
-          { label: 'Days Cover', value: `${daysCover}d`, tone: 'warning' },
+          { label: 'Days Cover', value: daysCoverLabel, tone: 'warning' },
           { label: 'Capital Trapped', value: hasCost ? fmtCurr(trapped, sym) : 'Missing Cost Data', tone: 'warning' },
           { label: 'Storage Penalty', value: `${fmtCurr(storageFee, sym)}/mo`, tone: 'critical' },
         ],

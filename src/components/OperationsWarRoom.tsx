@@ -47,6 +47,12 @@ interface OperationsWarRoomProps {
 const REJECTION_OPTIONS = Object.entries(REJECTION_REASON_LABELS) as [RejectionReason, string][];
 const VIRTUALIZE_THRESHOLD = 40;
 
+function formatLongDayCounts(value: string): string {
+  return value.replace(/\b(\d+(?:\.\d+)?)\s*(?:d|days?)\b/gi, (match, rawDays: string) =>
+    Number(rawDays) > 365 ? '>365 days' : match,
+  );
+}
+
 interface DecisionCardProps {
   dec: ExecutionDecision;
   linkedTask?: ExecutionTask;
@@ -174,11 +180,7 @@ const DecisionCard: React.FC<DecisionCardProps> = ({
                   : 'text-slate-900'
             }`}
           >
-            {dec.category === 'aged_storage' &&
-            m.label === 'Days Cover' &&
-            Number.parseFloat(m.value) > 365
-              ? '>365 days'
-              : m.value}
+            {formatLongDayCounts(m.value)}
           </div>
         </div>
       ))}
@@ -206,7 +208,7 @@ const DecisionCard: React.FC<DecisionCardProps> = ({
         <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
           Root Cause
         </div>
-        <p className="mt-1 text-sm text-slate-700">{dec.whyItHappened}</p>
+        <p className="mt-1 text-sm text-slate-700">{formatLongDayCounts(dec.whyItHappened)}</p>
         {dec.learningNote && (
           <p className="mt-1.5 text-xs text-blue-800">{dec.learningNote}</p>
         )}
@@ -237,15 +239,15 @@ const DecisionCard: React.FC<DecisionCardProps> = ({
       <div className="space-y-1">
         <div>
           <span className="font-bold text-slate-800">Data Used: </span>
-          <span className="text-slate-600">{dec.trustAudit.dataUsed}</span>
+          <span className="text-slate-600">{formatLongDayCounts(dec.trustAudit.dataUsed)}</span>
         </div>
         <div>
           <span className="font-bold text-slate-800">Rule Triggered: </span>
-          <span className="text-slate-700">{dec.trustAudit.ruleTriggered}</span>
+          <span className="text-slate-700">{formatLongDayCounts(dec.trustAudit.ruleTriggered)}</span>
         </div>
         <div>
           <span className="font-bold text-slate-800">Calculation: </span>
-          <span className="text-slate-700">{dec.trustAudit.calculation}</span>
+          <span className="text-slate-700">{formatLongDayCounts(dec.trustAudit.calculation)}</span>
         </div>
       </div>
       <div className="space-y-1">

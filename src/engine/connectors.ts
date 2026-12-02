@@ -84,7 +84,7 @@ export const CHANNEL_LIST: MarketplaceCommandMeta[] = [
   MARKETPLACE_COMMAND_CENTERS.amazon_vendor,
 ];
 
-export function normalizeChannelId(raw: string): ChannelId {
+export function normalizeChannelId(raw: string): ChannelId | null {
   const v = (raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (v.includes('shopify')) return 'shopify';
   if (v.includes('takealot')) return 'takealot';
@@ -92,7 +92,7 @@ export function normalizeChannelId(raw: string): ChannelId {
   if (v.includes('vendor')) return 'amazon_vendor';
   if (v.includes('amazon')) return 'amazon_sp';
   if (v.includes('leroy')) return 'leroy_merlin';
-  return 'shopify';
+  return null;
 }
 
 function parseListingStatus(raw: string | undefined, stock?: number): ListingStatus {
@@ -158,12 +158,18 @@ export function normalizePayloadToUnifiedRecords(
         return undefined;
       };
 
-      const channelRaw = String(
-        pick('channel', 'marketplace', 'platform', 'store', 'sales_channel') ??
-          defaultChannel ??
-          'shopify',
-      );
-      const channel = normalizeChannelId(channelRaw);
+      const channelRaw = pick('channel', 'marketplace', 'platform', 'store', 'sales_channel');
+      const normalizedChannel =
+        channelRaw === undefined ? undefined : normalizeChannelId(String(channelRaw));
+      const channel =
+        defaultChannel ??
+        normalizedChannel ??
+        (channelRaw === undefined ? 'shopify' : null);
+      if (!channel) {
+        throw new Error(
+          `Unsupported marketplace "${String(channelRaw)}" on row ${idx + 1}.`,
+        );
+      }
       const channelDef = MARKETPLACE_COMMAND_CENTERS[channel];
 
       const sku = String(

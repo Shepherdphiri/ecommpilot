@@ -5,8 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { calculateUnitEconomics } from '../src/engine/commercialSafety.ts';
-import { normalizePayloadToUnifiedRecords } from '../src/engine/connectors.ts';
-import { clearSlotFieldsFromRecords, mergeSlotPayloadIntoRecords } from '../src/engine/dataCenters.ts';
+import { normalizeChannelId, normalizePayloadToUnifiedRecords } from '../src/engine/connectors.ts';
+import {
+  clearSlotFieldsFromRecords,
+  createDefaultFeedSlotStates,
+  mergeSlotPayloadIntoRecords,
+} from '../src/engine/dataCenters.ts';
 import { buildWarRoomSnapshot } from '../src/engine/diagnostics.ts';
 import { buildRevenueIntelligence } from '../src/engine/revenueIntelligence.ts';
 import { summarizeRevenueWindow } from '../src/engine/revenueTrends.ts';
@@ -236,6 +240,29 @@ describe('EcomPilot AI Production Hardening Suite', () => {
       assert.equal(result.skus[0].revenueAtRisk14d, 0);
     });
 
+    it('does not infer aged-storage days from zero sales velocity', () => {
+      const records = normalizePayloadToUnifiedRecords(
+        [
+          {
+            sku: 'NO-VELOCITY-001',
+            stock_on_hand: 1000,
+            units_sold_30d: 0,
+            selling_price: 100,
+          },
+        ],
+        'csv_upload',
+        'shopify',
+      );
+      const snapshot = buildWarRoomSnapshot(records, {
+        feedSlots: createDefaultFeedSlotStates(records),
+      });
+
+      assert.equal(
+        snapshot.decisions.some((decision) => decision.category === 'aged_storage'),
+        false,
+      );
+    });
+
     it('applies the 30% inventory weight and uses available-factor coverage', () => {
       const record = normalizePayloadToUnifiedRecords(
         [
@@ -346,6 +373,24 @@ describe('EcomPilot AI Production Hardening Suite', () => {
   });
 
   describe('Marketplace field aliases', () => {
+    it('does not silently map an unknown marketplace to Shopify', () => {
+      assert.equal(normalizeChannelId('Future Marketplace'), null);
+      assert.throws(
+        () =>
+          normalizePayloadToUnifiedRecords(
+            [{ sku: 'UNKNOWN-001', marketplace: 'Future Marketplace' }],
+            'csv_upload',
+          ),
+        /Unsupported marketplace "Future Marketplace" on row 1/,
+      );
+      const slotScopedRecord = normalizePayloadToUnifiedRecords(
+        [{ sku: 'TKL-100', marketplace: 'Future Marketplace' }],
+        'csv_upload',
+        'takealot',
+      )[0];
+      assert.equal(slotScopedRecord.channel, 'takealot');
+    });
+
     it('recognizes marketplace-native SKU, inventory, title, and price headers', () => {
       const takealot = normalizePayloadToUnifiedRecords(
         [{ seller_sku: 'TKL-100', product_name: 'Takealot item', quantity: 8, price: '129.99' }],

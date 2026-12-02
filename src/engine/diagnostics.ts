@@ -773,6 +773,7 @@ function detectExecutionDecisionsForRecord(
     ordersUploaded &&
     r.hasInventoryData !== false &&
     r.hasOrdersData !== false &&
+    r.dailyVelocity > 0 &&
     availableInventory > 20 &&
     daysCover > 150
   ) {
@@ -790,6 +791,7 @@ function detectExecutionDecisionsForRecord(
     );
     const recMargin = Math.round(Math.max(0, excessUnits * positiveUnitMargin * 0.25));
     const capitalLabel = econ.hasValidCost ? `${curSym}${capitalTrapped.toLocaleString()}` : 'Missing Cost Data';
+    const daysCoverLabel = daysCover > 365 ? '>365 days' : `${daysCover} days`;
 
     decisions.push({
       id: `DEC-${r.sku}-AGED-STORAGE`,
@@ -801,7 +803,7 @@ function detectExecutionDecisionsForRecord(
       priorityRank: 0,
       priorityScore: Math.max(recMargin, Math.round(storageExposure * 0.8)),
       issue: 'Aged Inventory & Storage Fee Exposure (>150d Cover)',
-      whyItHappened: `${availableInventory} available units at ${r.dailyVelocity}/day equal ${daysCover} days cover (>${150}d limit)${econ.hasValidCost ? `, trapping ${capitalLabel} in excess stock` : ' (unit cost missing)'}.`,
+      whyItHappened: `${availableInventory} available units at ${r.dailyVelocity}/day equal ${daysCoverLabel} cover (>${150}d limit)${econ.hasValidCost ? `, trapping ${capitalLabel} in excess stock` : ' (unit cost missing)'}.`,
       whatMustBeDone: econ.hasValidCost
         ? `Create 2-unit bundle above Break-Even ${curSym}${econ.breakEvenPrice} to clear ${excessUnits} excess units and prevent ${curSym}${storageExposure.toLocaleString()}/mo storage fees.`
         : `Upload verified unit_cost (COGS) and plan bundle/removal to clear ${excessUnits} excess units and prevent ${curSym}${storageExposure.toLocaleString()}/mo storage fees.`,
@@ -819,8 +821,8 @@ function detectExecutionDecisionsForRecord(
       learningNote: cal.learningNote,
       unitEconomics: econ,
       trustAudit: {
-        dataUsed: `Available ${availableInventory} units, Velocity ${r.dailyVelocity}/day (${daysCover}d cover), Unit Cost ${econ.hasValidCost ? `${curSym}${r.unitCost}` : 'Missing Cost Data'}`,
-        ruleTriggered: `Days Cover (${daysCover}d) > 150 Days Storage Threshold`,
+        dataUsed: `Available ${availableInventory} units, Velocity ${r.dailyVelocity}/day (${daysCoverLabel} cover), Unit Cost ${econ.hasValidCost ? `${curSym}${r.unitCost}` : 'Missing Cost Data'}`,
+        ruleTriggered: `Days Cover (${daysCoverLabel}) > 150 Days Storage Threshold`,
         calculation: `Excess above 90d (${excessUnits} units) × ${econ.hasValidCost ? `${curSym}${r.unitCost}` : 'Missing Cost Data'} = ${capitalLabel} Trapped Capital | Storage Penalty = ${curSym}${storageExposure.toLocaleString()}/mo`,
         confidence: cal.confidenceReason,
         ifDoNothing: `Ongoing ${curSym}${storageExposure.toLocaleString()}/mo aged storage fees${econ.hasValidCost ? ` and ${capitalLabel} locked cash` : ''}.`,
@@ -830,7 +832,7 @@ function detectExecutionDecisionsForRecord(
       },
       playbook: buildPlaybook('aged_storage', r.channel, r, { currency }),
       rootCauseMetrics: [
-        { label: 'Days Cover', value: `${daysCover} Days`, tone: 'warning' },
+        { label: 'Days Cover', value: daysCoverLabel, tone: 'warning' },
         { label: 'Capital Trapped', value: capitalLabel, tone: 'warning' },
         { label: 'Storage Exposure', value: `${curSym}${storageExposure.toLocaleString()}/mo`, tone: 'critical' },
       ],
